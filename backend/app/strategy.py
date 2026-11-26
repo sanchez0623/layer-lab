@@ -677,10 +677,25 @@ class LayeredTStrategy(Strategy):
         if self.add_submitted_date == bar.date or self._has_pending_entry(account, bar.symbol):
             return []
         signal = self._add_signal(history, account)
-        if signal:
+        if signal and not self._add_cap_blocked(account):
             amount = self._installment_amount(account, account.sequence_index)
             return [self._buy_request(bar, amount, signal)]
         return []
+
+    def _add_cap_blocked(self, account: BrokerAccount) -> bool:
+        """单轮个股腿敞口封顶（先到先停）：本轮累计永久投入已达预算即不再加仓。
+
+        - 本轮累计投入 = ``account.permanent_cost``（当前轮动持仓的永久成本，
+          现成字段，不造新状态；轮动清仓换票时 positions 重建，天然归零）。
+        - 预算 = ``config.max_invested_pct × account.equity``（决策时点权益，
+          与 _installment_amount 的 equity 规模口径一致）。
+        - 做T 占用（t_cost）不计入个股腿预算——做T 是受约束的小增强器，
+          独立账本，不摊薄个股腿的加仓额度。
+
+        返回 True 表示已达上限、本轮应停止发新的加仓单（硬顶，剩余档位不补）。
+        """
+        budget = float(self.config.max_invested_pct) * float(account.equity)
+        return float(account.permanent_cost) >= budget
 
     def _add_signal(self, history: list[Bar], account: BrokerAccount) -> str:
         """加仓信号：浮盈右侧回撤 / 浮亏超跌A3（日线与盘中合成日线共用同一口径）。"""
@@ -952,7 +967,9 @@ class LayeredTStrategy(Strategy):
             history, (self._today_daily_bar(history, bar, recent_bars),),
         )
         signal = self._add_signal(full_history, account)
-        if not signal:
+        # 单轮个股腿敞口封顶（先到先停）：已达 max_invested_pct 预算即不再加仓，
+        # 与日线加仓（on_daily）同一道闸，剩余档位不补。
+        if not signal or self._add_cap_blocked(account):
             return []
         # 下注额统一走 _installment_amount（单一真相源）：与 on_daily 日线加仓、
         # _tail_entry_requests 首仓、做T 同一口径，应用 16 笔规模口径

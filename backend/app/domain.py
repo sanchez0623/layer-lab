@@ -212,6 +212,12 @@ class StrategyConfig:
     # 资金打满，后段高门槛封顶暴露，避免无差别摊进输家。False = 全档统一用原始 A3 条件
     # （含「必须破过新低」，向后兼容）。
     add_tier_strict: bool = True
+    # 单轮个股腿敞口上限（占当前账户权益比例，(0,1]，默认 0.60 = 60%）。
+    # 语义：本轮（一次轮动持仓）累计永久投入 ``permanent_cost`` 达到
+    # ``equity × max_invested_pct`` 后，**不再发新的加仓单**（硬顶、先到先停，
+    # 剩余档位不补）。既划出个股腿预算，也钉住单轮最大亏≈敞口×止损比例。
+    # 做T 占用（t_cost）不计入个股腿预算（见 strategy._add_cap_blocked）。
+    max_invested_pct: float = 0.60
     # 做T底仓笔数门槛：累计底仓（sequence_index）达到该笔数才允许做T准入（1~16 笔）。
     # 之前硬编码为 4（「第5笔起正T」），现改为可配置；默认 1 让做T在首笔建仓后即可启用。
     # 深跌幅当日做T仍可绕过（见 t_deep_drop_pct）。
@@ -298,6 +304,10 @@ class StrategyConfig:
         if not 0 < float(self.trailing_drawdown_pct) <= 1:
             raise ValueError("trailing_drawdown_pct 必须在 (0,1] 内（trailing 浮盈回撤清仓比例）")
         self.trailing_drawdown_pct = float(self.trailing_drawdown_pct)
+        # 单轮个股腿敞口上限：须在 (0,1] 内（占账户权益比例，0.60 = 60%）。
+        if not 0 < float(self.max_invested_pct) <= 1:
+            raise ValueError("max_invested_pct 必须在 (0,1] 内（单轮个股腿敞口上限，占账户权益比例）")
+        self.max_invested_pct = float(self.max_invested_pct)
         if self.divergence_ticks < 1:
             raise ValueError("divergence_ticks 必须至少为1")
         for name in ("commission_rate", "stamp_tax_rate", "handling_fee_rate", "regulatory_fee_rate", "transfer_fee_rate"):
@@ -361,6 +371,16 @@ class StrategyConfig:
         self.etf_symbol = symbol
         if not 0 < float(self.etf_position_pct) <= 1:
             raise ValueError("etf_position_pct 必须在 (0,1] 内（占账户权益比例）")
+        # 双腿预算（并存模式）：个股腿 max_invested_pct + beta 腿 etf_position_pct ≤ 1.0。
+        # 两腿分摊同一笔权益，相加不得超过总权益（个股≤60% + beta≤40% ≤100%）。
+        # 互斥模式（etf_beta_coexist=False）两腿不同时持有，无此联合约束。
+        if self.etf_beta_coexist and (
+            float(self.max_invested_pct) + float(self.etf_position_pct) > 1.0 + 1e-9
+        ):
+            raise ValueError(
+                "并存模式下 max_invested_pct + etf_position_pct 必须不超过 1.0"
+                f"（双腿预算不超总权益，当前 {self.max_invested_pct} + {self.etf_position_pct}）"
+            )
         if not 0 < float(self.etf_hard_stop_pct) < 1:
             raise ValueError("etf_hard_stop_pct 必须在 (0,1) 内")
         if not 0 <= float(self.etf_entry_max_deviation or 0.0) < 1:

@@ -164,8 +164,9 @@ def test_stock_buy_capped_by_cash_not_beta_ratio():
 
 def test_stock_buy_quantity_invariant_to_etf_position_pct():
     """个股买入成交数量不随 etf_position_pct 变化（该参数只约束 ETF 腿）。"""
+    # 0.40 是并存模式默认 max_invested_pct=0.60 下双腿预算（≤1.0）允许的上限。
     quantities = []
-    for pct in (0.20, 0.50):
+    for pct in (0.20, 0.40):
         acct = coexist_account(etf_position_pct=pct)
         acct.new_day("2025-01-03")
         strategy = LayeredTStrategy(acct.config)
@@ -176,7 +177,7 @@ def test_stock_buy_quantity_invariant_to_etf_position_pct():
         fills = acct.process_bar(make_bar(STOCK, 3, 14, 45, STOCK_PRICE_HIGH))
         assert len(fills) == 1
         quantities.append(fills[0].quantity)
-    # 两个不同的 beta 比例（0.20 vs 0.50）→ 个股买入成交数量完全相同（不读该参数）
+    # 两个不同的 beta 比例（0.20 vs 0.40）→ 个股买入成交数量完全相同（不读该参数）
     assert quantities[0] == quantities[1] == 7_900
 
 
@@ -210,8 +211,9 @@ def test_etf_buy_quantity_scales_with_etf_position_pct():
 
     更高仓位比例 → 更大 ETF 买入；且每档都精确等于规则推导值。
     """
+    # 0.40 是并存模式默认 max_invested_pct=0.60 下双腿预算（≤1.0）允许的上限。
     quantities = []
-    for pct in (0.20, 0.50):
+    for pct in (0.20, 0.40):
         acct = coexist_account(etf_position_pct=pct)
         engine = _beta_engine(acct, acct.config)
         base = min(acct.equity, acct.available_cash / 1.002)

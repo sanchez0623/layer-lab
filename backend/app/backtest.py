@@ -1094,6 +1094,13 @@ class FunnelRotationBacktest:
         并存模式下个股与 ETF 分摊同一笔现金：若按权益算出的预算超过可用现金，
         就只用现金（留 0.2% 给费用），避免出现「额度足够但买不进」的空转，
         也不会挤占个股的加仓资金造成现金透支。
+
+        双腿预算 ≤100% 保证（S1）：并存模式下 beta 预算 = min(权益, 可用现金/1.002)
+        × etf_position_pct ≤ etf_position_pct × 权益；个股腿另由 strategy._add_cap_blocked
+        封顶在 max_invested_pct × 权益。domain.__post_init__ 已强制并存时
+        max_invested_pct + etf_position_pct ≤ 1.0，故两腿相加天然 ≤ 总权益，
+        不卖股、不加杠杆。本函数不读个股敞口（beta 只由指数均线/硬止损决定进出，
+        隔离变量给 S1 实验），≤100% 由配置联合校验 + 各腿比例封顶共同保证。
         """
         equity = self.account.equity
         if self.config.etf_beta_coexist:
