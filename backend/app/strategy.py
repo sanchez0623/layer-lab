@@ -136,6 +136,10 @@ STRATEGY_STATE_FIELDS: list[tuple[str, str, object]] = [
     ("entry_submitted_date", "date", None),
     ("add_submitted_date", "date", None),
     ("round_entry_date", "date", None),
+    # 本轮首仓成本快照（首仓成交价 × 数量，架构原则 3）：stop_loss_anchor=first_entry 时
+    # 作为 _returns 的固定分母，不随加仓移动。on_fill 建首仓时快照；reset_round 清零；
+    # 老账户无此字段时 _returns 回落 permanent_cost（自愈，不崩、不回填在途交易）。
+    ("round_first_entry_cost", "float", None),
     ("last_intraday_timestamp", "ts", None),
     # 轮次闭合时的清仓信号快照（trigger/signal_price/signal_time/price_return）：
     # 模拟盘没有独立的收尾事件，轮次明细是读时从成交流水重建的，所以必须把「决策
@@ -266,6 +270,9 @@ class LayeredTStrategy(Strategy):
         self.add_submitted_date: str | None = None
         # 本轮首个永久仓建仓日期（YYYY-MM-DD）：用于计算持有交易日数（超期降阈止盈）。
         self.round_entry_date: str | None = None
+        # 本轮首仓成本快照（首仓成交价 × 数量）：stop_loss_anchor=first_entry 的固定分母。
+        # 建首仓时快照（见 on_fill），reset_round 清零，老账户无此字段时回落 permanent_cost。
+        self.round_first_entry_cost: float | None = None
         # live-tick 可能在同一根已收盘 5 分钟 K 线上重复触发；按 bar 时间去重，
         # 避免背离/VWAP 确认计数被同一根 bar 叠加。
         self.last_intraday_timestamp: datetime | None = None
@@ -355,6 +362,7 @@ class LayeredTStrategy(Strategy):
         self.entry_submitted_date = None
         self.add_submitted_date = None
         self.round_entry_date = None
+        self.round_first_entry_cost = None
         account.sequence_index = 0
         account.armed_state = "OFF"
 
@@ -404,8 +412,12 @@ class LayeredTStrategy(Strategy):
             self.last_add_session = session_index
             self.had_new_low = False
             # 记录本轮首个永久仓建仓日期：超期持仓降阈止盈按此计算持有交易日数。
+            # 同时快照首仓成本基数（首仓成交价 × 数量，架构原则 3）：stop_loss_anchor=
+            # first_entry 时 _returns 用它做固定分母，不随后续加仓移动。只在建首仓那一笔
+            # （round_entry_date 尚为 None）快照一次，整轮持仓期固定。
             if self.round_entry_date is None:
                 self.round_entry_date = fill.timestamp[:10]
+                self.round_first_entry_cost = float(fill.price) * float(fill.quantity)
         if fill.purpose == "T":
             if fill.side == "BUY":
                 self.t_traded_today = True
@@ -413,14 +425,28 @@ class LayeredTStrategy(Strategy):
             else:
                 self.t_exit_submitted = True
 
-    @staticmethod
-    def _returns(account: BrokerAccount, symbol: str, current_price: float, round_t_start: float) -> tuple[float, float]:
+    def _returns(self, account: BrokerAccount, symbol: str, current_price: float,
+                 round_t_start: float) -> tuple[float, float]:
+        """价格/账户收益（全口径单一真相源）：驱动止损/止盈/trailing/加仓信号。
+
+        分母按 ``config.stop_loss_anchor`` 切换（实验 S2/S2b）：
+        - ``first_entry``（默认）= 本轮首仓成本快照 ``round_first_entry_cost``（固定，
+          不随加仓移动）→ 加仓摊低均价后收益相对固定小分母更快到止损/止盈线，「越加越快离场」。
+        - ``avg_cost`` = 移动均价 ``permanent_cost``（旧行为）→ 「越加越扛跌」。
+        老账户无首仓快照（round_first_entry_cost 缺失/≤0）时自动回落 permanent_cost，
+        自愈且行为退化为 avg_cost，不崩、不回填在途交易。
+        """
         position = account.position(symbol)
         if position.permanent_cost <= 0:
             return 0.0, 0.0
         floating = position.permanent_qty * current_price - position.permanent_cost
-        price_return = floating / position.permanent_cost
-        account_return = (floating + account.t_net_profit - round_t_start) / position.permanent_cost
+        denom = position.permanent_cost
+        if self.config.stop_loss_anchor == "first_entry":
+            snapshot = self.round_first_entry_cost
+            if snapshot is not None and float(snapshot) > 0:
+                denom = float(snapshot)
+        price_return = floating / denom
+        account_return = (floating + account.t_net_profit - round_t_start) / denom
         return price_return, account_return
 
     def _take_profit_hit(self, trigger: str, ret: float, effective_tp: float, holding_days: int,
@@ -493,6 +519,27 @@ class LayeredTStrategy(Strategy):
             ))
         return mean(values) if values else 0.0
 
+    def _effective_trailing_drawdown(self, history: list[Bar], bar: Bar) -> float:
+        """trailing 回撤清仓阈值（实验 M5 ATR 自适应，决策时点口径）。
+
+        trailing_atr_adaptive=True：``clamp(trailing_drawdown_pct, 2×ATR/价格, trailing_atr_cap)``。
+        低波动（小 ATR）取下限 trailing_drawdown_pct（抗震荡磨损），高波动（大 ATR）取上限
+        trailing_atr_cap（不封顶，让大趋势奔跑）。ATR 复用 ``_atr``（atr_period），
+        每根 bar 重算（决策时点，非持仓期固定值）。价格 ≤0 或 ATR=0 → 回落下限。
+        False：固定 trailing_drawdown_pct（旧行为，供对照实验）。
+        """
+        floor = self.config.trailing_drawdown_pct
+        if not self.config.trailing_atr_adaptive:
+            return floor
+        cap = self.config.trailing_atr_cap
+        price = float(bar.close) if bar.close else 0.0
+        if price <= 0:
+            return floor
+        atr = self._atr(history, self.config.atr_period)
+        if atr <= 0:
+            return floor
+        return min(cap, max(floor, 2.0 * atr / price))
+
     def _holding_days(self, history: list[Bar]) -> int:
         """本轮持有交易日数：history 里严格晚于建仓日的 bar 数量。
 
@@ -512,19 +559,14 @@ class LayeredTStrategy(Strategy):
         return len(history) - index
 
     def _effective_take_profit(self, holding_days: int) -> tuple[float, bool]:
-        """返回 (有效止盈阈值, 是否因超期降阈)。
+        """返回 (有效止盈阈值, 是否因超期降阈)。现恒为 (price_take_profit, False)。
 
-        持有交易日数超过 ``max_holding_days`` 时，价格轨/账户轨止盈阈值降为
-        ``holding_tp_override``（若配置）。两者任一未配置则维持原止盈。
+        旧「持有 ≥max_holding_days 降阈到 holding_tp_override」路径已废弃（实验 M1）：
+        降阈会在低位 arm trailing，制造亏损锚。现改由 _risk_requests 里的硬二元
+        「未 arm 即清」取代——超期弱家直接清仓，不再降阈、不再借低位 arm。
+        ``holding_tp_override`` 字段保留仅为兼容，不再读取。参数 holding_days 保留签名兼容。
         """
-        base = self.config.price_take_profit
-        max_days = self.config.max_holding_days
-        override = self.config.holding_tp_override
-        if max_days is None or override is None:
-            return base, False
-        if holding_days < int(max_days):
-            return base, False
-        return min(base, float(override)), True
+        return self.config.price_take_profit, False
 
     def _risk_requests(
         self, history: list[Bar], bar: Bar, account: BrokerAccount,
@@ -558,33 +600,50 @@ class LayeredTStrategy(Strategy):
             self.close_reason = f"止损{abs(self.config.stop_loss_pct) * 100:.0f}%"
             self._set_close_signal("止损", bar, account)
             return self._liquidation_requests(position, mode)
+        # 硬二元「未 arm 即清」（实验 M1）：持有 ≥max_holding_days 交易日且 trailing 尚未
+        # arm（没到 15% 激活点）→ 立即清仓（不论浮盈/浮亏/横盘，+8% 也清）——「弱家」路径，
+        # 取代旧「超期降阈 arm trailing」（那会在低位 arm trailing 制造亏损锚）。
+        # 已 arm 的赢家不受此规则限制（trailing_armed 已 True → 跳过本分支，继续走下方
+        # trailing，赢家不被强平打断）。放在 take-profit/止损之后（赢家先 arm / 止损优先）、
+        # trailing_armed 判定之前（否则未 arm 分支不可达）。max_holding_days=None 关闭（向后兼容）。
+        deadline = self.config.max_holding_days
+        if deadline and holding_days >= int(deadline) and not self.trailing_armed:
+            self.liquidating = True
+            self.close_reason = f"持有{holding_days}日未arm即清(阈值{int(deadline)}日)"
+            self._set_close_signal("超期未arm清仓", bar, account)
+            return self._liquidation_requests(position, mode)
         # 硬性最大持仓天数：持有 ≥N 个交易日后无条件强平（0 = 不限/关闭）。
         # 放在止盈检查之后（价/账户轨止盈优先，触发即走上面），但先于 Armed 背离
         # 辅助清仓——超期是硬兜底，不再等背离/回撤信号。
+        # 与上面「未 arm 即清」的优先级：22 天规则更早清（弱家路径，未 arm 才触发），
+        # 本 force_exit（默认 30）是双保险。已 arm 的赢家不受强平打断（trailing 激活即接管，
+        # 强平让位）→ 加 not trailing_armed 豁免，让 trailing 把大趋势赢家带到位。
         if self.config.force_exit_holding_days and int(self.config.force_exit_holding_days) > 0 \
-                and holding_days >= int(self.config.force_exit_holding_days):
+                and holding_days >= int(self.config.force_exit_holding_days) \
+                and not self.trailing_armed:
             self.liquidating = True
             self.close_reason = f"最大持仓{int(self.config.force_exit_holding_days)}日强平"
             self._set_close_signal("超期强平", bar, account)
             return self._liquidation_requests(position, mode)
         # 方案A 两段式止盈：trailing 已激活 → 追踪激活后账户浮盈峰值，从峰值回撤
-        # ≥ trailing_drawdown_pct 才清仓。放在 liquidating 闩锁（下方 :530）之前，
+        # ≥ 生效回撤阈值才清仓。放在 liquidating 闩锁（下方 :530）之前，
         # 这样激活后每根 bar 都能更新峰值/判回撤，不被闩锁短路。
         # 已激活即 return，使 Armed 背离/VWAP 分支（15% 以下的顶部保护）彻底不可达
         # —— 15% 以上只听 trailing 的，避免 VWAP 抢在 trailing 之前把大趋势仓位踢出局。
         if self.trailing_armed:
             self.trailing_peak_return = max(self.trailing_peak_return, account_return)
             drawdown = self.trailing_peak_return - account_return
-            if drawdown >= self.config.trailing_drawdown_pct:
+            effective_dd = self._effective_trailing_drawdown(history, bar)
+            if drawdown >= effective_dd:
                 self.liquidating = True
                 self.close_reason = (
-                    f"移动止盈回撤{self.config.trailing_drawdown_pct * 100:.0f}%"
+                    f"移动止盈回撤{effective_dd * 100:.0f}%"
                     f"_峰值{self.trailing_peak_return * 100:.0f}%"
                 )
                 self._set_close_signal(
                     "移动止盈", bar, account,
                     trailing_peak_return=self.trailing_peak_return,
-                    trailing_drawdown_pct=self.config.trailing_drawdown_pct,
+                    trailing_drawdown_pct=effective_dd,
                 )
                 return self._liquidation_requests(position, mode)
             # 已激活但未回撤到位 → 不清仓，也不进 Armed 背离分支。

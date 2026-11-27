@@ -171,7 +171,22 @@ class StrategyConfig:
     trailing_take_profit_enabled: bool = False
     # trailing 激活后允许的浮盈回撤幅度（0~1 小数），默认 6%。仅 enabled=True 时生效。
     # 激活点复用 price_take_profit，不额外设阈值。
+    # 在 trailing_atr_adaptive=True 时，本字段同时充当 ATR 自适应阈值的 **clamp 下限**：
+    #   生效阈值 = clamp(trailing_drawdown_pct, 2×ATR/价格, trailing_atr_cap)。
     trailing_drawdown_pct: float = 0.06
+    # trailing 回撤阈值是否用 ATR 自适应（实验 M5）：True（默认）时每根 bar 用
+    #   clamp(trailing_drawdown_pct, 2×ATR/价格, trailing_atr_cap) 作为回撤清仓阈值，
+    #   低波动取下限（抗磨损）、高波动取上限（不封顶）。False = 回退固定
+    #   trailing_drawdown_pct（旧行为），供对照实验。
+    trailing_atr_adaptive: bool = True
+    # ATR 自适应阈值的 clamp 上限（0~1 小数，默认 0.15）。下限复用 trailing_drawdown_pct。
+    trailing_atr_cap: float = 0.15
+    # 止损/止盈/trailing/加仓共用的「价格收益」分母锚（实验 S2/S2b）：
+    #   first_entry（默认）= 分母用本轮首仓成本（建仓时快照，不随加仓移动）→ 越加越快离场；
+    #   avg_cost = 分母用移动均价 permanent_cost（旧行为）→ 越加越扛跌。
+    # 首仓成本快照见 strategy.round_first_entry_cost（on_fill 建首仓时快照，架构原则 3）；
+    # 老账户无该快照时 _returns 自动回落 permanent_cost（自愈，不崩）。
+    stop_loss_anchor: str = "first_entry"
     # 做T准入四阈值（可视化可调，见模拟盘「做 T 准入门槛」面板与回测页）：
     # 近 5 根平均振幅下限（0.04 = 4%）、换手率区间 [0.03, 0.12]、
     # 期望净利下限（振幅扣掉一次往返成本后仍需 ≥ 0.03）。
@@ -197,10 +212,15 @@ class StrategyConfig:
     # 不等 force_exit_holding_days 强平。与 deep_loss_threshold（只记录深亏日期不触发）
     # 不同——这是真正触发平仓的止损线。默认 0 = 关闭（向后兼容）。
     stop_loss_pct: float = 0.0
-    # 超期持仓降阈止盈：持有超过 max_holding_days 个交易日后，价格轨/账户轨止盈阈值
-    # 降为 holding_tp_override（0~1 小数）。None 表示关闭该逻辑（维持 price_take_profit）。
-    # 目的：避免资金被长期套牢在「既不到 15% 止盈、也不触发 Armed 背离」的缓慢阴跌标的里。
+    # 硬二元「未 arm 即清」（实验 M1）的截止交易日：持有 ≥N 个交易日后，若 trailing
+    # 尚未 arm（trailing_armed=False），立即清仓（不论浮盈/浮亏/横盘，+8% 也清）——
+    # 「弱家」路径，消除旧「超期降阈 arm trailing」制造的低位锚亏损 bug。已 arm 的赢家
+    # 不受此规则限制（trailing 接管，不被强平打断）。None = 关闭（向后兼容，旧行为）。
+    # 定稿默认 22 由调用方传入，不在 dataclass 默认里写死。
     max_holding_days: int | None = None
+    # 已废弃：旧「超期降阈止盈」阈值，现被 max_holding_days 硬二元「未 arm 即清」取代。
+    # strategy._effective_take_profit 不再读本字段（不再降阈、不再借低位 arm trailing），
+    # 仅为兼容老账户已快照的 config 保留，避免 from_dict 因「未知字段」报错。请勿再使用。
     holding_tp_override: float | None = None
     # 硬性最大持仓天数：持有 ≥N 个交易日后无条件强平（0 = 不限/关闭）。
     # 独立于 max_holding_days（超期降阈止盈）——那个只是降阈，这个是到期强制清仓兜底。
@@ -304,6 +324,19 @@ class StrategyConfig:
         if not 0 < float(self.trailing_drawdown_pct) <= 1:
             raise ValueError("trailing_drawdown_pct 必须在 (0,1] 内（trailing 浮盈回撤清仓比例）")
         self.trailing_drawdown_pct = float(self.trailing_drawdown_pct)
+        # trailing ATR 自适应（实验 M5）：cap 须在 (0,1]，且下限(trailing_drawdown_pct) < cap，
+        # 否则 clamp(下限, 2×ATR/价, cap) 区间为空、自适应失效，在源头拦下。
+        if not 0 < float(self.trailing_atr_cap) <= 1:
+            raise ValueError("trailing_atr_cap 必须在 (0,1] 内（ATR 自适应回撤阈值上限）")
+        self.trailing_atr_cap = float(self.trailing_atr_cap)
+        if not self.trailing_drawdown_pct < self.trailing_atr_cap:
+            raise ValueError(
+                "trailing_drawdown_pct（ATR 自适应下限）必须小于 trailing_atr_cap"
+                f"（当前 {self.trailing_drawdown_pct} >= {self.trailing_atr_cap}）"
+            )
+        # 止损锚（实验 S2/S2b）：只允许 first_entry / avg_cost，拼错在源头拦下。
+        if self.stop_loss_anchor not in ("first_entry", "avg_cost"):
+            raise ValueError("stop_loss_anchor 必须是 first_entry/avg_cost 之一")
         # 单轮个股腿敞口上限：须在 (0,1] 内（占账户权益比例，0.60 = 60%）。
         if not 0 < float(self.max_invested_pct) <= 1:
             raise ValueError("max_invested_pct 必须在 (0,1] 内（单轮个股腿敞口上限，占账户权益比例）")

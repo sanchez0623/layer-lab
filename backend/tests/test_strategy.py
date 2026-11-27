@@ -87,11 +87,12 @@ def test_price_track_take_profit_liquidates():
     assert all(item.execution_mode == "NEXT_OPEN" for item in requests)
 
 
-def test_max_holding_days_overrides_take_profit_to_3pct():
-    """持有超过 max_holding_days 交易日后，止盈阈值降为 holding_tp_override。
+def test_max_holding_days_unarmed_cleared_replaces_tp_override():
+    """硬二元「未 arm 即清」取代旧「超期降阈止盈」。
 
-    回归：策略只有 15% 止盈 + Armed 量价清仓，没有硬止损；横盘/缓慢阴跌标的会让
-    资金被长期套牢。降到 3% 让超期标的尽快让位给下一轮。
+    旧逻辑：持有 >max_holding_days 时止盈阈值降到 holding_tp_override(3%)，会在低位
+    arm trailing 制造亏损锚（已废弃）。新逻辑：持有 ≥max_holding_days 且 trailing 未 arm
+    → 立即清仓（不论浮盈/浮亏）。holding_tp_override 不再驱动降阈，故 close_reason 不含 3%。
     """
     account = funded_account()
     config = StrategyConfig(
@@ -103,25 +104,30 @@ def test_max_holding_days_overrides_take_profit_to_3pct():
     strategy.last_add_session = 0
     strategy.round_entry_date = "2025-01-01"
 
-    # 持有 20 天（未超期），浮盈 5%：未达 15%，也不该被 3% 提前清仓。
+    # 持有 20 天（未到 22 天阈值），浮盈 5%：不触发硬二元，也不被 3% override 提前清仓。
     history_short = [daily(i, 10.5) for i in range(1, 21)]
     assert strategy.on_daily(history_short, [], account, 20, False) == []
     assert strategy.liquidating is False
 
-    # 持有 25 天（超期），同样 5% 浮盈：3% 阈值应立即触发清仓。
+    # 持有 25 天（≥22 天阈值）且 trailing 未 arm，同样 5% 浮盈：硬二元立即清仓。
     strategy.liquidating = False
     strategy.close_reason = ""
     history_long = [daily(i, 10.5) for i in range(1, 26)]
     requests = strategy.on_daily(history_long, [], account, 25, False)
     assert any(item.side == "SELL" and item.purpose == "PERMANENT" for item in requests)
     assert strategy.liquidating is True
-    # close_reason 带实际持有天数与降阈后的止盈百分比
-    assert "3%" in strategy.close_reason
-    assert "25" in strategy.close_reason
+    # close_reason 是「未 arm 即清」口径，不再是旧 override 的 3% 止盈。
+    assert "未arm即清" in strategy.close_reason
+    assert "22" in strategy.close_reason
+    assert "3%" not in strategy.close_reason
 
 
-def test_max_holding_days_override_requires_both_fields():
-    """只配 max_holding_days 不配 holding_tp_override：保持原止盈，不降阈。"""
+def test_max_holding_days_hard_binary_needs_only_max_holding_days():
+    """硬二元只需 max_holding_days 即生效（不再要求 holding_tp_override 同时配置）。
+
+    旧逻辑要求 max_holding_days 与 holding_tp_override 同时配置才降阈；新逻辑
+    max_holding_days 单独驱动「未 arm 即清」，holding_tp_override 已废弃。
+    """
     account = funded_account()
     config = StrategyConfig(
         slippage_bps=0, volume_participation=1.0, max_holding_days=22,
@@ -131,7 +137,9 @@ def test_max_holding_days_override_requires_both_fields():
     strategy.last_add_session = 0
     strategy.round_entry_date = "2025-01-01"
     history = [daily(i, 10.5) for i in range(1, 30)]
-    assert strategy.on_daily(history, [], account, 29, False) == []
+    requests = strategy.on_daily(history, [], account, 29, False)
+    assert any(item.side == "SELL" and item.purpose == "PERMANENT" for item in requests)
+    assert "未arm即清" in strategy.close_reason
 
 
 def test_force_exit_holding_days_liquidates_when_held_long():
