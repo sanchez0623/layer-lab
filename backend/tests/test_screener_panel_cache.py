@@ -121,6 +121,8 @@ def _screener_config() -> ScreenerConfig:
         enable_fundamental_veto=False,
         min_amount=0.0,
         min_avg_amount_20d=0.0,
+        # 钉死 B1 收紧前的宽松阈值：本测试验证 daily_panel 缓存一致性，非阈值本身。
+        chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
     )
 
 

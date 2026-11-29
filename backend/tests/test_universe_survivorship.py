@@ -173,6 +173,8 @@ def test_recency_filter_excludes_long_delisted(tmp_path):
     config = ScreenerConfig(
         boards=[BOARD_GEM], enable_fundamental_veto=False,
         l0_ret20_open=0.05,  # 平盘指数 ret20=0 < 0.05 → 开门
+        # 钉死 B1 前宽松阈值（本组验证兜底 recency 过滤，非阈值本身）
+        chg20_min=None, chg_window_days=20, l1_stabilize_days=0, min_amount=5e8,
     )
     result = run_screener(store, None, config)
     selected = {candidate.code for candidate in result.pool}
@@ -189,6 +191,7 @@ def test_recency_filter_is_what_excludes_delisted(tmp_path):
     config = ScreenerConfig(
         boards=[BOARD_GEM], enable_fundamental_veto=False,
         l0_ret20_open=0.05, min_recent_trade_days=260,
+        chg20_min=None, chg_window_days=20, l1_stabilize_days=0, min_amount=5e8,
     )
     result = run_screener(store, None, config)
     selected = {candidate.code for candidate in result.pool}
@@ -208,6 +211,7 @@ def test_recency_filter_uses_as_of_not_today(tmp_path):
     config = ScreenerConfig(
         boards=[BOARD_GEM], enable_fundamental_veto=False,
         l0_ret20_open=0.05,
+        chg20_min=None, chg_window_days=20, l1_stabilize_days=0, min_amount=5e8,
     )
     result = run_screener(store, None, config, as_of=early_as_of)
     selected = {candidate.code for candidate in result.pool}

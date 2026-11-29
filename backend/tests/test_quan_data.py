@@ -526,6 +526,9 @@ def test_app_uses_quan_source_and_screener_runs(quan_dir, tmp_path, monkeypatch)
         json={"config": {
             "enable_fundamental_veto": False, "min_amount": 0,
             "min_avg_amount_20d": 0, "chg20_max": -0.10, "week52_drawdown": 0.2,
+            # 钉死 B1 前宽松阈值（本测试验证 quan 数据源跑通选股，非阈值本身）
+            "chg20_min": None, "chg_window_days": 20, "l1_stabilize_days": 0,
+            "l0_ret20_open": None,
         }},
     )
     assert response.status_code == 200, response.text

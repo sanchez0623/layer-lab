@@ -98,7 +98,10 @@ def _build_store(path, *, gate_up: bool = False) -> UniverseStore:
 
 def _run(store, **overrides) -> dict:
     options: dict = {
-        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False),
+        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            # 钉死 B1 收紧前宽松阈值：本文件验证漏斗轮动撮合/换票/做T 机制，非阈值本身。
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
         "initial_cash": 4_000_000.0, "config": StrategyConfig(),
         "start_date": "2025-08-20", "end_date": "2025-12-31",
     }
@@ -228,7 +231,10 @@ def test_funnel_resume_equivalence_matches_full_run(tmp_path):
 
     store = _build_store(tmp_path / "u.db")
     options = {
-        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False),
+        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            # 钉死 B1 收紧前宽松阈值：本文件验证漏斗轮动撮合/换票/做T 机制，非阈值本身。
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
         "initial_cash": 4_000_000.0, "config": StrategyConfig(),
         "start_date": "2025-08-20", "end_date": "2025-12-31",
     }
@@ -635,7 +641,10 @@ def test_funnel_etf_sells_once_stock_selected(tmp_path, monkeypatch):
     store = _build_store(tmp_path / "u.db", gate_up=True)
     engine = FunnelRotationBacktest(
         store=store, market=_DummyMarket(),
-        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False),
+        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            # 钉死 B1 收紧前宽松阈值：本文件验证漏斗轮动撮合/换票/做T 机制，非阈值本身。
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
         initial_cash=1_000_000.0,
         config=StrategyConfig(etf_beta_enabled=False),
         start_date="2025-08-20", end_date="2025-08-25", name="etf互斥测试",
@@ -671,7 +680,10 @@ def test_funnel_etf_does_not_enter_when_stock_target_exists(tmp_path, monkeypatc
     store = _build_store(tmp_path / "u.db", gate_up=True)
     engine = FunnelRotationBacktest(
         store=store, market=_DummyMarket(),
-        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False),
+        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            # 钉死 B1 收紧前宽松阈值：本文件验证漏斗轮动撮合/换票/做T 机制，非阈值本身。
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
         initial_cash=1_000_000.0,
         config=StrategyConfig(etf_beta_enabled=False),
         start_date="2025-08-20", end_date="2025-08-25", name="etf互斥测试2",
@@ -854,7 +866,10 @@ def _beta_engine(tmp_path, monkeypatch, *, config: StrategyConfig,
     store = _build_store(tmp_path / "u.db", gate_up=True)
     engine = FunnelRotationBacktest(
         store=store, market=_DummyMarket(),
-        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False),
+        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            # 钉死 B1 收紧前宽松阈值：本文件验证漏斗轮动撮合/换票/做T 机制，非阈值本身。
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
         initial_cash=1_000_000.0,
         config=StrategyConfig(etf_beta_enabled=False),
         start_date="2025-08-20", end_date="2025-08-25", name="beta保护测试",

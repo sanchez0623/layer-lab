@@ -2,7 +2,8 @@
 
 层次语义：
 - L0 大盘同步门：对应板块指数近 20 日收益 < 0 才开门；两板块都关 → 空仓等待。
-- L1 A1 超跌：20 日跌幅 < ``chg20_max`` 且距 52 周高回撤 ≥ ``week52_drawdown``。
+- L1 A1 超跌：``chg_window_days``（默认 63）日涨幅落在 ``(chg20_min, chg20_max)``（默认 -25%~-15%）
+  且距 52 周高回撤 ≥ ``week52_drawdown``，并要求 ``l1_stabilize_days``（默认 3）日企稳。
 - L2 一票否决：ST/退市/-U/上市不足/当日涨幅过高/黑名单 + 财务深筛。
 - L3 容量：当日成交额与 20 日均额门槛。
 - L4 排序取第一：按 Chg20D 升序逐只深筛，通过者进 ``eligible`` 供池内轮动。
@@ -97,16 +98,23 @@ def _normalize_blacklist(values: Sequence[str]) -> set[str]:
 class ScreenerConfig:
     boards: list[str] = field(default_factory=lambda: ["创业板", "科创板"])
     chg20_max: float = -0.15            # L1: Chg20D < -15%
+    # chg20_min（B1 收紧）：L1 超跌带的下限。默认 -0.25 → 只保留 -0.25 < Chg20D < -0.15
+    # 的「深跌未崩盘」甜区，排除已自由落体（追高/接飞刀）的标的。None = 关闭下限（旧行为）。
+    chg20_min: float | None = -0.25
     week52_drawdown: float = 0.30       # L1: Close < High250 × (1-0.30)
-    # ---- L1 企稳（开关，默认全关 = 原行为，向后兼容）----------------------
+    # chg_window_days（B1 收紧）：Chg20D 指标的回看窗口（交易日）。默认从 20 改为 63
+    # （更长趋势窗口），过滤掉只是短期急跌、中期趋势并未走坏的标的。
+    # 字段名保留 chg20_* 仅作历史沿用，实际窗口由本字段驱动（base = close[-(N+1)]）。
+    chg_window_days: int = 63
+    # ---- L1 企稳（B1 收紧：l1_stabilize_days 默认由 0 提高到 3）----------------
     # 深跌股均值回归最怕「价值陷阱」：跌了还继续跌。以下参数要求入选时已有企稳信号，
-    # 避免选到仍在下杀、只跌不反弹的标的。默认全关（False/0/None）保持原 L1 行为。
+    # 避免选到仍在下杀、只跌不反弹的标的。
     # 注意：策略按 chg20d 选最深（最可能价值陷阱），企稳信号是收紧方向。
     l1_above_ma20: bool = False          # 要求 close > 20日均线（站上均线 = 企稳）
-    l1_stabilize_days: int = 0           # 要求 close > 近 N 日最低（止跌；0 = 关闭）
+    l1_stabilize_days: int = 3           # 要求 close > 近 N 日最低（止跌；0 = 关闭）。B1: 0→3
     l1_min_rebound: float | None = None  # 要求 chg20d > 该值（防自由落体；None = 关闭）
     day_change_max: float = 0.05        # L2: 当日涨幅 > 5% 否决
-    min_amount: float = 5e8             # L3: 当日成交额 ≥ 5亿
+    min_amount: float = 8e8             # L3: 当日成交额 ≥ 8亿（B1: 5亿→8亿流动性门槛）
     min_avg_amount_20d: float = 5e8     # L3: 20日均成交额 ≥ 5亿
     min_listing_sessions: int = 6       # L2: 上市不足 6 个交易日否决
     exclude_st: bool = True
@@ -116,11 +124,12 @@ class ScreenerConfig:
     max_deep_checks: int = 10           # L4 逐只深筛上限
     blacklist: list[str] = field(default_factory=list)
     # L0 大盘同步门放宽（激进方案）：
-    # - l0_ret20_open: 指数近 20 日收益 < 此阈值即开门（默认 None = < 0 才开，即原行为）。
+    # - l0_ret20_open: 指数近 20 日收益 < 此阈值即开门。B1 收紧定稿默认 -0.03：
+    #   指数近 20 日跌超 3% 才开门（原 None = < 0 才开，现要求更深的大盘弱势）。
     # - l0_stock_bypass_chg20d: 即使 L0 关门，若该板块内存在 Chg20D < 此阈值的标的，
     #   也为这些标的单独开门（默认 None = 关闭该旁路）。
     # 目的：把「大盘弱势才做多超跌」放宽为「大盘弱势 **或** 个股深度超跌」，提高资金利用率。
-    l0_ret20_open: float | None = None
+    l0_ret20_open: float | None = -0.03
     l0_stock_bypass_chg20d: float | None = None
     # 兜底过滤：候选票在 as_of 之前最近 N 个交易日内必须有有效日线（close>0）。
     # 用于挡住「退市整理期最后几天还有日线但注定退市」的边界票，以及长期停牌/已退市
@@ -154,6 +163,17 @@ class ScreenerConfig:
             if not -1 <= value < 0:
                 raise ValueError("l1_min_rebound 必须是 [-1,0) 内的小数（None = 关闭）")
             self.l1_min_rebound = value
+        # B1: chg20_min 校验（仿 l1_min_rebound）：None = 关闭下限；非 None 须在 [-1,0) 内。
+        if self.chg20_min is not None:
+            value = float(self.chg20_min)
+            if not -1 <= value < 0:
+                raise ValueError("chg20_min 必须是 [-1,0) 内的小数（None = 关闭超跌下限）")
+            self.chg20_min = value
+        # B1: chg_window_days 校验：Chg20D 回看窗口（交易日），至少 2 根才能算收益。
+        chg_window = int(self.chg_window_days)
+        if chg_window < 2:
+            raise ValueError("chg_window_days 必须至少为 2（Chg20D 回看窗口，交易日）")
+        self.chg_window_days = chg_window
         self.max_deep_checks = max(0, int(self.max_deep_checks))
         self.blacklist = [str(item) for item in (self.blacklist or [])]
 
@@ -496,10 +516,10 @@ class ScreenerService:
             "coverage": self.store.coverage(),
             "sources": sources,
             "notes": [
-                "L0 大盘同步门：板块指数近20日收益 < 0 才开门；指数缺失按开门降级处理。",
-                "L1 A1 超跌：20日跌幅 < -15% 且距52周高回撤 ≥ 30%。",
+                "L0 大盘同步门：板块指数近20日收益 < l0_ret20_open（默认 -3%）才开门；指数缺失按开门降级处理。",
+                "L1 A1 超跌：chg_window_days（默认63）日涨幅落在 (chg20_min, chg20_max)=(-25%,-15%) 且距52周高回撤 ≥ 30%，并要求 l1_stabilize_days（默认3）日企稳。",
                 "L2 一票否决：ST/退市/-U/上市不足6个交易日/当日涨幅>5%/黑名单，外加财务深筛。",
-                "L3 容量：当日成交额与20日均额均 ≥ 5亿。",
+                "L3 容量：当日成交额 ≥ min_amount（默认8亿）且20日均额 ≥ min_avg_amount_20d（默认5亿）。",
                 "L4 排序：pool 按 Chg20D 升序逐只深筛，通过者进 eligible，first = eligible[0]。",
                 "L2 部分否决项数据源未覆盖（非标审计/资金占用/立案调查/解禁洪峰），需人工复核。",
             ],
@@ -706,7 +726,8 @@ def run_screener(
             )
         for row in target_rows:
             bars = _bar_window(history.get(row.code, []), as_of_text)
-            if len(bars) < 21:
+            chg_need = cfg.chg_window_days + 1  # B1: Chg20D 窗口（默认 63 → 需 64 根）
+            if len(bars) < chg_need:
                 continue
             # 兜底过滤（行情自然淘汰）：as_of 前最近 N 个交易日内必须有有效日线。
             # 末根日线太陈旧（< recent_cutoff）说明该票已退市或长期停牌，不可选；
@@ -717,7 +738,7 @@ def run_screener(
             ):
                 continue
             close = bars[-1].close
-            base = bars[-21].close
+            base = bars[-chg_need].close
             if close <= 0 or base <= 0:
                 continue
             chg20d = close / base - 1
@@ -725,7 +746,12 @@ def run_screener(
             if week52_high <= 0:
                 continue
             drawdown = 1 - close / week52_high
-            if not (chg20d < cfg.chg20_max and close < week52_high * (1 - cfg.week52_drawdown)):
+            # B1: L1 超跌带 = chg20_min < chg20d < chg20_max（chg20_min 默认 -0.25，
+            # 排除已自由落体的追高/接飞刀标的；None = 不设下限，向后兼容旧行为）。
+            oversold_band = chg20d < cfg.chg20_max
+            if cfg.chg20_min is not None:
+                oversold_band = oversold_band and chg20d > float(cfg.chg20_min)
+            if not (oversold_band and close < week52_high * (1 - cfg.week52_drawdown)):
                 continue
             # L1 企稳（开关，默认全关 = 原行为）：深跌入选后要求已有止跌/企稳信号，
             # 避免选到仍在下杀的价值陷阱。bars 已保证 ≥21 根（上面 len(bars)<21 兜底）。
@@ -793,12 +819,13 @@ def run_screener(
             if price_now is None or price_now <= 0:
                 continue
             bars = bars_by_code.get(candidate.code, [])
-            if len(bars) < 21 or bars[-21].close <= 0:
+            chg_need = cfg.chg_window_days + 1
+            if len(bars) < chg_need or bars[-chg_need].close <= 0:
                 continue
             prev_close = _opt_float(quote.get("prev_close")) or candidate.prev_close
             candidate.close = price_now
             candidate.prev_close = prev_close
-            candidate.chg20d = price_now / bars[-21].close - 1
+            candidate.chg20d = price_now / bars[-chg_need].close - 1
             candidate.day_change = price_now / prev_close - 1 if prev_close > 0 else candidate.day_change
             amount = _opt_float(quote.get("amount"))
             if amount is not None:

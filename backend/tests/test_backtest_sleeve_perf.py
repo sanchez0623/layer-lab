@@ -316,7 +316,10 @@ def _reference_strategy_factory():
 
 def _make_options():
     return {
-        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False),
+        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            # 钉死 B1 收紧前宽松阈值：本文件验证 beta 腿资金占用快慢路径一致性，非阈值本身。
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
         "initial_cash": 4_000_000.0, "config": StrategyConfig(),
         "start_date": "2025-08-20", "end_date": "2025-12-31",
     }

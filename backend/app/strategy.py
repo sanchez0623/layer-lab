@@ -1214,6 +1214,18 @@ class LayeredTStrategy(Strategy):
                         reason="T日尾盘截止平T" if cutoff_day == "T+0" else "T+1尾盘截止平T",
                     )]
                 return []
+            # 做T腿专属止损：T 仓价格收益 ≤ t_stop_loss_pct（默认 -1.5%）时立即平T，
+            # 砍断亏损做T。放在尾盘硬截止之后、净利止盈之前——止损优先于继续持有。
+            # 0 = 关闭（向后兼容旧行为）。
+            if self.config.t_stop_loss_pct < 0 and can_sell:
+                t_price_return = bar.close / average_t_price - 1
+                if t_price_return <= self.config.t_stop_loss_pct:
+                    self.t_exit_submitted = True
+                    return [OrderRequest(
+                        symbol=bar.symbol, side="SELL", quantity=quantity, purpose="T",
+                        execution_mode="NEXT_BAR",
+                        reason=f"T止损{abs(self.config.t_stop_loss_pct)*100:.1f}%",
+                    )]
             # 净利止盈：达到目标价即平T（T0 当天满足就当天做完，无需等到 T1）。
             # 整体止盈/风控清仓时 _liquidation_requests 会一并平掉T仓，作为兜底退出路径。
             if bar.close >= target and can_sell:
@@ -1223,7 +1235,10 @@ class LayeredTStrategy(Strategy):
                     execution_mode="NEXT_BAR", reason="T净利止盈",
                 )]
             return []
-        if current_time < datetime.strptime("09:35", "%H:%M").time() or current_time >= datetime.strptime("14:00", "%H:%M").time():
+        # 做T入场窗口：下限 t_entry_start（默认 11:00，避开开盘高波动）、上界 14:00。
+        # t_entry_start 可配置（设 09:35 可恢复上午追跌窗口）。
+        entry_start = datetime.strptime(self.config.t_entry_start, "%H:%M").time()
+        if current_time < entry_start or current_time >= datetime.strptime("14:00", "%H:%M").time():
             return []
         if not self._t_eligible(history, bar, account, live_turnover=live_turnover,
                                 live_bid=live_bid, live_ask=live_ask,

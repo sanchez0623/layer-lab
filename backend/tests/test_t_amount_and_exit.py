@@ -59,8 +59,8 @@ def _make_account(sequence_index: int) -> BrokerAccount:
 
 
 def _t_buy_bar(minute: int = 40) -> Bar:
-    """做T开仓时段（09:35–14:00）内的 5 分钟 bar，close=100。"""
-    return _m5(datetime(2026, 11, 10, 10, minute), 100.0)
+    """做T开仓时段（t_entry_start=11:00–14:00）内的 5 分钟 bar，close=100。"""
+    return _m5(datetime(2026, 11, 10, 11, minute), 100.0)
 
 
 def test_t_amount_follows_current_installment_stage():

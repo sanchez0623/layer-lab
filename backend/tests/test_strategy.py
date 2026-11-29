@@ -250,7 +250,7 @@ def test_holding_days_counts_only_bars_after_entry():
 
 
 def test_t_min_base_entries_default_allows_first_entry():
-    """做T门槛 t_min_base_entries：默认 1（首笔建仓后即可做T）；=4 回到旧行为。
+    """做T门槛 t_min_base_entries：默认 3（B3：≥3 笔底仓才做T，防刚建仓就T）；=4 回到旧行为。
 
     直接测 _t_eligible 的 sequence 门槛：构造满足振幅/换手/盘口/价差的 bar，
     只让 sequence_index 变化，验证门槛由 t_min_base_entries 控制。
@@ -265,10 +265,13 @@ def test_t_min_base_entries_default_allows_first_entry():
 
     history = [daily(i, 10.0, low=9.6) for i in range(1, 6)]
 
-    # 默认 t_min_base_entries=1：sequence_index=1 即过门槛
+    # 默认 t_min_base_entries=3：sequence_index=1 未过门槛、=3 过门槛
+    strategy = LayeredTStrategy(StrategyConfig(slippage_bps=0, volume_participation=1.0))
     account = funded_account()
     account.sequence_index = 1
-    strategy = LayeredTStrategy(StrategyConfig(slippage_bps=0, volume_participation=1.0))
+    assert strategy._t_eligible(history, make_bar(), account,
+                                daily_amplitude=0.05, daily_turnover_rate=0.05) is False
+    account.sequence_index = 3
     assert strategy._t_eligible(history, make_bar(), account,
                                 daily_amplitude=0.05, daily_turnover_rate=0.05) is True
 
@@ -345,11 +348,11 @@ def test_a3_tier_off_keeps_original_strict_a3():
 
 
 def test_default_a3_relaxation_enabled():
-    """默认值即放宽：oversold_volume_ratio=0.80、a3_require_new_low=False、t_min_base_entries=1。"""
+    """默认值即放宽：oversold_volume_ratio=0.80、a3_require_new_low=False、t_min_base_entries=3（B3）。"""
     cfg = StrategyConfig()
     assert cfg.oversold_volume_ratio == 0.80
     assert cfg.a3_require_new_low is False
-    assert cfg.t_min_base_entries == 1
+    assert cfg.t_min_base_entries == 3
 
 
 def test_account_track_includes_t_net_spread():
@@ -424,7 +427,8 @@ def test_deep_drop_t_bypasses_sequence_gate():
     """深跌幅当日做T：当日跌幅 ≥ t_deep_drop_pct(10%) 时，sequence_index=1 也过门槛。
 
     显式 t_min_base_entries=4：本用例依赖「底仓笔数门槛拦下」，
-    不能隐式依赖默认值（默认值已改为 1，见 feat/t-gate-and-a3-relax）。
+    不能隐式依赖默认值（B3 起默认值已改为 3）。
+    B3 起 t_deep_drop_pct 默认 None（禁用旁路），此处显式开启以验证机制仍可用。
     """
     def deep_drop_bar(drop_pct: float) -> Bar:
         bar = daily(6, 10.0 * (1 - drop_pct), low=10.0 * (1 - drop_pct) * 0.99,
@@ -440,6 +444,7 @@ def test_deep_drop_t_bypasses_sequence_gate():
     account.sequence_index = 1
     strategy = LayeredTStrategy(StrategyConfig(
         slippage_bps=0, volume_participation=1.0, t_min_base_entries=4,
+        t_deep_drop_pct=0.10,
     ))
     assert strategy._t_eligible(history, deep_drop_bar(0.12), account,
                                 daily_amplitude=0.05, daily_turnover_rate=0.05) is True

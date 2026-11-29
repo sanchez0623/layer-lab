@@ -118,12 +118,12 @@ def test_same_day_add_blocks_t_permanent_priority():
 
 
 def test_no_add_today_t_fires_normally():
-    """当日未加仓（盘中 10:00，加仓窗口未到）→ 做T正常发单（回归护栏，闸不误拦）。"""
+    """当日未加仓（盘中 11:30，加仓窗口未到、做T窗口内）→ 做T正常发单（回归护栏，闸不误拦）。"""
     acct, strat, hist = _funded_account_with_base()
     _start_day(acct, strat, DAY_D)
     assert strat.add_submitted_date is None  # 今日尚未加仓
 
-    m10 = _m5(datetime(2026, 11, 10, 10, 0), 107.0)
+    m10 = _m5(datetime(2026, 11, 10, 11, 30), 107.0)
     orders = strat.on_intraday(history=hist, recent_bars=[m10], bar=m10,
                                account=acct, session_index=200, **LIVE)
     t_orders = [o for o in orders if o.purpose == "T"]
@@ -145,7 +145,7 @@ def test_next_day_t_resumes_after_add():
     # 次日盘中做T：add_submitted_date 已被 new_day 清空（属昨日），闸不拦 → 做T恢复。
     _start_day(acct, strat, DAY_D1)
     assert strat.add_submitted_date is None
-    m_next = _m5(datetime(2026, 11, 11, 10, 0), 107.0)
+    m_next = _m5(datetime(2026, 11, 11, 11, 30), 107.0)
     orders = strat.on_intraday(history=hist, recent_bars=[m_next], bar=m_next,
                                account=acct, session_index=210, **LIVE)
     assert any(o.purpose == "T" for o in orders)

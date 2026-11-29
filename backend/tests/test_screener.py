@@ -92,7 +92,15 @@ def open_indices(store: UniverseStore) -> None:
 
 
 def cfg(**overrides) -> ScreenerConfig:
-    base: dict = {"enable_fundamental_veto": False, "boards": [BOARD_GEM, BOARD_STAR]}
+    # 这批「漏斗机制」回归测试沿用 B1 收紧前的宽松参数（显式钉死），以隔离变量——
+    # 它们验证 L0–L4 的过滤/排序/否决逻辑，而非阈值本身。B1 收紧后的新默认值
+    # （chg20_min/chg_window_days/l1_stabilize_days/l0_ret20_open/min_amount）
+    # 由 test_b1_screener_threshold_tightening.py 单独覆盖。
+    base: dict = {
+        "enable_fundamental_veto": False, "boards": [BOARD_GEM, BOARD_STAR],
+        "chg20_min": None, "chg_window_days": 20, "l1_stabilize_days": 0,
+        "l0_ret20_open": None, "min_amount": 5e8,
+    }
     base.update(overrides)
     return ScreenerConfig(**base)
 
@@ -296,10 +304,10 @@ def test_l1_stabilize_validation():
     assert parsed.l1_above_ma20 is True
     assert parsed.l1_stabilize_days == 5
     assert parsed.l1_min_rebound == -0.25
-    # 默认全部关闭（向后兼容）。
+    # 默认：l1_above_ma20 关闭、l1_min_rebound 关闭；l1_stabilize_days 经 B1 收紧为 3。
     default = ScreenerConfig()
     assert default.l1_above_ma20 is False
-    assert default.l1_stabilize_days == 0
+    assert default.l1_stabilize_days == 3
     assert default.l1_min_rebound is None
 
 

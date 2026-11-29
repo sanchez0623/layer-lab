@@ -188,9 +188,10 @@ class StrategyConfig:
     # 老账户无该快照时 _returns 自动回落 permanent_cost（自愈，不崩）。
     stop_loss_anchor: str = "first_entry"
     # 做T准入四阈值（可视化可调，见模拟盘「做 T 准入门槛」面板与回测页）：
-    # 近 5 根平均振幅下限（0.04 = 4%）、换手率区间 [0.03, 0.12]、
+    # 近 5 根平均振幅下限（0.035 = 3.5%）、换手率区间 [0.03, 0.12]、
     # 期望净利下限（振幅扣掉一次往返成本后仍需 ≥ 0.03）。
-    t_min_amplitude: float = 0.04
+    # B3 调优：振幅门槛 0.04 → 0.035（波动门槛略降，配合更紧的止损/更早截止控风险）。
+    t_min_amplitude: float = 0.035
     t_min_turnover: float = 0.03
     t_max_turnover: float = 0.12
     t_min_expected_net_spread: float = 0.03
@@ -199,19 +200,29 @@ class StrategyConfig:
     t_target_spread: float = 0.015
     # 做T净利止盈阈值：扣掉双边佣金/经手费/证管费/过户费/印花税/滑点后净赚该比例即平T（0~1 小数）。
     # 目标价 = T仓均价 ×(1 + t_target_net_spread + 往返成本估算)，成本估算见 strategy._t_roundtrip_cost。
-    t_target_net_spread: float = 0.03
+    # B3 调优：0.03 → 0.012（1.2%），更现实的目标净价差，避免目标过高长期挂不住、T 腿拖累组合。
+    t_target_net_spread: float = 0.012
     # 做T资金硬截止：截止日到达该时刻（HH:MM，24小时制）仍未止盈则无条件尾盘强平。
     # 截止日由 t_exit_cutoff_day 指定（T+0 = 建仓当日，T+1 = 次日，默认）。
     # 默认 T+1 即「T0 当日不强平（可持有到 T1）」，保证做T资金最迟在 T+1 收盘前了结。
     t_exit_cutoff: str = "14:50"
     # 做T硬截止的截止日口径：T+0 = 建仓当日到点即强平（做T资金当日必须了结）；
     # T+1（默认）= 次日尾盘截止，T0 当日不强平。校验见 __post_init__。
+    # B3 调优：默认 T+1 保持不变（不强撑到 T+2+，做T资金最迟 T+1 收盘前了结）。
     t_exit_cutoff_day: str = "T+1"
+    # 做T入场窗口下限（HH:MM，24小时制）：当日该时刻之前不做T，避开开盘高波动。
+    # 校验见 __post_init__。上界仍是 14:00（on_intraday 硬编码）。
+    # B3 调优：默认 11:00，关闭上午追跌窗口（原硬编码 09:35）。
+    t_entry_start: str = "11:00"
     deep_loss_threshold: float = -0.10
     # 硬止损（开关：0 = 关闭，负值 = 启用）。持仓价格收益 ≤ stop_loss_pct 时立即清仓，
     # 不等 force_exit_holding_days 强平。与 deep_loss_threshold（只记录深亏日期不触发）
     # 不同——这是真正触发平仓的止损线。默认 0 = 关闭（向后兼容）。
     stop_loss_pct: float = 0.0
+    # 做T腿专属硬止损（开关：0 = 关闭，负值 = 启用）。T 仓价格收益 ≤ t_stop_loss_pct 时
+    # 立即平掉 T 腿（不等净利止盈/尾盘截止），砍断亏损做T。校验见 __post_init__（[-1,0]，仿 stop_loss_pct）。
+    # B3 调优：默认 -0.015 = -1.5%，比底仓止损更紧，做T是超短交易，浮亏到线即走。
+    t_stop_loss_pct: float = -0.015
     # 硬二元「未 arm 即清」（实验 M1）的截止交易日：持有 ≥N 个交易日后，若 trailing
     # 尚未 arm（trailing_armed=False），立即清仓（不论浮盈/浮亏/横盘，+8% 也清）——
     # 「弱家」路径，消除旧「超期降阈 arm trailing」制造的低位锚亏损 bug。已 arm 的赢家
@@ -239,13 +250,14 @@ class StrategyConfig:
     # 做T 占用（t_cost）不计入个股腿预算（见 strategy._add_cap_blocked）。
     max_invested_pct: float = 0.60
     # 做T底仓笔数门槛：累计底仓（sequence_index）达到该笔数才允许做T准入（1~16 笔）。
-    # 之前硬编码为 4（「第5笔起正T」），现改为可配置；默认 1 让做T在首笔建仓后即可启用。
-    # 深跌幅当日做T仍可绕过（见 t_deep_drop_pct）。
-    t_min_base_entries: int = 1
+    # 之前硬编码为 4（「第5笔起正T」），现改为可配置。
+    # B3 调优：默认 1 → 3，当日已有 ≥3 笔底仓买入才允许做T，防止刚建仓就T。
+    # 深跌幅当日做T旁路见 t_deep_drop_pct（B3 默认已禁用）。
+    t_min_base_entries: int = 3
     # 深跌幅当日做T：当日盘中跌幅（相对前收盘）≥ 此阈值时，绕过底仓笔数门槛
-    # （sequence_index≥4）允许做T。默认 0.10（20cm 板 -10% 极端恐慌线），
-    # 但可调到更低门槛。None = 关闭；__post_init__ 校验：非 None 时须 (0,1]。
-    t_deep_drop_pct: float | None = 0.10
+    # 允许做T。None = 关闭（B3 调优默认禁用：移除「深跌加仓/恐慌做T」这类逻辑）。
+    # 开启时须 (0,1]；strategy._t_eligible 仅在非 None 时启用该旁路。
+    t_deep_drop_pct: float | None = None
     # ---- 指数 beta 腿（ETF）------------------------------------------------
     # 个股轮动空仓期间，用创业板 ETF 承接 beta，避免「大门关闭 → 整段上涨 0 收益」。
     # 与个股互斥：选到股票时先卖 ETF 再建个股仓；ETF 期间不占用轮动序列。
@@ -364,6 +376,11 @@ class StrategyConfig:
             datetime.strptime(self.t_exit_cutoff, "%H:%M")
         except (TypeError, ValueError):
             raise ValueError("t_exit_cutoff 必须是合法的 HH:MM 时间（做T尾盘强平截止点）")
+        # 做T入场窗口下限：合法 HH:MM。须早于上界 14:00（on_intraday 硬编码）。
+        try:
+            datetime.strptime(self.t_entry_start, "%H:%M")
+        except (TypeError, ValueError):
+            raise ValueError("t_entry_start 必须是合法的 HH:MM 时间（做T入场窗口下限）")
         # 做T硬截止的截止日：只允许 T+0（建仓当日）/ T+1（次日，默认）两档。
         # 在源头拦下拼写错误（如 "T0"/"t+1"），避免面板选了却悄悄退回默认口径。
         if self.t_exit_cutoff_day not in ("T+0", "T+1"):
@@ -396,6 +413,10 @@ class StrategyConfig:
         if not -1 <= float(self.stop_loss_pct) <= 0:
             raise ValueError("stop_loss_pct 必须在 [-1, 0] 内（0 = 关闭，负值 = 止损比例）")
         self.stop_loss_pct = float(self.stop_loss_pct)
+        # 做T腿专属止损：0 = 关闭；负值须在 [-1, 0) 内（如 -0.015 = -1.5%）。
+        if not -1 <= float(self.t_stop_loss_pct) <= 0:
+            raise ValueError("t_stop_loss_pct 必须在 [-1, 0] 内（0 = 关闭，负值 = T腿止损比例）")
+        self.t_stop_loss_pct = float(self.t_stop_loss_pct)
         self.installment_amounts = [float(x) for x in self.installment_amounts]
         # ---- ETF beta 腿校验 -------------------------------------------------
         symbol = str(self.etf_symbol or "").strip().lower()
