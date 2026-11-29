@@ -428,13 +428,12 @@ class StrategyConfig:
         # 双腿预算（并存模式）：个股腿 max_invested_pct + beta 腿 etf_position_pct ≤ 1.0。
         # 两腿分摊同一笔权益，相加不得超过总权益（个股≤60% + beta≤40% ≤100%）。
         # 互斥模式（etf_beta_coexist=False）两腿不同时持有，无此联合约束。
+        # 超预算时不报错，而是自动把 beta 腿夹到剩余额度（1.0 - 个股腿），保证开并存永不撞墙；
+        # 这样默认组合（如 max_invested_pct=0.6 + 遗留 etf_position_pct=0.5）开并存会自动调和到 0.6+0.4。
         if self.etf_beta_coexist and (
             float(self.max_invested_pct) + float(self.etf_position_pct) > 1.0 + 1e-9
         ):
-            raise ValueError(
-                "并存模式下 max_invested_pct + etf_position_pct 必须不超过 1.0"
-                f"（双腿预算不超总权益，当前 {self.max_invested_pct} + {self.etf_position_pct}）"
-            )
+            self.etf_position_pct = max(0.0, 1.0 - float(self.max_invested_pct))
         if not 0 < float(self.etf_hard_stop_pct) < 1:
             raise ValueError("etf_hard_stop_pct 必须在 (0,1) 内")
         if not 0 <= float(self.etf_entry_max_deviation or 0.0) < 1:

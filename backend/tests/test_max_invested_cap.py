@@ -153,10 +153,12 @@ def test_max_invested_pct_validation():
 # 改动 2：ETF beta 双腿预算（并存模式 ≤100%）
 # ---------------------------------------------------------------------------
 
-def test_dual_leg_budget_validation_rejects_over_100():
-    """并存模式下 max_invested_pct + etf_position_pct > 1 → ValueError。"""
-    with pytest.raises(ValueError):
-        StrategyConfig(etf_beta_coexist=True, max_invested_pct=0.70, etf_position_pct=0.40)
+def test_dual_leg_budget_autoclamps_over_100():
+    """并存模式下 max_invested_pct + etf_position_pct > 1 → 自动夹取 etf 腿到剩余额度（不报错）。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=0.70, etf_position_pct=0.40)
+    # etf 腿被夹到 1.0 - 0.70 = 0.30，两腿合计恰好 1.0
+    assert cfg.etf_position_pct == pytest.approx(0.30)
+    assert cfg.max_invested_pct + cfg.etf_position_pct <= 1.0 + 1e-9
 
 
 def test_dual_leg_budget_allows_sum_within_100():
