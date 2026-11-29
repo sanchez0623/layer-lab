@@ -255,6 +255,11 @@ class AccountConfigRequest(BaseModel):
     # 硬止损（开关：0 = 关闭，负值 = 启用）。持仓价格收益 ≤ 止损线即立即清仓，
     # 不等 force_exit_holding_days 强平。与 deep_loss_threshold（只记录不触发）不同。
     stop_loss_pct: float | None = Field(default=None, ge=-1, le=0)
+    # 止损模式（fixed=固定 / atr=ATR 自适应）+ ATR 三参数；回测与模拟盘共用（架构原则 1）。
+    stop_loss_mode: str | None = Field(default=None, pattern=r"^(fixed|atr)$")
+    stop_loss_atr_mult: float | None = Field(default=None, gt=0)
+    stop_loss_atr_floor: float | None = Field(default=None, gt=0, le=1)
+    stop_loss_atr_cap: float | None = Field(default=None, gt=0, le=1)
     # 加仓按档位先松后紧（A3 浮亏信号逐档加严）；false = 全档统一原始 A3。
     add_tier_strict: bool | None = None
     # 16 笔金额的规模口径：fixed=绝对金额（默认，向后兼容）/
@@ -668,7 +673,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.5.0",
+        version="3.6.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

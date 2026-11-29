@@ -73,6 +73,14 @@ export interface StrategyConfig {
   force_exit_holding_days?: number;
   /** 硬止损（小数，0 = 关闭，-0.10 = -10% 止损）：持仓价格收益 ≤ 该线即立即清仓，不等最大持仓天数强平 */
   stop_loss_pct?: number;
+  /** 止损模式：fixed=固定 stop_loss_pct（默认）/ atr=ATR 自适应（高波动股给更宽止损） */
+  stop_loss_mode?: 'fixed' | 'atr';
+  /** ATR 自适应止损的 ATR 倍数（幅度 = mult × ATR / 价格，默认 2.0）；仅 stop_loss_mode='atr' 生效 */
+  stop_loss_atr_mult?: number;
+  /** ATR 自适应止损幅度下限（小数，0.10 = 10%）：低波动股收紧到此 */
+  stop_loss_atr_floor?: number;
+  /** ATR 自适应止损幅度上限（小数，0.25 = 25%）：高波动股最宽到此 */
+  stop_loss_atr_cap?: number;
   /** 加仓按档位先松后紧：A3 浮亏信号随 16 笔序列档位逐级加严（false = 全档统一原始 A3） */
   add_tier_strict?: boolean;
   /** 深跌幅当日做T：日内跌幅 ≥ 该值（小数，0.10 = 10%）绕过底仓笔数门槛；null/0 = 关闭 */

@@ -219,6 +219,18 @@ class StrategyConfig:
     # 不等 force_exit_holding_days 强平。与 deep_loss_threshold（只记录深亏日期不触发）
     # 不同——这是真正触发平仓的止损线。默认 0 = 关闭（向后兼容）。
     stop_loss_pct: float = 0.0
+    # 止损模式：fixed=固定 stop_loss_pct（旧行为）/ atr=ATR 自适应（高波动股给更宽止损）。
+    # atr 模式下生效止损 = -clamp(stop_loss_atr_floor, stop_loss_atr_mult×ATR/价格,
+    # stop_loss_atr_cap)，照搬 trailing 的 ATR 自适应 clamp 模式（strategy._atr /
+    # _effective_trailing_drawdown）。回测与模拟盘共用本字段（架构原则 1），随账户/回测
+    # 快照生效（架构原则 3）。校验见 __post_init__（非法值 400）。
+    stop_loss_mode: str = "fixed"
+    # ATR 自适应止损的 ATR 倍数（幅度 = mult × ATR / 价格）。默认 2.0，与 trailing 一致。
+    stop_loss_atr_mult: float = 2.0
+    # ATR 自适应止损幅度下限（0.10 = 10%）：低波动股收紧到该幅度，避免止损过窄被震荡扫掉。
+    stop_loss_atr_floor: float = 0.10
+    # ATR 自适应止损幅度上限（0.25 = 25%）：高波动股最宽到此，避免止损过宽、单笔亏损失控。
+    stop_loss_atr_cap: float = 0.25
     # 做T腿专属硬止损（开关：0 = 关闭，负值 = 启用）。T 仓价格收益 ≤ t_stop_loss_pct 时
     # 立即平掉 T 腿（不等净利止盈/尾盘截止），砍断亏损做T。校验见 __post_init__（[-1,0]，仿 stop_loss_pct）。
     # B3 调优：默认 -0.015 = -1.5%，比底仓止损更紧，做T是超短交易，浮亏到线即走。
@@ -413,6 +425,24 @@ class StrategyConfig:
         if not -1 <= float(self.stop_loss_pct) <= 0:
             raise ValueError("stop_loss_pct 必须在 [-1, 0] 内（0 = 关闭，负值 = 止损比例）")
         self.stop_loss_pct = float(self.stop_loss_pct)
+        # 止损模式：fixed/atr 二选一（atr = ATR 自适应幅度，见 strategy._effective_stop_loss）。
+        if self.stop_loss_mode not in ("fixed", "atr"):
+            raise ValueError("stop_loss_mode 必须是 fixed/atr 之一")
+        # ATR 自适应止损的 ATR 倍数：正数（幅度 = mult × ATR / 价格）。
+        if float(self.stop_loss_atr_mult) <= 0:
+            raise ValueError("stop_loss_atr_mult 必须为正数（ATR 倍数）")
+        self.stop_loss_atr_mult = float(self.stop_loss_atr_mult)
+        # ATR 自适应幅度上下限：均在 (0,1]，且 floor <= cap（否则 clamp 区间为空、自适应失效）。
+        for name in ("stop_loss_atr_floor", "stop_loss_atr_cap"):
+            value = float(getattr(self, name))
+            if not 0 < value <= 1:
+                raise ValueError(f"{name} 必须在 (0,1] 内（ATR 自适应止损幅度上下限）")
+            setattr(self, name, value)
+        if self.stop_loss_atr_floor > self.stop_loss_atr_cap:
+            raise ValueError(
+                "stop_loss_atr_floor（自适应止损幅度下限）必须小于等于 stop_loss_atr_cap"
+                f"（当前 {self.stop_loss_atr_floor} > {self.stop_loss_atr_cap}）"
+            )
         # 做T腿专属止损：0 = 关闭；负值须在 [-1, 0) 内（如 -0.015 = -1.5%）。
         if not -1 <= float(self.t_stop_loss_pct) <= 0:
             raise ValueError("t_stop_loss_pct 必须在 [-1, 0] 内（0 = 关闭，负值 = T腿止损比例）")
@@ -423,17 +453,16 @@ class StrategyConfig:
         if not re.fullmatch(r"(sh|sz)\.\d{6}", symbol):
             raise ValueError("etf_symbol 必须是 sh/sz 前缀的 6 位代码（如 sz.159915）")
         self.etf_symbol = symbol
-        if not 0 < float(self.etf_position_pct) <= 1:
-            raise ValueError("etf_position_pct 必须在 (0,1] 内（占账户权益比例）")
-        # 双腿预算（并存模式）：个股腿 max_invested_pct + beta 腿 etf_position_pct ≤ 1.0。
-        # 两腿分摊同一笔权益，相加不得超过总权益（个股≤60% + beta≤40% ≤100%）。
-        # 互斥模式（etf_beta_coexist=False）两腿不同时持有，无此联合约束。
-        # 超预算时不报错，而是自动把 beta 腿夹到剩余额度（1.0 - 个股腿），保证开并存永不撞墙；
-        # 这样默认组合（如 max_invested_pct=0.6 + 遗留 etf_position_pct=0.5）开并存会自动调和到 0.6+0.4。
-        if self.etf_beta_coexist and (
-            float(self.max_invested_pct) + float(self.etf_position_pct) > 1.0 + 1e-9
-        ):
-            self.etf_position_pct = max(0.0, 1.0 - float(self.max_invested_pct))
+        if not 0 < float(self.etf_position_pct) <= 0.5:
+            raise ValueError("etf_position_pct 必须在 (0, 0.5] 内（ETF 底仓占账户权益比例，上限 50%）")
+        self.etf_position_pct = float(self.etf_position_pct)
+        # 双腿预算（新语义，个股优先 / ETF 让位）：
+        #   个股腿 max_invested_pct 可占满 100%（满仓优先，1.0 合法）；
+        #   ETF 底仓 etf_position_pct 单腿封顶 50%（上面已校验）。
+        # 不再要求并存模式「两腿相加 ≤ 1.0」——因为个股腿可满仓，两腿相加可 >1.0
+        # （如 1.0 + 0.5）。个股买入现金不足时由 strategy 层卖 ETF 套钱补缺口
+        # （ETF 是个股的资金储备池，被个股挤占时让位），见 strategy._beta_funding_request。
+        # 旧「相加 >1.0 自动夹取 etf 腿」的静态约束已移除（会破坏「个股满仓 + ETF 底仓」）。
         if not 0 < float(self.etf_hard_stop_pct) < 1:
             raise ValueError("etf_hard_stop_pct 必须在 (0,1) 内")
         if not 0 <= float(self.etf_entry_max_deviation or 0.0) < 1:

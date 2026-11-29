@@ -5,8 +5,9 @@
    现成字段）达到 ``equity × max_invested_pct`` 后，日线加仓（``on_daily``）与
    尾盘加仓（``_tail_add_requests``）**都不再发新的加仓单**——硬顶、先到先停、
    剩余档位不补。做T 占用（t_cost）不计入个股腿预算。
-2. 双腿预算：并存模式（``etf_beta_coexist=True``）下 ``max_invested_pct +
-   etf_position_pct`` 必须 ≤ 1.0，``__post_init__`` 联合校验；≤ 1.0 正常放行。
+2. 双腿预算（新语义）：个股腿可满仓（``max_invested_pct`` 可到 1.0），ETF 底仓
+   ``etf_position_pct`` 单腿封顶 50%；并存模式不再要求两腿相加 ≤1.0、不再夹取 etf 腿
+   （ETF 是个股的资金储备池，被个股挤占时让位，现金不足由 strategy 卖 ETF 补缺口）。
 
 资金/风控改动，按 AGENTS.md 铁律补 pytest。
 """
@@ -153,22 +154,32 @@ def test_max_invested_pct_validation():
 # 改动 2：ETF beta 双腿预算（并存模式 ≤100%）
 # ---------------------------------------------------------------------------
 
-def test_dual_leg_budget_autoclamps_over_100():
-    """并存模式下 max_invested_pct + etf_position_pct > 1 → 自动夹取 etf 腿到剩余额度（不报错）。"""
+def test_dual_leg_budget_no_longer_autoclamps_over_100():
+    """新语义：并存模式不再要求两腿相加 ≤1.0，也不再把 etf 腿夹到剩余额度。
+
+    个股腿可满仓（max_invested_pct 可到 1.0），ETF 底仓是被个股挤占时让位的资金储备池，
+    故 0.70 + 0.40 = 1.10 > 1.0 也放行，etf_position_pct 保持 0.40（≤0.5 单腿上限）不被夹取。
+    """
     cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=0.70, etf_position_pct=0.40)
-    # etf 腿被夹到 1.0 - 0.70 = 0.30，两腿合计恰好 1.0
-    assert cfg.etf_position_pct == pytest.approx(0.30)
-    assert cfg.max_invested_pct + cfg.etf_position_pct <= 1.0 + 1e-9
+    assert cfg.etf_position_pct == pytest.approx(0.40)  # 不再夹到 0.30
+    assert cfg.max_invested_pct + cfg.etf_position_pct > 1.0  # 相加 >100% 合法
+
+
+def test_dual_leg_budget_full_exposure_plus_etf_reserve():
+    """个股满仓 1.0 + ETF 底仓 0.5（上限）并存放行——「个股优先 + ETF 储备」的目标组合。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=1.0, etf_position_pct=0.5)
+    assert cfg.max_invested_pct == pytest.approx(1.0)
+    assert cfg.etf_position_pct == pytest.approx(0.5)
 
 
 def test_dual_leg_budget_allows_sum_within_100():
-    """并存模式下两腿相加 ≤ 1.0（0.60 + 0.40 = 1.0）→ 正常放行。"""
+    """并存模式下两腿相加 ≤ 1.0（0.60 + 0.40 = 1.0）→ 正常放行（向后兼容）。"""
     cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=0.60, etf_position_pct=0.40)
     assert cfg.max_invested_pct + cfg.etf_position_pct == pytest.approx(1.0)
 
 
 def test_dual_leg_budget_boundary_exactly_100_ok():
-    """恰好 = 1.0 放行（容差 1e-9），不因浮点误差误拒。"""
+    """恰好 = 1.0 放行，不因浮点误差误拒。"""
     cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=0.6, etf_position_pct=0.4)
     assert cfg.etf_beta_coexist is True
 
@@ -178,3 +189,94 @@ def test_mutual_exclusive_mode_no_dual_leg_constraint():
     cfg = StrategyConfig(etf_beta_coexist=False, max_invested_pct=0.80, etf_position_pct=0.40)
     assert cfg.etf_beta_coexist is False
     assert cfg.max_invested_pct + cfg.etf_position_pct > 1.0
+
+
+def test_max_invested_pct_full_exposure_1_0_is_legal():
+    """max_invested_pct=1.0（满仓）合法——放开个股封顶到 100% 的目标值。"""
+    assert StrategyConfig(max_invested_pct=1.0).max_invested_pct == pytest.approx(1.0)
+
+
+def test_etf_position_pct_capped_at_50():
+    """ETF 底仓单腿上限 50%：0.5 合法；>0.5 → ValueError（单腿校验保留）。"""
+    assert StrategyConfig(etf_position_pct=0.5).etf_position_pct == pytest.approx(0.5)
+    for bad in (0.51, 0.6, 1.0):
+        with pytest.raises(ValueError):
+            StrategyConfig(etf_position_pct=bad)
+
+
+# ---------------------------------------------------------------------------
+# 改动 3：个股优先、ETF 补流动性（卖 ETF 补个股缺口）
+# ---------------------------------------------------------------------------
+
+ETF = "sz.159915"
+
+
+def _coexist_account_with_beta(cfg: StrategyConfig, *, cash: float) -> BrokerAccount:
+    acct = BrokerAccount(initial_cash=4_000_000.0, config=cfg, name="t")
+    etf = acct.position(ETF)
+    etf.beta_qty = 1_000_000
+    etf.beta_cost = 2_000_000.0
+    etf.last_price = 2.0
+    acct.cash = cash
+    return acct
+
+
+def test_beta_funding_request_emits_sell_on_cash_shortfall():
+    """并存模式：个股加仓现金不足 → 返回 BETA 卖单补缺口（份数按缺口/价、取整到 step）。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF)
+    acct = _coexist_account_with_beta(cfg, cash=10_000.0)
+    strat = LayeredTStrategy(cfg)
+    req = strat._beta_funding_request(acct, needed_amount=1_000_000.0)
+    assert req is not None
+    assert req.side == "SELL" and req.purpose == "BETA" and req.symbol == ETF
+    # 缺口 = 1_000_000×1.002 − 10_000 = 992_000；价 2.0 → 496_000 份（已是 100 整数倍）
+    assert req.quantity == 496_000
+
+
+def test_beta_funding_request_none_when_no_shortfall():
+    """现金充足（无缺口）→ 不发 ETF 卖单。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF)
+    acct = _coexist_account_with_beta(cfg, cash=4_000_000.0)
+    req = LayeredTStrategy(cfg)._beta_funding_request(acct, needed_amount=100_000.0)
+    assert req is None
+
+
+def test_beta_funding_request_none_in_mutual_exclusive_mode():
+    """互斥模式（默认）：持仓期间无 ETF 可卖，返回 None（选到个股已先清 ETF）。"""
+    cfg = StrategyConfig(etf_beta_coexist=False, etf_symbol=ETF)
+    acct = _coexist_account_with_beta(cfg, cash=10_000.0)
+    assert LayeredTStrategy(cfg)._beta_funding_request(acct, needed_amount=1_000_000.0) is None
+
+
+def test_beta_funding_request_none_without_beta_position():
+    """并存但无 BETA 仓位 → None。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF)
+    acct = BrokerAccount(initial_cash=4_000_000.0, config=cfg, name="t")
+    acct.cash = 10_000.0
+    assert LayeredTStrategy(cfg)._beta_funding_request(acct, needed_amount=1_000_000.0) is None
+
+
+def test_daily_add_prepends_beta_funding_before_buy():
+    """日线加仓现金不足时，on_daily 返回的请求把 ETF 补流动性卖单排在个股买单之前。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF,
+                         max_invested_pct=1.0, min_add_gap_days=0,
+                         slippage_bps=0, volume_participation=1.0)
+    acct = _coexist_account_with_beta(cfg, cash=10_000.0)
+    # 建立个股底仓（日线加仓要求已有永久仓、seq≥1）。
+    stock = acct.position(SYM)
+    stock.permanent_qty = 600
+    stock.permanent_cost = 61_800.0
+    stock.last_price = 103.0
+    acct.sequence_index = 1
+    strat = LayeredTStrategy(cfg)
+    strat.last_add_price = 103.0
+    strat.last_add_session = 100
+    strat.round_entry_date = None
+    spec = [(100, 103, 97), (108, 115, 105), (104, 107, 101),
+            (106, 109, 102), (107, 108, 105)]  # 末根触发「浮盈右侧回撤」加仓信号
+    hist = [_daily(BASE_DAY + timedelta(days=6 + i), c, h, l)
+            for i, (c, h, l) in enumerate(spec)]
+    orders = strat.on_daily(hist, [], acct, session_index=300, has_intraday=False)
+    assert len(orders) == 2
+    assert orders[0].purpose == "BETA" and orders[0].side == "SELL"  # 先卖 ETF 套钱
+    assert orders[1].side == "BUY" and orders[1].purpose == "PERMANENT"  # 再买个股

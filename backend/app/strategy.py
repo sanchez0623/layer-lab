@@ -540,6 +540,34 @@ class LayeredTStrategy(Strategy):
             return floor
         return min(cap, max(floor, 2.0 * atr / price))
 
+    def _effective_stop_loss(self, history: list[Bar], bar: Bar) -> float:
+        """硬止损生效阈值（负数，如 -0.10 = -10%），照搬 trailing 的 ATR 自适应 clamp 模式。
+
+        - ``stop_loss_mode == "fixed"``：固定返回 ``stop_loss_pct``（旧行为，如 -0.10）。
+        - ``stop_loss_mode == "atr"``：``-clamp(stop_loss_atr_floor,
+          stop_loss_atr_mult × ATR / 价格, stop_loss_atr_cap)``——高波动股（大 ATR）给更宽
+          止损（幅度大→更负，不误杀），低波动股收紧到 floor（抗震荡磨损）。ATR 复用
+          ``_atr``（atr_period），每根 bar 重算（决策时点口径）。价格 ≤0 或 ATR=0 →
+          回落 floor 幅度（取负）。
+
+        注意符号：止损是负数（触发条件 ``price_return <= 生效阈值``），ATR 自适应算出的
+        是幅度（正数），取负后返回。默认 ``stop_loss_mode="fixed"`` 且 ``stop_loss_pct=0``
+        时返回 0（= 关闭），与旧行为逐字一致（调用方还以 ``stop_loss_pct < 0`` 作启用开关）。
+        """
+        fixed = self.config.stop_loss_pct
+        if self.config.stop_loss_mode != "atr":
+            return fixed
+        floor = self.config.stop_loss_atr_floor
+        cap = self.config.stop_loss_atr_cap
+        price = float(bar.close) if bar.close else 0.0
+        if price <= 0:
+            return -floor
+        atr = self._atr(history, self.config.atr_period)
+        if atr <= 0:
+            return -floor
+        magnitude = min(cap, max(floor, self.config.stop_loss_atr_mult * atr / price))
+        return -magnitude
+
     def _holding_days(self, history: list[Bar]) -> int:
         """本轮持有交易日数：history 里严格晚于建仓日的 bar 数量。
 
@@ -592,12 +620,15 @@ class LayeredTStrategy(Strategy):
                                            tp_overridden, bar, account, mode)
             if result is not None:
                 return result
-        # 硬止损（开关：stop_loss_pct < 0 才启用，0 = 关闭）。持仓价格收益 ≤ 止损线即
-        # 立即清仓，不等 force_exit_holding_days 强平。放在止盈检查之后（止盈优先）、
-        # 强平之前（止损先于超期兜底）——浮亏到线即离场，不再等背离/回撤/超期信号。
-        if self.config.stop_loss_pct < 0 and price_return <= self.config.stop_loss_pct:
+        # 硬止损（开关：fixed 模式 stop_loss_pct < 0 才启用、0 = 关闭；atr 模式恒启用）。
+        # 生效阈值走 _effective_stop_loss（fixed=固定 / atr=ATR 自适应幅度，负数）。
+        # 持仓价格收益 ≤ 生效阈值即立即清仓，不等 force_exit_holding_days 强平。放在止盈
+        # 检查之后（止盈优先）、强平之前（止损先于超期兜底）——浮亏到线即离场。
+        effective_stop = self._effective_stop_loss(history, bar)
+        stop_enabled = self.config.stop_loss_mode == "atr" or self.config.stop_loss_pct < 0
+        if stop_enabled and price_return <= effective_stop:
             self.liquidating = True
-            self.close_reason = f"止损{abs(self.config.stop_loss_pct) * 100:.0f}%"
+            self.close_reason = f"止损{abs(effective_stop) * 100:.0f}%"
             self._set_close_signal("止损", bar, account)
             return self._liquidation_requests(position, mode)
         # 硬二元「未 arm 即清」（实验 M1）：持有 ≥max_holding_days 交易日且 trailing 尚未
@@ -738,6 +769,10 @@ class LayeredTStrategy(Strategy):
         signal = self._add_signal(history, account)
         if signal and not self._add_cap_blocked(account):
             amount = self._installment_amount(account, account.sequence_index)
+            # 个股优先、ETF 补流动性（并存模式）：现金不足时先卖 ETF 套钱（排在 BUY 前）。
+            funding = self._beta_funding_request(account, amount)
+            if funding is not None:
+                return [funding, self._buy_request(bar, amount, signal)]
             return [self._buy_request(bar, amount, signal)]
         return []
 
@@ -755,6 +790,46 @@ class LayeredTStrategy(Strategy):
         """
         budget = float(self.config.max_invested_pct) * float(account.equity)
         return float(account.permanent_cost) >= budget
+
+    def _beta_funding_request(self, account: BrokerAccount, needed_amount: float) -> OrderRequest | None:
+        """个股优先、ETF 补流动性（并存模式）：个股买入现金不足时卖 ETF 套钱补缺口。
+
+        新双腿预算语义下个股腿可满仓（max_invested_pct 可到 1.0），ETF 底仓是个股的
+        资金储备池——被个股挤占时让位。当一笔个股买入（加仓/首仓）的 ``needed_amount``
+        超出 ``available_cash`` 时，按 ETF 现价把缺口折算成 BETA 卖出份数（向上取整到
+        step、封顶全部 T+1 可卖 BETA 仓位），返回一笔 BETA SELL。调用方须把它排在个股
+        BUY 之前：日线加仓/首仓的个股 BUY 是 NEXT_OPEN（次开执行），而本 ETF 卖单在
+        回测日循环里随隔夜 NEXT_OPEN 先于个股次开撮合（backtest.py「卖出回款优先到账」），
+        共用同一现金池的 broker 因此能在个股买单成交前拿到回款。
+
+        仅在 ``etf_beta_coexist=True``（并存模式，个股持仓期间仍持 ETF）且确有缺口时发单；
+        互斥模式（默认）选到个股已先清 ETF、持仓期间无 ETF 可卖，返回 None。缺口 ≤0 /
+        无 BETA 仓位 / 无有效价 → None。份数不足板块最小申报（min_qty）则放弃（凑不出整手）。
+        """
+        if not self.config.etf_beta_coexist:
+            return None
+        symbol = self.config.etf_symbol
+        position = account.positions.get(symbol)
+        sellable = position.beta_sellable_qty if position else 0
+        if sellable <= 0:
+            return None
+        price = float(position.last_price or 0.0)
+        if price <= 0:
+            return None
+        # 1.002 预留费用，与 broker/_beta_target_quantity 的「留 0.2% 给费用」口径一致。
+        gap = needed_amount * 1.002 - float(account.available_cash)
+        if gap <= 0:
+            return None
+        rules = rules_for(symbol)
+        step = rules.step or 100
+        min_qty = rules.min_qty or step
+        quantity = min(int(math.ceil(gap / price / step) * step), sellable)
+        if quantity < min_qty:
+            return None
+        return OrderRequest(
+            symbol=symbol, side="SELL", quantity=quantity, purpose="BETA",
+            execution_mode="NEXT_OPEN", reason="个股买入现金不足，卖ETF补流动性",
+        )
 
     def _add_signal(self, history: list[Bar], account: BrokerAccount) -> str:
         """加仓信号：浮盈右侧回撤 / 浮亏超跌A3（日线与盘中合成日线共用同一口径）。"""

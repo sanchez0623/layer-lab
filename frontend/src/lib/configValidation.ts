@@ -29,6 +29,10 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   t_min_base_entries: '做 T 底仓笔数门槛',
   force_exit_holding_days: '最大持仓天数',
   stop_loss_pct: '硬止损',
+  stop_loss_mode: '止损模式',
+  stop_loss_atr_mult: 'ATR 止损倍数',
+  stop_loss_atr_floor: 'ATR 止损幅度下限',
+  stop_loss_atr_cap: 'ATR 止损幅度上限',
   price_take_profit: '价格轨止盈',
   account_take_profit: '账户轨止盈',
   volume_participation: '成交量参与上限',
@@ -131,6 +135,28 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
   if (stopLoss !== undefined && !(isNum(stopLoss) && stopLoss >= -1 && stopLoss <= 0)) {
     issue('stop_loss_pct', '须为 -100%~0 之间（0 = 关闭，负值 = 止损比例）');
   }
+  // 止损模式：fixed / atr 二选一；atr 模式下校验 ATR 三参数（mult>0；floor/cap 在 (0,100%] 且 floor<=cap）。
+  const stopLossMode = config.stop_loss_mode;
+  if (stopLossMode !== undefined && !['fixed', 'atr'].includes(stopLossMode)) {
+    issue('stop_loss_mode', '须为 fixed / atr 之一');
+  }
+  if (config.stop_loss_mode === 'atr') {
+    const mult = config.stop_loss_atr_mult;
+    if (mult !== undefined && !(isNum(mult) && mult > 0)) {
+      issue('stop_loss_atr_mult', '须为正数（ATR 倍数）');
+    }
+    for (const field of ['stop_loss_atr_floor', 'stop_loss_atr_cap'] as const) {
+      const value = config[field];
+      if (value !== undefined && !(isNum(value) && value > 0 && value <= 1)) {
+        issue(field, '须为 0~100%（不含 0）的百分数');
+      }
+    }
+    const floor = config.stop_loss_atr_floor;
+    const cap = config.stop_loss_atr_cap;
+    if (isNum(floor) && isNum(cap) && floor > cap) {
+      issue('stop_loss_atr_floor', '须 ≤ ATR 止损幅度上限（cap）');
+    }
+  }
 
   // ---- 止盈阈值 --------------------------------------------------------------
   // 价格轨/账户轨止盈：必须为 (0, 100%] 的百分数；价格轨阈值是超期降阈的基准，
@@ -167,8 +193,8 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
       issue('etf_symbol', '须为 sh/sz 前缀的 6 位代码（如 sz.159915）');
     }
     const position = config.etf_position_pct;
-    if (!(isNum(position) && position > 0 && position <= 1)) {
-      issue('etf_position_pct', '须为 1~100% 的百分数');
+    if (!(isNum(position) && position > 0 && position <= 0.5)) {
+      issue('etf_position_pct', '须为 1~50% 的百分数（ETF 底仓上限 50%，个股腿可满仓）');
     }
     const stop = config.etf_hard_stop_pct;
     if (!(isNum(stop) && stop > 0 && stop < 1)) {

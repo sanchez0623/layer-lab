@@ -64,6 +64,11 @@ const fallbackConfig: StrategyConfig = {
   force_exit_holding_days: 0,
   // 硬止损：持仓价格收益 ≤ 该线立即清仓（0 = 关闭，负值 = 止损比例）。
   stop_loss_pct: 0,
+  // 止损模式：fixed=固定止损 / atr=ATR 自适应（高波动股给更宽止损）。须登记在 fallbackConfig。
+  stop_loss_mode: 'fixed',
+  stop_loss_atr_mult: 2.0,
+  stop_loss_atr_floor: 0.10,
+  stop_loss_atr_cap: 0.25,
   // 加仓按档位先松后紧：A3 浮亏信号逐档加严（档1 最松 → 档4 = 原始 A3）。
   add_tier_strict: true,
   // 深跌幅当日做T：日内跌幅 ≥ 该值绕过底仓笔数门槛（大于 0 即可，不强制 ≥10%；0 = 关闭）。
@@ -1115,9 +1120,29 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                     <Field label="最大持仓天数" hint="持有 ≥N 个交易日后无条件强平（兜底）；0 = 不限" error={configIssues.force_exit_holding_days}>
                       <NumberInput unit="交易日" min={0} max={250} step={1} value={config.force_exit_holding_days ?? 0} onChange={(value) => updateConfig('force_exit_holding_days', Number(value))} />
                     </Field>
-                    <Field label="硬止损（%）" hint="持仓浮亏达该比例立即清仓（不等最大持仓天数强平）；0 = 关闭" error={configIssues.stop_loss_pct}>
-                      <NumberInput unit="%" min={-100} max={0} step={1} value={config.stop_loss_pct != null ? Number((config.stop_loss_pct * 100).toFixed(1)) : 0} onChange={(value) => updateConfig('stop_loss_pct', Number(value) / 100)} />
+                    <Field label="止损模式" hint="fixed=固定止损（下方百分比）；atr=ATR 自适应（高波动股给更宽止损、低波动收紧，按 clamp(下限, 倍数×ATR/价格, 上限)）" error={configIssues.stop_loss_mode}>
+                      <SelectField value={config.stop_loss_mode ?? 'fixed'} onValueChange={(value) => updateConfig('stop_loss_mode', value as StrategyConfig['stop_loss_mode'])} options={[
+                        { value: 'fixed', label: '固定止损' },
+                        { value: 'atr', label: 'ATR 自适应' },
+                      ]} />
                     </Field>
+                    {config.stop_loss_mode === 'atr' ? (
+                      <>
+                        <Field label="ATR 倍数" hint="止损幅度 = 倍数 × ATR / 价格（默认 2.0）" error={configIssues.stop_loss_atr_mult}>
+                          <NumberInput unit="×" min={0.1} max={10} step={0.1} value={config.stop_loss_atr_mult ?? 2.0} onChange={(value) => updateConfig('stop_loss_atr_mult', Number(value))} />
+                        </Field>
+                        <Field label="幅度下限（%）" hint="低波动股收紧到该止损幅度（默认 10%）" error={configIssues.stop_loss_atr_floor}>
+                          <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.stop_loss_atr_floor ?? 0.10) * 100).toFixed(1))} onChange={(value) => updateConfig('stop_loss_atr_floor', Number(value) / 100)} />
+                        </Field>
+                        <Field label="幅度上限（%）" hint="高波动股最宽到此止损幅度（默认 25%）" error={configIssues.stop_loss_atr_cap}>
+                          <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.stop_loss_atr_cap ?? 0.25) * 100).toFixed(1))} onChange={(value) => updateConfig('stop_loss_atr_cap', Number(value) / 100)} />
+                        </Field>
+                      </>
+                    ) : (
+                      <Field label="硬止损（%）" hint="持仓浮亏达该比例立即清仓（不等最大持仓天数强平）；0 = 关闭" error={configIssues.stop_loss_pct}>
+                        <NumberInput unit="%" min={-100} max={0} step={1} value={config.stop_loss_pct != null ? Number((config.stop_loss_pct * 100).toFixed(1)) : 0} onChange={(value) => updateConfig('stop_loss_pct', Number(value) / 100)} />
+                      </Field>
+                    )}
                   </FormGrid>
                 </div>
 
@@ -1152,8 +1177,8 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                             { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' },
                           ]} />
                         </Field>
-                        <Field label="仓位（占权益 %）" hint="空仓时买入的 ETF 市值占账户权益比例" error={configIssues.etf_position_pct}>
-                          <NumberInput unit="%" min={1} max={100} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
+                        <Field label="仓位（占权益 %）" hint="空仓时买入的 ETF 市值占账户权益比例（上限 50%，个股腿可满仓）" error={configIssues.etf_position_pct}>
+                          <NumberInput unit="%" min={1} max={50} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
                         </Field>
                         <Field label="入场均线（日）" hint="创业板指收盘站上该均线才持 ETF" error={configIssues.etf_entry_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_entry_ma_days ?? 60} onChange={(value) => updateConfig('etf_entry_ma_days', Number(value))} /></Field>
                         <Field label="出场均线（日）" hint="创业板指收盘跌破该均线清 ETF" error={configIssues.etf_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_exit_ma_days', Number(value))} /></Field>
