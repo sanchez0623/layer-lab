@@ -270,41 +270,115 @@ def _equity_point_index(dates: list[str], day: str) -> int:
     return bisect_right(dates, day) - 1
 
 
+def _round_opening_equity(
+    account: BrokerAccount, trades: list[Fill], withdrawals: list[Any],
+    curve: list[dict[str, Any]], start_date: str, start_index: int,
+) -> float | None:
+    """账户在本轮**开仓瞬间**（本轮第一笔买入成交之前）的权益。
+
+    口径与回测 ``_new_round`` 的 ``start_equity`` 对齐：都是「本轮开仓那一刻」的
+    账户权益。模拟盘没有开仓瞬间的快照，这里从**上一交易日净值快照**出发，逐笔
+    重放「快照之后、本轮首买之前」的成交与提现，得到开仓瞬间的现金 / 个股持仓 /
+    ETF 腿，再求和成权益。
+
+    这修复了「同一日上一轮平仓 + 本轮开仓」时的基线错位：旧口径取**前一日**净值
+    作基线，而前一日净值还包含上一轮未平的持仓与当日盈亏，导致本轮吸收上一轮的
+    当日损益（典型表现：轮次刚开仓就显示大额虚亏 / 虚盈）。用开仓瞬间权益作基线后，
+    - 上一轮同日平仓：基线 = 上一轮平仓后的权益（不再含上一轮持仓）；
+    - 上一轮更早平仓：基线 = 前一日净值 + 当日提现/成交修正（与旧行为一致）；
+    - 本轮开仓当天的提现（左开右闭，归上一轮）：已从现金流出，基线必须扣除，
+      否则会被错算成本轮的亏损。
+
+    无任何早于建仓日的净值快照时：首轮从 ``initial_cash`` 出发（旧首轮口径）；
+    非首轮返回 ``None``（不瞎补，与旧行为一致）。快照缺详细字段（现金/持仓，
+    仅测试手工曲线会缺，生产恒带全字段）时退回「前一日净值作基线」（旧口径）。
+    """
+    dates = [str(point.get("date") or "") for point in curve]
+    prev_index = bisect_left(dates, start_date) - 1
+
+    def _withdraw_day_and_amount(item: Any) -> tuple[str, float]:
+        if isinstance(item, dict):
+            return str(item.get("date") or ""), float(item.get("amount") or 0.0)
+        return str(getattr(item, "date", "") or ""), float(getattr(item, "amount", 0.0) or 0.0)
+
+    if prev_index < 0:
+        # 没有早于建仓日的快照。首轮（无前序成交）：基线 = 初始现金 - 开仓前提现。
+        # 非首轮无法定基线，返回 None（调用方据此标 pnl=None，不硬算）。
+        if start_index != 0:
+            return None
+        cash = float(account.initial_cash)
+        for w in withdrawals:
+            day, amount = _withdraw_day_and_amount(w)
+            if day <= start_date:
+                cash -= amount
+        return money(cash)
+    prev = curve[prev_index]
+    prev_date = str(prev.get("date") or "")
+    # 旧口径兜底：快照缺详细字段时无法重放，退回「前一日净值作基线」。
+    if "cash" not in prev:
+        return money(float(prev.get("equity") or 0.0))
+    cash = float(prev.get("cash") or 0.0)
+    market_value = float(prev.get("market_value") or 0.0)
+    position_qty = float(prev.get("position_qty") or 0.0)
+    stock_price = market_value / position_qty if position_qty > 0 else 0.0
+    beta_qty = float(prev.get("beta_qty") or 0.0)
+    beta_value = float(prev.get("beta_value") or 0.0)
+    beta_price = beta_value / beta_qty if beta_qty > 0 else 0.0
+    # 重放「快照之后、本轮首买之前」的成交（含上一轮同日平仓的卖出、ETF 腿成交）。
+    for fill in trades[:start_index]:
+        if _fill_date(fill) <= prev_date:
+            continue
+        delta = int(fill.quantity) if fill.side == "BUY" else -int(fill.quantity)
+        amount = float(fill.amount or 0.0)
+        fee = float(fill.total_fee or 0.0)
+        if fill.purpose == "BETA":
+            if fill.side == "BUY":
+                cash -= amount + fee
+            else:
+                cash += amount - fee
+            beta_qty += delta
+            beta_price = float(fill.price)
+            beta_value = beta_qty * beta_price
+        else:
+            if fill.side == "BUY":
+                cash -= amount + fee
+            else:
+                cash += amount - fee
+            position_qty += delta
+            stock_price = float(fill.price)
+    # 快照之后、本轮开仓前的提现（开仓当日提现属于上一轮，但已流出账户，基线扣除）。
+    for w in withdrawals:
+        day, amount = _withdraw_day_and_amount(w)
+        if prev_date < day <= start_date:
+            cash -= amount
+    return money(cash + position_qty * stock_price + beta_value)
+
+
 def _round_pnl(
     account: BrokerAccount, dates: list[str], equity_by_date: dict[str, float],
     start_date: str, end_day: str, *, closed: bool, is_first_round: bool,
-    withdraw_in_round: float,
+    opening_equity: float | None,
 ) -> tuple[float | None, bool]:
     """轮次 pnl + 是否近似（``approx``）。
 
-    口径与回测一致：``pnl = 区间最后一个交易日 equity − 轮次起始前一日 equity``。
-    - 有前一日净值点：CLOSED 用区间末净值差；OPEN 用**当前** ``account.equity``
-      收尾（当前未平轮次没有「已实现收尾」，只能按当前状态算），都精确；
-    - 缺前一日净值点（净值序列从本轮中途才开始）：首轮用
-      ``equity + 轮内提现 − initial_cash`` 近似，标 ``approx=True``；后续轮次不瞎补；
-    - 完全没有 paper_equity 数据（新账户首日）：``pnl=None``、``approx=False``，
-      不用现金流口径硬算一个假的轮次收益。
+    口径与回测一致：``pnl = 当前权益（或区间末净值） − 轮次开仓瞬间权益``
+    （净值口径，不再叠加轮内提现；提现由 ``decompose_round_pnl`` 分腿时加回个股腿）。
+    ``opening_equity`` 由 ``_round_opening_equity`` 算得，缺失（非首轮且无早于建仓日
+    的净值快照）时 ``pnl=None``、``approx=False``，不硬算。
     """
     if not dates:
         return None, False
     end_index = _equity_point_index(dates, end_day)
     if closed and (end_index < 0 or dates[end_index] < start_date):
         return None, False
-    # 严格早于建仓日的最后一个净值点 = 轮次前一日基准。
-    previous_index = bisect_left(dates, start_date) - 1
-    if previous_index >= 0:
-        baseline = equity_by_date[dates[previous_index]]
-        if not closed:
-            return money(account.equity + withdraw_in_round - baseline), False
-        # CLOSED：区间末日不是净值点时（例如盘中清仓、当日快照未落），用最后一个
-        # 不晚于末日的净值点，并标记近似，避免把缺口当成「当日 0 波动」。
-        approx = dates[end_index] != end_day
-        return money(equity_by_date[dates[end_index]] - baseline), approx
-    if not is_first_round:
+    if opening_equity is None:
         return None, False
-    if closed:
-        return money(equity_by_date[dates[end_index]] + withdraw_in_round - account.initial_cash), True
-    return money(account.equity + withdraw_in_round - account.initial_cash), True
+    if not closed:
+        return money(account.equity - opening_equity), False
+    # CLOSED：区间末日不是净值点时（例如盘中清仓、当日快照未落），用最后一个
+    # 不晚于末日的净值点，并标记近似，避免把缺口当成「当日 0 波动」。
+    approx = dates[end_index] != end_day
+    return money(equity_by_date[dates[end_index]] - opening_equity), approx
 
 
 def _holding_days(
@@ -442,10 +516,13 @@ def paper_rounds(
             if fill.purpose == "T" and fill.side == "SELL"
         ))
         withdraw_in_round = money(_round_withdraw_total(withdrawals, start_date, as_of))
+        opening_equity = _round_opening_equity(
+            account, trades, withdrawals, curve, start_date, start_index,
+        )
         pnl, approx = _round_pnl(
             account, dates, equity_by_date, start_date, as_of,
             closed=closed, is_first_round=number == 1,
-            withdraw_in_round=withdraw_in_round,
+            opening_equity=opening_equity,
         )
         holding_days = _holding_days(dates, start_date, as_of, trading_dates)
 

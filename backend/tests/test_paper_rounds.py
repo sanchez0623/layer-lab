@@ -245,15 +245,56 @@ def test_round_pnl_uses_equity_difference_and_none_without_snapshots():
         assert row["withdraw_in_round"] == pytest.approx(500.0 if row is no_curve[0] else 0.0)
 
 
-def test_first_round_without_previous_equity_point_is_marked_approx():
-    """净值序列从轮次中途才开始：首轮用 equity + 轮内提现 − initial 近似并标 approx。"""
+def test_first_round_without_previous_equity_point_uses_initial_cash_baseline():
+    """净值序列从轮次中途才开始：首轮基线 = initial_cash（开仓前无前序成交，精确），
+    pnl = 区间末净值 − initial_cash（净值口径，与回测一致）；本轮末日有净值点 → 不标近似。"""
     account, _peaks = build_two_round_account()
     curve = [row for row in build_equity_curve() if row["date"] >= "2025-01-03"]
     rows = paper_rounds(account, curve)
     first = rows[0]
-    assert first["approx"] is True
-    # 区间内最后一个净值点 01-10 = 1,002,700 + 轮内提现 500 − initial 1,000,000。
-    assert first["pnl"] == pytest.approx(3_200.0)
+    assert first["approx"] is False
+    # 区间末净值 01-10 = 1,002,700 − initial 1,000,000（净值口径）；个股腿加回轮内提现、
+    # 扣 beta 腿：2,700 + 500 − 100 = 3,100。
+    assert first["pnl"] == pytest.approx(2_700.0)
+    assert first["stock_pnl"] == pytest.approx(3_100.0)
+
+
+def test_same_day_round_transition_uses_opening_equity_baseline():
+    """同一日「上一轮平仓 + 本轮开仓 + 当日提现」：本轮基线必须是开仓瞬间权益。
+
+    旧口径取**前一日**净值作基线，而前一日净值还包含上一轮未平的持仓与当日盈亏，
+    导致本轮刚开仓就吸收上一轮当日价跌 + 当日提现，显示大额虚亏。修复后基线 =
+    上一轮平仓后的权益（提现已扣除），本轮 pnl 只承担自己的开仓浮亏。
+    """
+    account = BrokerAccount(1_000_000.0, zero_fee_config(), name="同日轮次")
+    # R001：11-27(五) 建仓 1000@127，盯市 150。
+    run_fill(account, date="2026-11-27", symbol="301205", side="BUY", quantity=1000, price=127.0)
+    account.mark("301205", 150.0)
+    # 11-30(一) 价格回落至 146 → R001 止盈卖出 1000@146（R001 结束）。
+    run_fill(account, date="2026-11-30", symbol="301205", side="SELL", quantity=1000, price=146.0,
+             reason="价格轨收益达到15%")
+    # 11-30 当日盈利提现（左开右闭区间归 R001，但现金已流出）。
+    account._execute_withdrawal(71_897.93, "per_trade", 143_795.86, "F00000020", "2026-11-30")
+    # R002：同日 11-30 立即以 146.39 买入 600（当前价 146.13）。
+    run_fill(account, date="2026-11-30", symbol="301205", side="BUY", quantity=600, price=146.39)
+    account.mark("301205", 146.13)
+    # 11-27 收盘：现金 873,000 + 1000×150 = 1,023,000。
+    curve = [
+        {"date": "2026-11-27", "ts": "2026-11-27T15:00:00", "equity": 1_023_000.0,
+         "cash": 873_000.0, "market_value": 150_000.0, "position_qty": 1000,
+         "beta_qty": 0, "beta_value": 0.0},
+        {"date": "2026-11-30", "ts": "2026-11-30T15:00:00", "equity": account.equity,
+         "cash": account.cash, "market_value": account.market_value, "position_qty": 600,
+         "beta_qty": 0, "beta_value": 0.0},
+    ]
+    rows = paper_rounds(account, curve)
+    first, second = rows
+    assert first["status"] == "CLOSED"
+    assert second["status"] == "OPEN"
+    # R002 只承担开仓浮亏 600×(146.13−146.39) = −156，绝不吸收上一轮当日价跌 150→146
+    # 或当日提现 71,897.93（旧口径会算成 ≈ −4,156 乃至更负）。
+    assert second["pnl"] == pytest.approx(600 * (146.13 - 146.39))
+    assert abs(second["round_return"]) < 0.01
 
 
 # ---------------------------------------------------------------------------
