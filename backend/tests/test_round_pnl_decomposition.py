@@ -1,16 +1,19 @@
-"""轮次盈亏分腿（个股腿 / ETF beta 腿 / 轮内提现）单测。
+"""轮次盈亏分腿（个股腿 / ETF beta 腿 / 轮内提现 / 轮内逆回购）单测。
 
-口径恒等式（已用真实报告 6ceb50df 的 R001 与成交明细互相验证）：
+口径恒等式（已用真实报告 6ceb50df 的 R001 与成交明细互相验证；6e650042 的
+R001/R002 验证逆回购项）：
 
-    rounds[].pnl = stock_pnl + beta_pnl - withdraw_in_round
+    rounds[].pnl = stock_pnl + beta_pnl - withdraw_in_round + repo_in_round
     beta_pnl = beta_value_end - beta_value_start
                - Σ(买入金额 + 买入费用) + Σ(卖出金额 - 卖出费用)
-    stock_pnl = pnl + withdraw_in_round - beta_pnl
+    stock_pnl = pnl + withdraw_in_round - beta_pnl - repo_in_round
 
 覆盖：
 - 含 ETF 腿交易 + 轮内提现：恒等式成立（含提现区间左开右闭的口径）；
-- 无 ETF、无提现：stock_pnl == pnl、beta_pnl == 0、withdraw_in_round == 0；
-- decompose_round_pnl 幂等：重复调用不改值、已有分腿字段不覆盖；
+- 轮内逆回购利息：从个股腿残差中剔除（否则个股腿被利息抬高，与成交明细对不上）；
+- 无 ETF、无提现、无逆回购：stock_pnl == pnl、其余分腿归零；
+- decompose_round_pnl 幂等：重复调用不改值；已带 stock_pnl 与 repo_in_round 的
+  轮次不覆盖（旧报告缺 repo_in_round 时重算修正）；
 - 真实报告 6ceb50df-da91-414b-94ed-851b604b3280 的 5 个轮次回归：
   R001 个股腿 -161772.62 / ETF 腿 -30339.71 / 轮内提现 0，与成交明细完全吻合。
 """
@@ -79,13 +82,13 @@ def test_decompose_round_with_etf_leg_and_withdrawal_keeps_identity():
     assert row["withdraw_in_round"] == pytest.approx(500.0, abs=0.01)
     assert row["beta_pnl"] == pytest.approx(4978.75, abs=0.01)
     assert row["stock_pnl"] == pytest.approx(1521.25, abs=0.01)
-    assert row["stock_pnl"] + row["beta_pnl"] - row["withdraw_in_round"] == pytest.approx(
-        row["pnl"], abs=0.01,
-    )
+    assert row["repo_in_round"] == pytest.approx(0.0, abs=0.01)
+    assert row["stock_pnl"] + row["beta_pnl"] - row["withdraw_in_round"] \
+        + row["repo_in_round"] == pytest.approx(row["pnl"], abs=0.01)
 
 
 def test_decompose_round_without_etf_or_withdrawal_collapses_to_pnl():
-    """无 ETF 腿、无提现：个股腿 == 原 pnl，其余两行归零（向后兼容）。"""
+    """无 ETF 腿、无提现、无逆回购：个股腿 == 原 pnl，其余分腿归零（向后兼容）。"""
     rounds = [_round(pnl=-1234.56)]
     equity_curve = [
         {"date": "2024-01-01", "beta_value": 0.0},
@@ -96,11 +99,59 @@ def test_decompose_round_without_etf_or_withdrawal_collapses_to_pnl():
 
     assert row["withdraw_in_round"] == 0.0
     assert row["beta_pnl"] == 0.0
+    assert row["repo_in_round"] == 0.0
     assert row["stock_pnl"] == pytest.approx(row["pnl"], abs=0.01)
 
 
+def test_decompose_round_subtracts_in_round_repo_income():
+    """轮内逆回购利息从个股腿残差中剔除，且平仓当日利息不计入。
+
+    净值曲线带 repo_income：建仓日 100、轮中 50、平仓前一日 30（这三天计入本轮），
+    平仓当日 40（轮次 pnl 先于当日计提定格，不计）。轮内逆回购 = 100+50+30 = 180。
+    个股腿 = pnl + 轮内提现 - ETF腿 - 逆回购 = 6000 + 0 - 0 - 180 = 5820。
+    """
+    rounds = [_round(pnl=6000.0)]
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 0.0, "repo_income": 0.0},
+        {"date": "2024-01-02", "beta_value": 0.0, "repo_income": 100.0},
+        {"date": "2024-01-03", "beta_value": 0.0, "repo_income": 50.0},
+        {"date": "2024-01-09", "beta_value": 0.0, "repo_income": 30.0},
+        {"date": "2024-01-10", "beta_value": 0.0, "repo_income": 40.0},
+    ]
+
+    row = decompose_round_pnl(rounds, equity_curve, [], [])[0]
+
+    assert row["repo_in_round"] == pytest.approx(180.0, abs=0.01)
+    assert row["stock_pnl"] == pytest.approx(5820.0, abs=0.01)
+    # 恒等式：个股腿 + ETF腿 - 提现 + 逆回购 = pnl。
+    assert row["stock_pnl"] + row["beta_pnl"] - row["withdraw_in_round"] \
+        + row["repo_in_round"] == pytest.approx(row["pnl"], abs=0.01)
+
+
+def test_decompose_round_open_repo_includes_last_day():
+    """OPEN 轮次用最后一个净值点收尾：末日逆回购利息计入本轮。
+
+    OPEN 轮次 pnl 是截至末日（含当日计提）的权益变化，故 repo_in_round 含末日。
+    start=2024-01-02、OPEN（无 end_date）、末日 2024-01-10 repo=40：
+    逆回购 = 100+50+30+40 = 220。
+    """
+    rounds = [_round(end_date=None, status="OPEN", pnl=6220.0)]
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 0.0, "repo_income": 0.0},
+        {"date": "2024-01-02", "beta_value": 0.0, "repo_income": 100.0},
+        {"date": "2024-01-03", "beta_value": 0.0, "repo_income": 50.0},
+        {"date": "2024-01-09", "beta_value": 0.0, "repo_income": 30.0},
+        {"date": "2024-01-10", "beta_value": 0.0, "repo_income": 40.0},
+    ]
+
+    row = decompose_round_pnl(rounds, equity_curve, [], [])[0]
+
+    assert row["repo_in_round"] == pytest.approx(220.0, abs=0.01)
+    assert row["stock_pnl"] == pytest.approx(6000.0, abs=0.01)
+
+
 def test_decompose_round_is_idempotent_and_skips_filled_rows():
-    """重复调用不改值；已带 stock_pnl 的轮次不被覆盖（旧/新报告混存安全）。"""
+    """重复调用不改值；已带 stock_pnl 与 repo_in_round 的轮次不被覆盖。"""
     rounds = [_round()]
     first = decompose_round_pnl(
         rounds, _equity_curve(), [{"date": "2024-01-09", "amount": 500.0}],
@@ -114,11 +165,29 @@ def test_decompose_round_is_idempotent_and_skips_filled_rows():
     )
     assert twice == snapshot
 
-    pinned = _round(stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0)
+    pinned = _round(stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0, repo_in_round=3.0)
     out = decompose_round_pnl([pinned], _equity_curve(), [], [])
     assert out[0]["stock_pnl"] == 42.0
     assert out[0]["beta_pnl"] == -1000.0
     assert out[0]["withdraw_in_round"] == 7.0
+    assert out[0]["repo_in_round"] == 3.0
+
+
+def test_decompose_round_re_derives_legacy_row_missing_repo():
+    """旧引擎只写 stock_pnl（未剔逆回购利息）、无 repo_in_round → 读时重算修正。"""
+    pinned = _round(stock_pnl=6000.0, beta_pnl=0.0, withdraw_in_round=0.0)
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 0.0, "repo_income": 0.0},
+        {"date": "2024-01-02", "beta_value": 0.0, "repo_income": 100.0},
+        {"date": "2024-01-03", "beta_value": 0.0, "repo_income": 50.0},
+        {"date": "2024-01-10", "beta_value": 0.0, "repo_income": 40.0},
+    ]
+
+    row = decompose_round_pnl([pinned], equity_curve, [], [])[0]
+
+    # 重算：剔除轮内逆回购（平仓日 40 不计，100+50=150），个股腿 6000-150=5850。
+    assert row["repo_in_round"] == pytest.approx(150.0, abs=0.01)
+    assert row["stock_pnl"] == pytest.approx(5850.0, abs=0.01)
 
 
 def test_beta_fill_cash_flows_accepts_engine_fill_objects():
@@ -187,9 +256,10 @@ def test_real_report_6ceb50df_round_pnl_decomposition():
         for key, value in expected.items():
             assert row[key] == pytest.approx(value, abs=0.05), f"{round_id}.{key} 口径回归"
 
-    # 恒等式：每个轮次的两条腿 + 轮内提现必须能还原原 pnl。
+    # 恒等式：每个轮次的两条腿 + 轮内提现 - 轮内逆回购必须能还原原 pnl。
     for row in rounds:
-        assert row["stock_pnl"] + row["beta_pnl"] - row["withdraw_in_round"] == pytest.approx(
+        assert row["stock_pnl"] + row["beta_pnl"] - row["withdraw_in_round"] \
+            + row["repo_in_round"] == pytest.approx(
             row["pnl"], abs=0.01,
         ), f"{row['id']} 恒等式不成立"
 

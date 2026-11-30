@@ -107,6 +107,37 @@ def _run(store, **overrides) -> dict:
     return engine.run()
 
 
+def test_funnel_rounds_separate_repo_income(tmp_path):
+    """轮内闲置资金逆回购利息单列：rounds[].repo_in_round 被填且恒等式成立。
+
+    引擎逐日把逆回购利息计提进 equity，轮次 pnl 是「权益差」会混入利息；修复后
+    个股腿残差剔除 repo_in_round（个股腿只留真实个股盈亏），恒等式
+    ``stock_pnl + beta_pnl - withdraw_in_round + repo_in_round == pnl`` 必须成立，
+    且至少一个轮次产生了逆回购利息（初始 400 万、空仓期每日都有 idle 资金）。
+    """
+    store = _build_store(tmp_path / "u.db")
+    report = _run(
+        store,
+        config=StrategyConfig(
+            idle_cash_repo_enabled=True, repo_yield_min=0.01, repo_yield_max=0.01,
+        ),
+    )
+    rounds = report["rounds"]
+    assert rounds, "应产生至少一个轮次"
+    total_repo = 0.0
+    for row in rounds:
+        assert row["repo_in_round"] >= 0.0
+        total_repo += row["repo_in_round"]
+        assert row["stock_pnl"] + row["beta_pnl"] - row["withdraw_in_round"] \
+            + row["repo_in_round"] == pytest.approx(row["pnl"], abs=0.01), row
+    assert total_repo > 0.0, "开仓期内应产生逆回购利息并计入 repo_in_round"
+    # 个股腿不含逆回购利息：剔除 repo 后应能还原 pnl（恒等式已证），且 repo 与
+    # pnl 不同向时 stock_pnl 不会被利息抬高到超过 pnl+提现-beta 的上限。
+    for row in rounds:
+        assert row["stock_pnl"] <= row["pnl"] + row["withdraw_in_round"] \
+            - row["beta_pnl"] + 0.01
+
+
 # ---------------------------------------------------------------------------
 # 长区间回测回归：回测区间跨过「最近 260 根日线 / 最近 2400 根 5 分钟」
 # ---------------------------------------------------------------------------
