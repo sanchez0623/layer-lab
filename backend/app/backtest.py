@@ -4,7 +4,7 @@ import math
 import os
 import random
 import uuid
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -715,14 +715,17 @@ def performance_metrics(
     }
 
 
-# -- 轮次盈亏分腿（个股腿 / ETF beta 腿 / 轮内提现） --------------------------
-# 口径（已用报告 6ceb50df 的 R001 与成交明细互相验证）：
-#   rounds[].pnl = stock_pnl + beta_pnl - withdraw_in_round
-# rounds[].pnl 是「轮内权益变化」，混合了个股腿真实盈亏、ETF beta 腿盈亏（含未实现）
-# 与轮内提现。ETF 腿用「资本账户法」计算：
+# -- 轮次盈亏分腿（个股腿 / ETF beta 腿 / 轮内提现 / 轮内逆回购） --------------
+# 口径（已用报告 6ceb50df 的 R001 与成交明细互相验证；6e650042 的 R001/R002 验证
+# 逆回购项）：
+#   rounds[].pnl = stock_pnl + beta_pnl - withdraw_in_round + repo_in_round
+# rounds[].pnl 是「轮内权益变化」，混合了个股腿真实盈亏、ETF beta 腿盈亏（含未实现）、
+# 轮内提现与轮内闲置资金逆回购利息。ETF 腿用「资本账户法」计算：
 #   beta_pnl = beta_value_end - beta_value_start
 #              - Σ(买入金额 + 买入费用) + Σ(卖出金额 - 卖出费用)
-# 个股腿用恒等式取残差：stock_pnl = pnl + withdraw_in_round - beta_pnl。
+# 个股腿用恒等式取残差，并把轮内逆回购利息单剔出去（那是账户闲置资金利息，
+# 不属于个股也不属于 ETF 腿）：
+#   stock_pnl = pnl + withdraw_in_round - beta_pnl - repo_in_round
 # R001（688012，2020-08-10~09-21）：pnl=-192112.33、轮内提现 0、ETF 腿=-30339.71
 # → 个股腿 = -161772.62，与成交明细里的个股已实现盈亏完全一致。
 
@@ -792,12 +795,15 @@ def decompose_round_pnl(
     withdrawals: list[dict[str, Any]] | None,
     beta_fills: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    """给缺少分腿字段的轮次就地补齐 ``stock_pnl`` / ``beta_pnl`` / ``withdraw_in_round``。
+    """给缺少分腿字段的轮次就地补齐 ``stock_pnl`` / ``beta_pnl`` / ``withdraw_in_round``
+    / ``repo_in_round``。
 
-    新回测在轮次闭合时已写好这三个字段；历史报告没有，这里用报告自带的
-    ``equity_curve`` + ``withdrawals`` + ``data_info.beta.fills`` 离线重算，
-    幂等（已有 ``stock_pnl`` 的轮次跳过）。一趟扫描净值曲线建「日期→序号 /
-    日期→beta_value」映射，单轮 O(1) 取前一日基准，买卖成交与提现按区间过滤。
+    新回测在轮次闭合时已写好这四个字段；历史报告没有（或旧引擎只写了
+    ``stock_pnl`` 而未剔逆回购利息），这里用报告自带的 ``equity_curve`` +
+    ``withdrawals`` + ``data_info.beta.fills`` 离线重算，幂等（已同时带
+    ``stock_pnl`` 与 ``repo_in_round`` 的轮次跳过）。一趟扫描净值曲线建「日期→序号 /
+    日期→beta_value / 日期→repo_income」映射，单轮 O(1) 取前一日基准，买卖成交、
+    提现与逆回购利息按区间过滤。
 
     未结束（OPEN）轮次没有 ``end_date``：用净值曲线最后一个交易日作区间终点
     （其 ``pnl`` 本来就是截至该日的权益变化）；CLOSED 却缺 ``end_date`` 的脏数据
@@ -808,12 +814,14 @@ def decompose_round_pnl(
         return []
     dates: list[str] = []
     beta_by_date: dict[str, float] = {}
+    repo_by_date: dict[str, float] = {}
     for point in equity_curve or []:
         day = str(point.get("date") or "")
         if not day:
             continue
         dates.append(day)
         beta_by_date[day] = float(point.get("beta_value") or 0.0)
+        repo_by_date[day] = float(point.get("repo_income") or 0.0)
     index = {day: position for position, day in enumerate(dates)}
     last_day = dates[-1] if dates else None
 
@@ -826,10 +834,15 @@ def decompose_round_pnl(
         return beta_by_date[dates[before]] if before >= 0 else 0.0
 
     for row in rows:
-        if row.get("stock_pnl") is not None:
+        # 幂等：新引擎已同时写好 stock_pnl 与 repo_in_round 的轮次直接跳过。
+        # 旧引擎只写 stock_pnl（未剔逆回购利息）、没有 repo_in_round → 重算修正，
+        # 让存量报告读时即得到「个股腿不含逆回购利息」的正确口径。
+        if row.get("stock_pnl") is not None and row.get("repo_in_round") is not None:
             continue
         start = str(row.get("start_date") or "")
         end = str(row.get("end_date") or "")
+        # 是否带 end_date：CLOSED 轮次有明确平仓日；OPEN 轮次无，后续用末日收尾。
+        is_closed = bool(end)
         if not start:
             continue
         if not end:
@@ -846,9 +859,16 @@ def decompose_round_pnl(
         buy, sell = _beta_fill_cash_flows(beta_fills, start, end)
         beta_pnl = money(beta_end - beta_start - buy + sell)
         withdraw = _round_withdraw_total(withdrawals, start, end)
+        # 轮内逆回购利息：与引擎口径一致——CLOSED 轮次平仓当日不计（pnl 先于当日
+        # 计提定格），OPEN 轮次用到最后一个净值点（含末日计提）。旧报告 / 关闭逆回购
+        # 时 equity_curve 无 repo_income 键 → 求和为 0，行为不变。
+        lo = bisect_left(dates, start)
+        hi = bisect_left(dates, end) if is_closed else bisect_right(dates, end)
+        repo_in_round = money(sum(repo_by_date.get(d, 0.0) for d in dates[lo:hi]))
+        row["repo_in_round"] = repo_in_round
         row["withdraw_in_round"] = withdraw
         row["beta_pnl"] = beta_pnl
-        row["stock_pnl"] = money(float(pnl) + withdraw - beta_pnl)
+        row["stock_pnl"] = money(float(pnl) + withdraw - beta_pnl - repo_in_round)
     return rows
 
 
@@ -1422,6 +1442,9 @@ class FunnelRotationBacktest:
             "deep_loss_threshold": self.config.deep_loss_threshold,
             "t_net_profit_start": self.account.t_net_profit,
             "t_net_profit": 0.0, "pnl": 0.0, "close_reason": None,
+            # 轮内闲置资金逆回购利息（逐日计提累计，口径见 _decompose_round /
+            # decompose_round_pnl）：个股腿残差已剔除，前端单独列示。
+            "repo_in_round": 0.0,
             "_deep_loss_start_session": None,
         }
         self.strategy.round_t_start = self.account.t_net_profit
@@ -1476,9 +1499,9 @@ class FunnelRotationBacktest:
         return money(position.beta_qty * position.last_price)
 
     def _decompose_round(self, item: dict[str, Any], end_date: str | None) -> None:
-        """轮次闭合 / 收尾时写入三行分腿字段（口径见 ``decompose_round_pnl``）。
+        """轮次闭合 / 收尾时写入分腿字段（口径见 ``decompose_round_pnl``）。
 
-        与读时离线重算同一套恒等式：``stock_pnl = pnl + 轮内提现 - ETF腿``，
+        与读时离线重算同一套恒等式：``stock_pnl = pnl + 轮内提现 - ETF腿 - 轮内逆回购``，
         ETF 腿 = 末日市值 - 前一日市值 - 买入现金流 + 卖出现金流。
         """
         start = str(item.get("start_date") or "")
@@ -1496,9 +1519,13 @@ class FunnelRotationBacktest:
         buy, sell = _beta_fill_cash_flows(self._beta_fills, start, end)
         beta_pnl = money(beta_end - beta_start - buy + sell)
         withdraw = _round_withdraw_total(self.account.withdrawals, start, end)
+        repo_in_round = money(item.get("repo_in_round", 0.0))
+        item["repo_in_round"] = repo_in_round
         item["withdraw_in_round"] = withdraw
         item["beta_pnl"] = beta_pnl
-        item["stock_pnl"] = money(float(item["pnl"]) + withdraw - beta_pnl)
+        # 个股腿残差剔除轮内逆回购利息：权益变化里混入了闲置资金利息，
+        # 那不属于个股（也非 ETF 腿），单独列 repo_in_round，个股腿只留真实个股盈亏。
+        item["stock_pnl"] = money(float(item["pnl"]) + withdraw - beta_pnl - repo_in_round)
 
     def _build_close_diagnostic(self, close_fill: Fill | None, bar: Bar) -> dict[str, Any]:
         """轮次闭合时的「止盈执行诊断」：拆出信号价 → 成交价 的落差。
@@ -1886,6 +1913,13 @@ class FunnelRotationBacktest:
                 self.account, self.config, date_str, calendar_days=repo_calendar_days,
                 notional=repo_idle)
             repo_rate = repo_rate_for_date(date_str, self.config) if repo_income else 0.0
+            # 轮内逆回购利息单列：当日计提时本轮仍在持仓 → 计入本轮 repo_in_round。
+            # 平仓当日在 _handle_fills 已把 current_round 置空（轮次 pnl 先于当日
+            # 计提定格），所以平仓当日利息不进本轮，与 _decompose_round 口径一致。
+            if repo_income and self.current_round is not None:
+                self.current_round["repo_in_round"] = money(
+                    self.current_round.get("repo_in_round", 0.0) + repo_income
+                )
             # 净值曲线点
             held = current_symbol if current_symbol else None
             position = self.account.position(held) if held else None

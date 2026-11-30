@@ -1728,9 +1728,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                           const status = String(item.status || '').toUpperCase();
                           const gateBoards = Object.entries(item.gate?.boards ?? {});
                           const candidates = item.candidates ?? [];
-                          // 轮次盈亏拆分（个股腿 / ETF 腿 / 轮内提现）：仅在读时派生成功后展示。
+                          // 轮次盈亏拆分（个股腿 / ETF 腿 / 轮内提现 / 轮内逆回购）：仅在读时派生成功后展示。
                           const pnlSplit = !isSpan && item.stock_pnl != null && item.beta_pnl != null
-                            ? `个股 ${signedMoney(item.stock_pnl)} · ETF ${signedMoney(item.beta_pnl)}${(item.withdraw_in_round ?? 0) > 0 ? ` · 提现 ${money(item.withdraw_in_round)}` : ''}`
+                            ? `个股 ${signedMoney(item.stock_pnl)} · ETF ${signedMoney(item.beta_pnl)}${(item.withdraw_in_round ?? 0) > 0 ? ` · 提现 ${money(item.withdraw_in_round)}` : ''}${(item.repo_in_round ?? 0) > 0 ? ` · 逆回购 ${signedMoney(item.repo_in_round)}` : ''}`
                             : null;
                           return (
                             <Fragment key={trailKey}>
@@ -1820,7 +1820,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                                           ))}
                                         </div>
                                       )}
-                                      {!isSpan && (item.entry_delay_days != null || item.max_invested != null || item.t_net_profit != null || item.stock_pnl != null || item.beta_pnl != null) && (
+                                      {!isSpan && (item.entry_delay_days != null || item.max_invested != null || item.t_net_profit != null || item.stock_pnl != null || item.beta_pnl != null || (item.repo_in_round ?? 0) > 0) && (
                                         <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
                                           {item.entry_delay_days != null && <span>建仓延迟 <b className="font-mono text-foreground">{integer(item.entry_delay_days)}</b> 天</span>}
                                           {item.max_invested != null && <span>峰值投入 <b className="font-mono text-foreground">{money(item.max_invested)}</b></span>}
@@ -1828,6 +1828,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                                           {item.stock_pnl != null && <span>个股腿盈亏 <b className={cn('font-mono', item.stock_pnl >= 0 ? 'text-destructive' : 'text-success')}>{signedMoney(item.stock_pnl)}</b></span>}
                                           {item.beta_pnl != null && <span>ETF 腿盈亏 <b className={cn('font-mono', item.beta_pnl >= 0 ? 'text-destructive' : 'text-success')}>{signedMoney(item.beta_pnl)}</b></span>}
                                           {(item.withdraw_in_round ?? 0) > 0 && <span>轮内提现 <b className="font-mono text-foreground">{money(item.withdraw_in_round)}</b></span>}
+                                          {(item.repo_in_round ?? 0) > 0 && <span>轮内逆回购 <b className="font-mono text-foreground">{signedMoney(item.repo_in_round)}</b></span>}
                                         </div>
                                       )}
                                       {!isSpan && item.close_signal_price != null && (
