@@ -1,13 +1,17 @@
-"""B1 选股阈值收紧单测：5 个参数的默认值 + 可被 config 覆盖 + screener 正确读取。
+"""B1 选股阈值收紧单测：5 个参数的收紧机制（显式 opt-in 传入）+ 可被 config 覆盖。
 
-收紧项（默认值即定稿收紧值）：
+说明：为向后兼容，这 5 个字段的默认值已回退到旧行为
+（chg20_min=None / chg_window_days=20 / l1_stabilize_days=0 / l0_ret20_open=None / min_amount=5e8）。
+因此收紧**机制**的测试一律显式传入收紧值（opt-in），不依赖默认值；纯断言默认值的测试
+改为断言回退后的（向后兼容）默认。
+
+收紧项（显式传入的定稿收紧值）：
 1. chg20_min = -0.25        L1 超跌带下限（排除已自由落体的追高标的）
 2. chg_window_days = 63     Chg20D 回看窗口 20→63（更长趋势窗口）
 3. l1_stabilize_days = 3    L1 企稳天数门槛 0→3
 4. l0_ret20_open = -0.03    L0 开门阈值 0→-3%（大盘需更深弱势才开门）
 5. min_amount = 8e8         L3 当日成交额下限 5亿→8亿
 
-其余 test_screener.py 用 cfg() 钉死 B1 前宽松值验证漏斗机制；本文件专测新默认值与覆盖。
 合成 70 根日线，不依赖网络。
 """
 
@@ -120,13 +124,14 @@ def _codes(result):
 # ---------------------------------------------------------------------------
 
 
-def test_b1_defaults_are_tightened():
+def test_b1_defaults_are_backward_compatible():
+    """默认值已回退到旧行为（向后兼容）：收紧一律显式 opt-in，不依赖默认。"""
     d = ScreenerConfig().to_dict()
-    assert d["chg20_min"] == -0.25
-    assert d["chg_window_days"] == 63
-    assert d["l1_stabilize_days"] == 3
-    assert d["l0_ret20_open"] == -0.03
-    assert d["min_amount"] == 8e8
+    assert d["chg20_min"] is None
+    assert d["chg_window_days"] == 20
+    assert d["l1_stabilize_days"] == 0
+    assert d["l0_ret20_open"] is None
+    assert d["min_amount"] == 5e8
 
 
 def test_b1_fields_overridable_via_from_dict():
@@ -155,33 +160,42 @@ def test_b1_validation_rejects_bad_values():
 # ---------------------------------------------------------------------------
 
 
+# B1 收紧值显式 opt-in（默认已回退到旧行为，不再依赖默认）。
+TIGHTENED = dict(
+    chg20_min=-0.25, chg_window_days=63, l1_stabilize_days=3,
+    l0_ret20_open=-0.03, min_amount=8e8,
+)
+
+
 def test_happy_path_selected_under_all_new_defaults(tmp_path):
-    """甜区 + 企稳 + 流动性充足 + 大盘弱势 → 全新默认下仍入选（收紧不过度）。"""
+    """甜区 + 企稳 + 流动性充足 + 大盘弱势 → 显式传入全套 B1 收紧值仍入选（收紧不过度）。"""
     store = UniverseStore(tmp_path / "u.db")
     _open_index(store, [100.0] * 20 + [90.0])  # ret20=-10% < -3% → 开门
     _add(store, "sz.300001", _bounced_closes())  # chg20d=-16%，甜区，已反弹
-    result = run_screener(store, None, cfg())
+    result = run_screener(store, None, cfg(**TIGHTENED))
     assert _codes(result) == ["sz.300001"]
     assert result.first.chg20d == pytest.approx(84 / 100 - 1, abs=1e-6)
 
 
+# 形态构造均按 chg_window_days=63 设计（下方各机制测试显式传该窗口）。
+
 def test_chg20_min_excludes_free_fall_by_default(tmp_path):
-    """chg20_min=-0.25：chg20d=-50% 的自由落体默认被剔除；覆盖 None 后入选。"""
+    """显式设 chg20_min=-0.25（63日窗口）：深跌自由落体被剔除；覆盖 None 后入选。"""
     store = UniverseStore(tmp_path / "u.db")
     _open_index(store, [100.0] * 20 + [90.0])
     _add(store, "sz.300001", _deep_closes())
-    assert run_screener(store, None, cfg()).pool == []            # 默认收紧：剔除
-    kept = run_screener(store, None, cfg(chg20_min=None))          # 覆盖关闭下限
+    assert run_screener(store, None, cfg(chg20_min=-0.25, chg_window_days=63)).pool == []  # 设下限：剔除
+    kept = run_screener(store, None, cfg(chg20_min=None, chg_window_days=63))  # 覆盖关闭下限
     assert _codes(kept) == ["sz.300001"]
-    assert kept.first.chg20d == pytest.approx(-0.5, abs=1e-6)
+    assert kept.first.chg20d == pytest.approx(-0.5, abs=1e-6)  # 63日 chg20d=-50%（自由落体）
 
 
 def test_chg20_min_keeps_sweet_spot(tmp_path):
-    """chg20d=-16% 落在 (-0.25,-0.15) 甜区 → 默认保留。"""
+    """显式设 chg20_min=-0.25（63日窗口）：甜区 chg20d 落在 (-0.25,-0.15) → 保留。"""
     store = UniverseStore(tmp_path / "u.db")
     _open_index(store, [100.0] * 20 + [90.0])
     _add(store, "sz.300001", _bounced_closes())
-    assert _codes(run_screener(store, None, cfg())) == ["sz.300001"]
+    assert _codes(run_screener(store, None, cfg(chg20_min=-0.25, chg_window_days=63))) == ["sz.300001"]
 
 
 def test_chg_window_days_63_vs_20(tmp_path):
@@ -195,31 +209,34 @@ def test_chg_window_days_63_vs_20(tmp_path):
 
 
 def test_l1_stabilize_days_3_blocks_non_stabilized(tmp_path):
-    """l1_stabilize_days=3：仍在下杀（尾盘破前3日低）的标的默认剔除；覆盖 0 后入选。"""
+    """显式设 l1_stabilize_days=3（63日窗口）：仍在下杀（尾盘破前3日低）的标的被剔除；覆盖 0 后入选。"""
     store = UniverseStore(tmp_path / "u.db")
     _open_index(store, [100.0] * 20 + [90.0])
     _add(store, "sz.300001", _final_drop_closes())
-    assert run_screener(store, None, cfg()).pool == []                 # 默认 3：剔除
-    assert _codes(run_screener(store, None, cfg(l1_stabilize_days=0))) == ["sz.300001"]
+    base = dict(chg_window_days=63, chg20_min=None)  # 隔离企稳变量（窗口按形态设计固定 63）
+    assert run_screener(store, None, cfg(l1_stabilize_days=3, **base)).pool == []   # 设 3：剔除
+    assert _codes(run_screener(store, None, cfg(l1_stabilize_days=0, **base))) == ["sz.300001"]
 
 
 def test_l0_ret20_open_minus3_closes_mild_gate(tmp_path):
-    """l0_ret20_open=-0.03：指数 ret20=-1%（未跌够 3%）默认关门；覆盖 None 后开门。"""
+    """显式设 l0_ret20_open=-0.03：指数 ret20=-1%（未跌够 3%）关门；覆盖 None 后开门。"""
     store = UniverseStore(tmp_path / "u.db")
     _open_index(store, [100.0] * 20 + [99.0])  # ret20=-1%：落在 (-3%,0)
     _add(store, "sz.300001", _bounced_closes())
-    closed = run_screener(store, None, cfg())
+    base = dict(chg_window_days=63, chg20_min=None, l1_stabilize_days=0)  # 隔离 L0 门变量
+    closed = run_screener(store, None, cfg(l0_ret20_open=-0.03, **base))  # 设阈值：关门
     assert closed.gate["open"] is False
     assert closed.pool == []
-    opened = run_screener(store, None, cfg(l0_ret20_open=None))  # 覆盖回 <0 开门
+    opened = run_screener(store, None, cfg(l0_ret20_open=None, **base))  # 覆盖回 <0 开门
     assert opened.gate["open"] is True
     assert _codes(opened) == ["sz.300001"]
 
 
 def test_min_amount_8e8_blocks_thin_turnover(tmp_path):
-    """min_amount=8亿：当日成交额 6亿 默认被 L3 否决；覆盖 5亿 后入选。"""
+    """显式设 min_amount=8亿：当日成交额 6亿 被 L3 否决；覆盖 5亿 后入选。"""
     store = UniverseStore(tmp_path / "u.db")
     _open_index(store, [100.0] * 20 + [90.0])
     _add(store, "sz.300001", _bounced_closes(), amount=6e8)
-    assert run_screener(store, None, cfg()).pool == []              # 默认 8亿：否决
-    assert _codes(run_screener(store, None, cfg(min_amount=5e8))) == ["sz.300001"]
+    base = dict(chg_window_days=63, chg20_min=None, l1_stabilize_days=0)  # 隔离流动性变量
+    assert run_screener(store, None, cfg(min_amount=8e8, **base)).pool == []    # 设 8亿：否决
+    assert _codes(run_screener(store, None, cfg(min_amount=5e8, **base))) == ["sz.300001"]

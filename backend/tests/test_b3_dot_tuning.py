@@ -111,8 +111,9 @@ def test_t_stop_loss_validation():
 # ---- 6. t_entry_start（入场窗口下限 11:00）--------------------------------
 
 def test_t_entry_blocked_before_1100():
-    """默认 t_entry_start=11:00：10:30 即使准入通过也不发做T买入单。"""
+    """显式设 t_entry_start="11:00"：10:30 即使准入通过也不发做T买入单。"""
     acct = _account(sequence_index=5)
+    acct.config = StrategyConfig(t_entry_start="11:00")
     strat = LayeredTStrategy(acct.config)
     strat.start_day(True)
     bar = _m5(datetime(2026, 11, 10, 10, 30), 100.0)
@@ -181,9 +182,9 @@ def test_t_min_amplitude_default_035():
                              live_turnover=0.08) is True
 
 
-def test_t_deep_drop_pct_disabled_by_default():
-    """默认 t_deep_drop_pct=None（禁用深跌旁路）：深跌 bar 不再绕过底仓笔数门槛。"""
-    cfg = StrategyConfig()
+def test_t_deep_drop_pct_disabled_when_set_to_none():
+    """显式设 t_deep_drop_pct=None（禁用深跌旁路）：深跌 bar 不再绕过底仓笔数门槛。"""
+    cfg = StrategyConfig(t_deep_drop_pct=None)
     assert cfg.t_deep_drop_pct is None
     strat = LayeredTStrategy(cfg)
     # sequence_index=1（<3），即使当日深跌 -12% 也不准入（旁路已关）

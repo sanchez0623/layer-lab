@@ -186,7 +186,7 @@ class StrategyConfig:
     #   avg_cost = 分母用移动均价 permanent_cost（旧行为）→ 越加越扛跌。
     # 首仓成本快照见 strategy.round_first_entry_cost（on_fill 建首仓时快照，架构原则 3）；
     # 老账户无该快照时 _returns 自动回落 permanent_cost（自愈，不崩）。
-    stop_loss_anchor: str = "first_entry"
+    stop_loss_anchor: str = "avg_cost"
     # 做T准入四阈值（可视化可调，见模拟盘「做 T 准入门槛」面板与回测页）：
     # 近 5 根平均振幅下限（0.035 = 3.5%）、换手率区间 [0.03, 0.12]、
     # 期望净利下限（振幅扣掉一次往返成本后仍需 ≥ 0.03）。
@@ -212,8 +212,8 @@ class StrategyConfig:
     t_exit_cutoff_day: str = "T+1"
     # 做T入场窗口下限（HH:MM，24小时制）：当日该时刻之前不做T，避开开盘高波动。
     # 校验见 __post_init__。上界仍是 14:00（on_intraday 硬编码）。
-    # B3 调优：默认 11:00，关闭上午追跌窗口（原硬编码 09:35）。
-    t_entry_start: str = "11:00"
+    # 默认 None = 不限制入场时间（向后兼容旧行为）；设为 "11:00" 等可启用窗口。
+    t_entry_start: str | None = None
     deep_loss_threshold: float = -0.10
     # 硬止损（开关：0 = 关闭，负值 = 启用）。持仓价格收益 ≤ stop_loss_pct 时立即清仓，
     # 不等 force_exit_holding_days 强平。与 deep_loss_threshold（只记录深亏日期不触发）
@@ -260,16 +260,16 @@ class StrategyConfig:
     # ``equity × max_invested_pct`` 后，**不再发新的加仓单**（硬顶、先到先停，
     # 剩余档位不补）。既划出个股腿预算，也钉住单轮最大亏≈敞口×止损比例。
     # 做T 占用（t_cost）不计入个股腿预算（见 strategy._add_cap_blocked）。
-    max_invested_pct: float = 0.60
+    max_invested_pct: float = 1.0
     # 做T底仓笔数门槛：累计底仓（sequence_index）达到该笔数才允许做T准入（1~16 笔）。
     # 之前硬编码为 4（「第5笔起正T」），现改为可配置。
     # B3 调优：默认 1 → 3，当日已有 ≥3 笔底仓买入才允许做T，防止刚建仓就T。
     # 深跌幅当日做T旁路见 t_deep_drop_pct（B3 默认已禁用）。
     t_min_base_entries: int = 3
     # 深跌幅当日做T：当日盘中跌幅（相对前收盘）≥ 此阈值时，绕过底仓笔数门槛
-    # 允许做T。None = 关闭（B3 调优默认禁用：移除「深跌加仓/恐慌做T」这类逻辑）。
-    # 开启时须 (0,1]；strategy._t_eligible 仅在非 None 时启用该旁路。
-    t_deep_drop_pct: float | None = None
+    # 允许做T。默认 0.10 = 启用（对齐 d3deea07 高年化配置的深跌加仓逻辑）。
+    # 开启时须 (0,1]；设为 None 可关闭该旁路。
+    t_deep_drop_pct: float | None = 0.10
     # ---- 指数 beta 腿（ETF）------------------------------------------------
     # 个股轮动空仓期间，用创业板 ETF 承接 beta，避免「大门关闭 → 整段上涨 0 收益」。
     # 与个股互斥：选到股票时先卖 ETF 再建个股仓；ETF 期间不占用轮动序列。
@@ -389,10 +389,12 @@ class StrategyConfig:
         except (TypeError, ValueError):
             raise ValueError("t_exit_cutoff 必须是合法的 HH:MM 时间（做T尾盘强平截止点）")
         # 做T入场窗口下限：合法 HH:MM。须早于上界 14:00（on_intraday 硬编码）。
-        try:
-            datetime.strptime(self.t_entry_start, "%H:%M")
-        except (TypeError, ValueError):
-            raise ValueError("t_entry_start 必须是合法的 HH:MM 时间（做T入场窗口下限）")
+        # None = 不限制入场时间（向后兼容旧行为），跳过校验。
+        if self.t_entry_start is not None:
+            try:
+                datetime.strptime(self.t_entry_start, "%H:%M")
+            except (TypeError, ValueError):
+                raise ValueError("t_entry_start 必须是合法的 HH:MM 时间（做T入场窗口下限）")
         # 做T硬截止的截止日：只允许 T+0（建仓当日）/ T+1（次日，默认）两档。
         # 在源头拦下拼写错误（如 "T0"/"t+1"），避免面板选了却悄悄退回默认口径。
         if self.t_exit_cutoff_day not in ("T+0", "T+1"):

@@ -98,23 +98,23 @@ def _normalize_blacklist(values: Sequence[str]) -> set[str]:
 class ScreenerConfig:
     boards: list[str] = field(default_factory=lambda: ["创业板", "科创板"])
     chg20_max: float = -0.15            # L1: Chg20D < -15%
-    # chg20_min（B1 收紧）：L1 超跌带的下限。默认 -0.25 → 只保留 -0.25 < Chg20D < -0.15
-    # 的「深跌未崩盘」甜区，排除已自由落体（追高/接飞刀）的标的。None = 关闭下限（旧行为）。
-    chg20_min: float | None = -0.25
+    # chg20_min（B1 收紧，可配置）：L1 超跌带的下限。默认 None = 关闭下限（旧行为，向后兼容）。
+    # 设为 -0.25 等值可启用「只保留 -0.25 < Chg20D < -0.15 的深跌未崩盘甜区」。
+    chg20_min: float | None = None
     week52_drawdown: float = 0.30       # L1: Close < High250 × (1-0.30)
     # chg_window_days（B1 收紧）：Chg20D 指标的回看窗口（交易日）。默认从 20 改为 63
     # （更长趋势窗口），过滤掉只是短期急跌、中期趋势并未走坏的标的。
     # 字段名保留 chg20_* 仅作历史沿用，实际窗口由本字段驱动（base = close[-(N+1)]）。
-    chg_window_days: int = 63
+    chg_window_days: int = 20
     # ---- L1 企稳（B1 收紧：l1_stabilize_days 默认由 0 提高到 3）----------------
     # 深跌股均值回归最怕「价值陷阱」：跌了还继续跌。以下参数要求入选时已有企稳信号，
     # 避免选到仍在下杀、只跌不反弹的标的。
     # 注意：策略按 chg20d 选最深（最可能价值陷阱），企稳信号是收紧方向。
     l1_above_ma20: bool = False          # 要求 close > 20日均线（站上均线 = 企稳）
-    l1_stabilize_days: int = 3           # 要求 close > 近 N 日最低（止跌；0 = 关闭）。B1: 0→3
+    l1_stabilize_days: int = 0           # 要求 close > 近 N 日最低（止跌；0 = 关闭）。默认 0 = 关闭（向后兼容旧行为）
     l1_min_rebound: float | None = None  # 要求 chg20d > 该值（防自由落体；None = 关闭）
     day_change_max: float = 0.05        # L2: 当日涨幅 > 5% 否决
-    min_amount: float = 8e8             # L3: 当日成交额 ≥ 8亿（B1: 5亿→8亿流动性门槛）
+    min_amount: float = 5e8             # L3: 当日成交额 ≥ 5亿（默认，向后兼容旧行为）
     min_avg_amount_20d: float = 5e8     # L3: 20日均成交额 ≥ 5亿
     min_listing_sessions: int = 6       # L2: 上市不足 6 个交易日否决
     exclude_st: bool = True
@@ -129,7 +129,7 @@ class ScreenerConfig:
     # - l0_stock_bypass_chg20d: 即使 L0 关门，若该板块内存在 Chg20D < 此阈值的标的，
     #   也为这些标的单独开门（默认 None = 关闭该旁路）。
     # 目的：把「大盘弱势才做多超跌」放宽为「大盘弱势 **或** 个股深度超跌」，提高资金利用率。
-    l0_ret20_open: float | None = -0.03
+    l0_ret20_open: float | None = None
     l0_stock_bypass_chg20d: float | None = None
     # 兜底过滤：候选票在 as_of 之前最近 N 个交易日内必须有有效日线（close>0）。
     # 用于挡住「退市整理期最后几天还有日线但注定退市」的边界票，以及长期停牌/已退市

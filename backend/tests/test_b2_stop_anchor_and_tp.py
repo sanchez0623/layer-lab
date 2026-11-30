@@ -275,8 +275,8 @@ def test_stop_loss_anchor_validation():
         StrategyConfig(stop_loss_anchor="")
     assert StrategyConfig(stop_loss_anchor="first_entry").stop_loss_anchor == "first_entry"
     assert StrategyConfig(stop_loss_anchor="avg_cost").stop_loss_anchor == "avg_cost"
-    # 老账户/回测缺键 → 走默认 first_entry。
-    assert StrategyConfig.from_dict({}).stop_loss_anchor == "first_entry"
+    # 老账户/回测缺键 → 走默认 avg_cost（旧行为，向后兼容；first_entry 为 opt-in）。
+    assert StrategyConfig.from_dict({}).stop_loss_anchor == "avg_cost"
 
 
 def test_trailing_atr_cap_validation():

@@ -304,10 +304,10 @@ def test_l1_stabilize_validation():
     assert parsed.l1_above_ma20 is True
     assert parsed.l1_stabilize_days == 5
     assert parsed.l1_min_rebound == -0.25
-    # 默认：l1_above_ma20 关闭、l1_min_rebound 关闭；l1_stabilize_days 经 B1 收紧为 3。
+    # 默认：l1_above_ma20 关闭、l1_min_rebound 关闭；l1_stabilize_days 回退为 0（关闭，向后兼容）。
     default = ScreenerConfig()
     assert default.l1_above_ma20 is False
-    assert default.l1_stabilize_days == 3
+    assert default.l1_stabilize_days == 0
     assert default.l1_min_rebound is None
 
 

@@ -1310,10 +1310,13 @@ class LayeredTStrategy(Strategy):
                     execution_mode="NEXT_BAR", reason="T净利止盈",
                 )]
             return []
-        # 做T入场窗口：下限 t_entry_start（默认 11:00，避开开盘高波动）、上界 14:00。
-        # t_entry_start 可配置（设 09:35 可恢复上午追跌窗口）。
-        entry_start = datetime.strptime(self.config.t_entry_start, "%H:%M").time()
-        if current_time < entry_start or current_time >= datetime.strptime("14:00", "%H:%M").time():
+        # 做T入场窗口：下限 t_entry_start（默认 None = 不限制入场时间，向后兼容旧行为）、
+        # 上界 14:00。t_entry_start 可配置（设 "11:00" 可启用入场窗口下限）。
+        if self.config.t_entry_start is not None:
+            entry_start = datetime.strptime(self.config.t_entry_start, "%H:%M").time()
+            if current_time < entry_start:
+                return []
+        if current_time >= datetime.strptime("14:00", "%H:%M").time():
             return []
         if not self._t_eligible(history, bar, account, live_turnover=live_turnover,
                                 live_bid=live_bid, live_ask=live_ask,
