@@ -173,7 +173,8 @@ def paper_beta_summary(account: BrokerAccount) -> dict[str, Any]:
 #   （status=OPEN，end_date 留 None，与回测 _finalize 对 OPEN 轮的处理一致）。
 #   BETA 成交不参与切分（ETF 腿是空仓期的替补，不属于个股轮次）。
 # 分腿口径直接复用回测 ``decompose_round_pnl``（单一真相源）：
-#   pnl = 轮次区间权益差；stock_pnl = pnl + 轮内提现 - beta_pnl。
+#   pnl = 轮次区间权益差；stock_pnl = pnl + 轮内提现 - beta_pnl - repo_in_round
+# （模拟盘 paper_equity 表不含 repo_income 列，离线求和恒为 0，与旧行为一致。）
 # ---------------------------------------------------------------------------
 
 # 退出原因中文标签（对齐回测报告文案）。键是策略 / 委托里实际出现的 reason，
@@ -448,7 +449,7 @@ def paper_rounds(
         )
         holding_days = _holding_days(dates, start_date, as_of, trading_dates)
 
-        stock_pnl = beta_pnl = None
+        stock_pnl = beta_pnl = repo_in_round = None
         if pnl is not None:
             decomposed = decompose_round_pnl(
                 [{
@@ -460,6 +461,7 @@ def paper_rounds(
             )[0]
             stock_pnl = decomposed.get("stock_pnl")
             beta_pnl = decomposed.get("beta_pnl")
+            repo_in_round = decomposed.get("repo_in_round")
             if decomposed.get("withdraw_in_round") is not None:
                 withdraw_in_round = decomposed["withdraw_in_round"]
 
@@ -501,6 +503,7 @@ def paper_rounds(
             "stock_pnl": stock_pnl,
             "beta_pnl": beta_pnl,
             "withdraw_in_round": withdraw_in_round,
+            "repo_in_round": repo_in_round or 0.0,
             "round_return": round_return,
             "holding_days": holding_days,
             "close_reason": close_reason,

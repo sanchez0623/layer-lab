@@ -32,11 +32,12 @@ from app.strategy import STRATEGY_STATE_FIELDS, LayeredTStrategy
 PAPER_ROUND_KEYS = {
     "id", "symbol", "name", "start_date", "end_date", "entry_date", "exit_date",
     "status", "installment_count", "invested", "max_invested", "t_net_profit",
-    "pnl", "approx", "stock_pnl", "beta_pnl", "withdraw_in_round", "round_return",
-    "holding_days", "close_reason", "close_reason_label", "close_diagnostic",
-    "close_signal_trigger", "close_signal_trigger_label", "close_signal_price",
-    "close_signal_time", "close_signal_return", "close_fill_price", "close_fill_time",
-    "close_execution_gap", "close_round_return", "close_return_gap",
+    "pnl", "approx", "stock_pnl", "beta_pnl", "withdraw_in_round", "repo_in_round",
+    "round_return", "holding_days", "close_reason", "close_reason_label",
+    "close_diagnostic", "close_signal_trigger", "close_signal_trigger_label",
+    "close_signal_price", "close_signal_time", "close_signal_return",
+    "close_fill_price", "close_fill_time", "close_execution_gap",
+    "close_round_return", "close_return_gap",
 }
 STRATEGY_METRIC_KEYS = {
     "total_rounds", "closed_rounds", "win_rate", "profit_factor",
