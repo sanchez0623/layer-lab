@@ -45,7 +45,10 @@ from .paper_analytics import (
     paper_strategy_switches,
 )
 from .quan_data import QuanRefresher, QuanStore, quan_data_dir
-from .rotation import rescreen_and_advance, set_from_run as set_rotation_from_run, set_pool as set_rotation_pool
+from .rotation import (
+    rescreen_and_advance, should_rescreen, _current_symbol, NOTE_STALE_DATA,
+    set_from_run as set_rotation_from_run, set_pool as set_rotation_pool,
+)
 from .rotation_trail import (
     TRAIL_CSV_FIELDS,
     aggregate_trail,
@@ -666,6 +669,50 @@ def _facet_counts(
     return {"purpose": purpose_counts, "side": side_counts}
 
 
+def _rotation_data_fresh(
+    bar_date: str,
+    *,
+    store: "QuanStore | None",
+    calendar: "FuyaoCalendar | None",
+) -> bool:
+    """重筛前数据新鲜度门槛（防御）：store 最新交易日须落在 ``bar_date`` 的 1 个交易日内。
+
+    正常允许「昨日收盘数据」（盘中当日日线尚未入库）；落后 ≥2 个交易日 → 陈旧，
+    返回 False 表示行情未更新，本次不选股、保留 pending、等待数据刷新后重试。
+
+    判定优先级：fuyao 交易日历（含未来日期，最权威）→ store 本地日历 →
+    自然日启发式（覆盖周末，保守宁可多等勿误判）。``store``/``calendar`` 可注入便于单测。
+    """
+    try:
+        latest = store.latest_trade_date() if store is not None else None
+    except Exception:  # noqa: BLE001 - 数据源异常按「不新鲜」处理，等待重试
+        return False
+    if latest is None:
+        return False
+    if latest >= bar_date:
+        return True
+    # latest < bar_date：最多允许 1 个交易日的滞后。
+    if calendar is not None and getattr(calendar, "enabled", False):
+        try:
+            nxt = calendar.next_trading_day(latest)
+            if nxt is not None:
+                return nxt >= bar_date
+        except Exception:  # noqa: BLE001 - 日历异常回落下一级
+            pass
+    if store is not None:
+        try:
+            days = store.trade_days(latest, bar_date)
+            if days is not None and days:
+                # [latest, bar_date] 内 ≤2 个交易日 → 相邻或同一天 → 新鲜。
+                return len(days) <= 2
+        except Exception:  # noqa: BLE001 - 日历异常回落启发式
+            pass
+    try:
+        return (date.fromisoformat(bar_date) - date.fromisoformat(latest)).days <= 4
+    except Exception:  # noqa: BLE001 - 日期解析异常按「不新鲜」处理
+        return False
+
+
 def create_app() -> FastAPI:
     data_dir = Path(os.environ.get("WB_DATA_DIR", str(BASE_DIR / "data")))
     upload_dir = data_dir / "uploads"
@@ -993,12 +1040,40 @@ def create_app() -> FastAPI:
 
         只有「刚结束一轮」（apply_bar 里清仓归零时置 rotation_pending_advance）
         且空仓、tick 的正好是当前轮动标的时处理，每个交易日最多重筛一次。
+        重筛前做数据新鲜度门槛：行情数据未更新到最新交易日时不选股、保留
+        pending、返回「等待」事件（见 ``_rotation_data_fresh``）。
         """
         if not (account.auto_strategy and account.rotation_enabled):
             return None
         if not account.rotation_pending_advance:
             return None
         config = rotation_screener_config(account)
+
+        # A：数据新鲜度门槛——重筛前检查行情数据是否已更新到最新交易日。
+        # 陈旧（落后 ≥2 个交易日）则不选股、保留 rotation_pending_advance、返回
+        # 「等待」事件，且不计入当天已尝试（数据更新后同一天可重试）。
+        # 只有真正会触发重筛（should_rescreen 成立）时才检查，避免空仓/未到
+        # 当前标的时误报等待。
+        if should_rescreen(account, today=bar.date, current_symbol=bar.symbol):
+            store = screener_service().store
+            if not _rotation_data_fresh(
+                bar.date,
+                store=store,
+                calendar=application.state.fuyao_calendar,
+            ):
+                latest = None
+                try:
+                    latest = store.latest_trade_date()
+                except Exception:  # noqa: BLE001 - 仅用于提示，失败不阻塞
+                    pass
+                account.rotation_waiting = True
+                account.rotation_note = NOTE_STALE_DATA.format(latest=latest, as_of=bar.date)
+                return {
+                    "rescreened": False, "advanced": False, "waiting": True,
+                    "stale": True, "data_latest": latest, "as_of": bar.date,
+                    "symbol": _current_symbol(account), "run_id": None,
+                    "note": account.rotation_note,
+                }
 
         def runner() -> dict:
             # 重筛用最新日线（include_realtime=False），结果落库供历史回看。

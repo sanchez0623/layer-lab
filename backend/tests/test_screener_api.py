@@ -87,6 +87,33 @@ class FakeResult:
         return self.payload
 
 
+class _FakeStore:
+    """替身 QuanStore：供数据新鲜度门槛读取。默认最新日期远大于测试 tick 日期（新鲜）。"""
+
+    def __init__(self, latest: str = "2026-11-30", trade_days=None):
+        self._latest = latest
+        self._trade_days = trade_days
+
+    def latest_trade_date(self):
+        return self._latest
+
+    def trade_days(self, start, end):
+        if self._trade_days is None:
+            return [start, end]
+        return self._trade_days(start, end)
+
+
+class _FakeCalendar:
+    """替身 fuyao 交易日历：enabled=False 时门槛跳过日历判定，回落 store/启发式。"""
+
+    def __init__(self, enabled: bool = True, next_day=None):
+        self.enabled = enabled
+        self._next_day = next_day
+
+    def next_trading_day(self, day):
+        return self._next_day(day) if callable(self._next_day) else self._next_day
+
+
 class FakeScreenerService:
     """只实现 main.py 用到的服务接口，行情/引擎均为替身。"""
 
@@ -96,6 +123,7 @@ class FakeScreenerService:
         self.refresh_error: str | None = None
         self.run_error: Exception | None = None
         self.run_payload: dict = run_payload()
+        self.store = _FakeStore()
 
     def defaults(self) -> dict:
         return {
@@ -618,6 +646,33 @@ def test_live_tick_l0_closed_waits_and_rescreens_once_per_day(api, tmp_path, mon
     stored = application.state.storage.get_paper(account["id"])
     assert stored["rotation_pending_advance"] is True
     assert stored["rotation"]["waiting"] is True
+
+
+def test_live_tick_stale_data_waits_and_keeps_pending(api, tmp_path, monkeypatch):
+    """行情数据陈旧（落后 ≥2 个交易日）时：不选股、保留 pending、返回「等待」、
+    且不计入当天已尝试（数据更新后同一天可重试）。"""
+    application, client, service = api
+    account = client.post("/api/paper/accounts", json={
+        "name": "数据陈旧", "initial_cash": 4_000_000, "auto_strategy": True,
+    }).json()
+    prepare_account_with_pending_rotation(application, account["id"])
+    seed_live_tick_inputs(application, tmp_path, "sh.688200")
+    # 最新行情 2026-11-01，tick 日期 2026-11-12 → 落后远超 1 个交易日。
+    service.store = _FakeStore(latest="2026-11-01", trade_days=lambda start, end: None)
+    monkeypatch.setattr(
+        application.state, "fuyao_calendar", _FakeCalendar(enabled=False),
+    )
+    patch_quotes(monkeypatch, application, snapshot_bar())
+
+    response = client.post(f"/api/paper/accounts/{account['id']}/live-tick", json={"symbol": "688200"})
+    assert response.status_code == 200, response.text
+    assert service.run_calls == []  # 不选股
+    rotation = response.json()["rotation"]
+    assert rotation["waiting"] is True
+    assert "未更新" in rotation["note"]
+    assert rotation["last_attempt_date"] is None  # 不计入当天已尝试
+    stored = application.state.storage.get_paper(account["id"])
+    assert stored["rotation_pending_advance"] is True  # 保留，数据更新后重试
 
 
 def test_live_tick_non_current_symbol_does_not_rescreen(api, tmp_path, monkeypatch):
