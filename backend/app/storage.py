@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,59 @@ def _equity_number(value: Any) -> float | None:
 
 def _equity_quantity(value: Any) -> int | None:
     return None if value is None else int(value)
+
+
+# 回测报告 payload 落库统一走 zlib 压缩，读出时按魔数判断新旧格式：
+# - 新行：zlib 压缩字节流（首字节 0x78）
+# - 旧行（升级前写入）：明文 JSON 文本，直接按文本解析
+_REPORT_ZLIB_MAGIC = 0x78
+
+
+def _compress_report_payload(text: str) -> bytes:
+    """把明文 JSON 文本压缩为 zlib 字节流（供 BLOB 列存储）。"""
+    return zlib.compress(text.encode("utf-8"))
+
+
+def _decompress_report_payload(raw: Any) -> str:
+    """把 backtests.payload 还原为明文 JSON 文本。
+
+    兼容旧格式：存量未压缩的明文文本行直接返回；新格式 zlib 字节流解压。
+    损坏行（zlib.error / 非 UTF-8）回退为原始文本，避免详情接口直接 500。
+    """
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        buf = bytes(raw)
+        if buf and buf[0] == _REPORT_ZLIB_MAGIC:
+            try:
+                return zlib.decompress(buf).decode("utf-8")
+            except (zlib.error, UnicodeDecodeError):
+                # 损坏行：尝试按明文解析（若恰好是文本），否则返回原样交由调用方报错
+                try:
+                    return buf.decode("utf-8")
+                except UnicodeDecodeError:
+                    return ""
+    return ""
+
+
+# 订单视为「未结」的状态（与 broker._open_orders 派生口径一致）。
+_PAPER_OPEN_STATUSES = ("PENDING", "PARTIALLY_FILLED")
+
+
+def _paper_seq(record_id: str) -> int:
+    """从 'O00000001' / 'F00000001' 提取序号；无法解析视为 0（走回填路径）。"""
+    try:
+        return int(record_id[1:])
+    except (ValueError, IndexError):
+        return 0
+
+
+def _load_paper_ledger(connection, account_id: str, table: str) -> list[dict[str, Any]]:
+    """读取某账户在追加式账本表里的全部行，按 id（=account_id:seq，序号零填充=数值序）排序。"""
+    rows = connection.execute(
+        f"SELECT payload FROM {table} WHERE account_id=? ORDER BY id", (account_id,),
+    ).fetchall()
+    return [json.loads(r["payload"]) for r in rows]
 
 
 class SQLiteStorage:
@@ -135,17 +189,19 @@ class SQLiteStorage:
         return [Dataset(**json.loads(row["payload"])) for row in rows]
 
     def save_backtest(self, report: dict[str, Any]) -> None:
-        payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
+        payload = _compress_report_payload(json.dumps(report, ensure_ascii=False, allow_nan=False))
         with self._lock, self._connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO backtests(id,name,status,created_at,payload) VALUES(?,?,?,?,?)",
-                (report["id"], report["name"], report["status"], report["created_at"], payload),
+                (report["id"], report["name"], report["status"], report["created_at"], sqlite3.Binary(payload)),
             )
 
     def get_backtest(self, backtest_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
             row = connection.execute("SELECT payload FROM backtests WHERE id=?", (backtest_id,)).fetchone()
-        return json.loads(row["payload"]) if row else None
+        if row is None:
+            return None
+        return json.loads(_decompress_report_payload(row["payload"]))
 
     def query_backtests(
         self, query: str | None = None, page: int = 1, page_size: int = 20
@@ -203,49 +259,110 @@ class SQLiteStorage:
             ).fetchone()
             if row is None:
                 return False
-            payload = json.loads(row["payload"])
+            payload = json.loads(_decompress_report_payload(row["payload"]))
             payload["name"] = new_name
             connection.execute(
                 "UPDATE backtests SET name=?, payload=? WHERE id=?",
-                (new_name, json.dumps(payload, ensure_ascii=False, allow_nan=False), backtest_id),
+                (new_name, sqlite3.Binary(_compress_report_payload(
+                    json.dumps(payload, ensure_ascii=False, allow_nan=False))), backtest_id),
             )
         return True
 
     def save_paper(self, state: dict[str, Any]) -> None:
-        payload = json.dumps(state, ensure_ascii=False, allow_nan=False)
+        """增量持久化模拟账户：紧凑快照 + 追加式账本。
+
+        ``paper_accounts.payload`` 只存紧凑快照（不含 orders/trades）+ 水印字段；
+        orders/trades 以追加方式写入 ``paper_orders`` / ``paper_trades``：
+        - 新订单/新成交：``INSERT OR IGNORE``（只写新行，不重写历史）；
+        - 订单状态变化（开单→成交/撤单/拒绝、``sequence_counted`` 变更）：幂等 upsert，
+          通过「当前开单 id ∪ 上周期开单 id ∪ 本周期新成交对应 order_id」精确圈定。
+
+        旧格式 payload（含全量 orders/trades、无水印字段）首次保存时水印默认 1，触发一次
+        全量回填，之后转增量，自愈。读取端 get_paper/latest_paper/list_paper 统一合并。
+        """
+        account_id = state["id"]
+        orders = list(state.get("orders", []))
+        trades = list(state.get("trades", []))
+        snapshot = {k: v for k, v in state.items() if k not in ("orders", "trades")}
+
         with self._lock, self._connect() as connection:
+            old_row = connection.execute(
+                "SELECT payload FROM paper_accounts WHERE id=?", (account_id,),
+            ).fetchone()
+            old = json.loads(old_row["payload"]) if old_row else {}
+
+            old_order_seq = int(old.get("_persisted_order_seq", 1))
+            old_fill_seq = int(old.get("_persisted_fill_seq", 1))
+            old_open_ids = set(old.get("_persisted_open_order_ids", []))
+
+            new_orders = [o for o in orders if _paper_seq(o["id"]) >= old_order_seq]
+            new_trades = [t for t in trades if _paper_seq(t["id"]) >= old_fill_seq]
+
+            open_ids = {o["id"] for o in orders if o.get("status") in _PAPER_OPEN_STATUSES}
+            changed_ids = open_ids | old_open_ids | {t["order_id"] for t in new_trades}
+            orders_by_id = {o["id"]: o for o in orders}
+
+            snapshot["_persisted_order_seq"] = int(state.get("_next_order_number", len(orders) + 1))
+            snapshot["_persisted_fill_seq"] = int(state.get("_next_fill_number", len(trades) + 1))
+            snapshot["_persisted_open_order_ids"] = sorted(open_ids)
+
             connection.execute(
                 "INSERT OR REPLACE INTO paper_accounts(id,updated_at,payload) VALUES(?,?,?)",
-                (state["id"], utc_now(), payload),
+                (account_id, utc_now(), json.dumps(snapshot, ensure_ascii=False, allow_nan=False)),
             )
-            connection.execute("DELETE FROM paper_orders WHERE account_id=?", (state["id"],))
-            connection.execute("DELETE FROM paper_trades WHERE account_id=?", (state["id"],))
+            # 新订单：只插新行（幂等，不重写历史）。
             connection.executemany(
-                "INSERT INTO paper_orders(id,account_id,payload) VALUES(?,?,?)",
+                "INSERT OR IGNORE INTO paper_orders(id,account_id,payload) VALUES(?,?,?)",
                 [
-                    (f"{state['id']}:{item['id']}", state["id"], json.dumps(item, ensure_ascii=False))
-                    for item in state.get("orders", [])
+                    (f"{account_id}:{o['id']}", account_id, json.dumps(o, ensure_ascii=False))
+                    for o in new_orders
                 ],
             )
+            # 状态变化单：幂等 upsert（覆盖 status/filled_quantity/avg_fill_price/sequence_counted）。
             connection.executemany(
-                "INSERT INTO paper_trades(id,account_id,payload) VALUES(?,?,?)",
+                "INSERT OR REPLACE INTO paper_orders(id,account_id,payload) VALUES(?,?,?)",
                 [
-                    (f"{state['id']}:{item['id']}", state["id"], json.dumps(item, ensure_ascii=False))
-                    for item in state.get("trades", [])
+                    (f"{account_id}:{o_id}", account_id, json.dumps(orders_by_id[o_id], ensure_ascii=False))
+                    for o_id in sorted(changed_ids) if o_id in orders_by_id
                 ],
             )
+            # 新成交：只插新行（成交不可变）。
+            connection.executemany(
+                "INSERT OR IGNORE INTO paper_trades(id,account_id,payload) VALUES(?,?,?)",
+                [
+                    (f"{account_id}:{t['id']}", account_id, json.dumps(t, ensure_ascii=False))
+                    for t in new_trades
+                ],
+            )
+
+    @staticmethod
+    def _paper_merge_snapshot(connection, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """把紧凑快照从账本表合并出完整账户 dict（供 get_paper/list_paper/latest_paper）。
+
+        旧格式快照（本身含 orders/trades，未迁移）原样返回，不做二次合并，避免重复。
+        """
+        if "orders" in snapshot or "trades" in snapshot:
+            return snapshot
+        account_id = snapshot["id"]
+        snapshot["orders"] = _load_paper_ledger(connection, account_id, "paper_orders")
+        snapshot["trades"] = _load_paper_ledger(connection, account_id, "paper_trades")
+        return snapshot
 
     def get_paper(self, account_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
             row = connection.execute("SELECT payload FROM paper_accounts WHERE id=?", (account_id,)).fetchone()
-        return json.loads(row["payload"]) if row else None
+            if row is None:
+                return None
+            return self._paper_merge_snapshot(connection, json.loads(row["payload"]))
 
     def latest_paper(self) -> dict[str, Any] | None:
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT payload FROM paper_accounts ORDER BY updated_at DESC,id DESC LIMIT 1"
             ).fetchone()
-        return json.loads(row["payload"]) if row else None
+            if row is None:
+                return None
+            return self._paper_merge_snapshot(connection, json.loads(row["payload"]))
 
     def list_paper(self) -> list[dict[str, Any]]:
         """全部模拟账户（后端定时器据此驱动所有开启自动策略的账户）。"""
@@ -253,7 +370,7 @@ class SQLiteStorage:
             rows = connection.execute(
                 "SELECT payload FROM paper_accounts ORDER BY updated_at DESC,id DESC"
             ).fetchall()
-        return [json.loads(row["payload"]) for row in rows]
+            return [self._paper_merge_snapshot(connection, json.loads(row["payload"])) for row in rows]
 
     # -- 模拟盘逐日/逐笔净值快照 ------------------------------------------
     # paper_accounts 只存「当前状态」，会被每次 save_paper 覆盖；逐日净值必须独立
