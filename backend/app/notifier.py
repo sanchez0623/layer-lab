@@ -32,7 +32,7 @@ from typing import Any
 import requests
 
 from .broker import BrokerAccount
-from .domain import Fill, utc_now
+from .domain import Fill, Order, utc_now
 from .storage import SQLiteStorage
 
 SETTING_KEY = "feishu_notify_v1"
@@ -48,6 +48,9 @@ SIGN_MAX_AGE_SECONDS = 3600
 SIDE_LABEL = {"BUY": "买入", "SELL": "卖出"}
 SIDE_TEMPLATE = {"BUY": "green", "SELL": "red"}
 SIDE_EMOJI = {"BUY": "📈", "SELL": "📉"}
+# 信号卡片（拟委托）：与成交卡片区分——turquoise/orange + 「拟」前缀，避免误当已成交。
+SIGNAL_TEMPLATE = {"BUY": "turquoise", "SELL": "orange"}
+SIGNAL_EMOJI = {"BUY": "🛒", "SELL": "🛎️"}
 PURPOSE_LABEL = {"PERMANENT": "永久仓", "T": "做T仓", "BETA": "ETF beta 腿"}
 CARD_FOOTER = "layer-lab 模拟盘 · 本地撮合，不连接券商"
 
@@ -309,3 +312,42 @@ class FeishuNotifier:
             return []
         reasons = {order.id: order.reason for order in account.orders}
         return [self.notify_fill(account, fill, reasons.get(fill.order_id, "")) for fill in fills]
+
+    def notify_signal(self, account: BrokerAccount, order: Order, reason: str = "") -> dict:
+        """一笔新挂委托（信号）→ 一条「拟买入/拟卖出」卡片。
+
+        与成交卡片分离：策略在 5 分钟 K 线上出信号即挂单，卡片此时发出，
+        让用户第一时间知道「要买了/要卖了」；成交后再推确认卡片。
+        """
+        if not self.enabled():
+            return {"ok": False, "skipped": "disabled"}
+        side = "BUY" if order.side == "BUY" else "SELL"
+        label = SIDE_LABEL.get(side, str(order.side))
+        order_type = str(order.order_type or "MARKET")
+        if order_type == "LIMIT" and getattr(order, "limit_price", None):
+            price_text = f"限价 {float(order.limit_price):.3f}"
+        else:
+            price_text = "市价（下一根K线开盘/收盘撮合）"
+        fields: list[tuple[str, str]] = [
+            ("标的", f"`{order.symbol}`"),
+            ("方向", f"**{label}**"),
+            ("数量", f"{int(order.quantity):,} 股"),
+            ("委托方式", price_text),
+            ("账本", PURPOSE_LABEL.get(order.purpose, order.purpose)),
+            ("委托时间", _format_timestamp(getattr(order, "created_at", "") or "") or "—"),
+            ("账户", str(account.name or account.id)[:24]),
+            ("账户权益", f"{account.equity:,.0f} 元"),
+        ]
+        note_md = (
+            f"**信号原因**\n{reason or (order.reason or '（未标注）')}\n\n"
+            "**说明**\n已按信号挂单、待撮合；成交后另推一条「已成交」确认卡片。"
+        )
+        return self.send_card(
+            f"{SIGNAL_EMOJI[side]} 拟{label}", SIGNAL_TEMPLATE[side], fields, note_md,
+        )
+
+    def notify_orders(self, account: BrokerAccount, orders: list[Order], notify: bool = True) -> list[dict]:
+        """把一批新挂委托逐笔推送；``notify=False``（数据集回放）整批跳过。"""
+        if not notify or not orders or not self.enabled():
+            return []
+        return [self.notify_signal(account, order) for order in orders]

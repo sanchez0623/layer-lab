@@ -69,7 +69,10 @@
 ## 飞书通知（模拟盘成交推送，3.5.0 起）
 
 - **模块**：`backend/app/notifier.py`（`FeishuNotifier` + `gen_sign` + `build_card`），配置存 `app_settings` key=`feishu_notify_v1`（`webhook_url` / `sign_secret` / `enabled`）；模拟盘页「飞书通知」面板可视化编辑；环境变量 `WB_FEISHU_WEBHOOK` / `WB_FEISHU_SIGN_SECRET` 可作默认值（页面未配置时生效）。
-- **触发点唯一**：`main.apply_bar` 成交后调 `feishu.notify_fills(account, fills, notify=...)`，每笔买入/卖出成交各一条卡片；**`/advance` 数据集回放传 `notify=False`**（一次推多根 bar，开了会刷群）。回测路径不接通知。
+- **触发点两个**（都在 `main.apply_bar` + 手工挂单端点，均带 `notify=` 开关）：
+  - **信号**：策略/手工**新挂委托**即推「拟买入/拟卖出」卡片（`feishu.notify_orders`，turquoise/orange 头 + 待撮合说明），让用户第一时间知道出了买卖信号；
+  - **成交**：`process_bar` 实际**成交**后再推「已成交」确认卡片（`feishu.notify_fills`，绿/红头）。信号→成交通常隔一根 5 分钟 K 线（委托 `NEXT_BAR`/`NEXT_OPEN`）。
+  - **`/advance` 数据集回放传 `notify=False`**（一次推多根 bar，开了会刷群），两个触发点都跳过。回测路径不接通知。
 - **签名校验**（机器人开了「签名校验」时必填密钥）：把 `timestamp + "\n" + 密钥` 当 HMAC-SHA256 的 key，对**空字符串**求签名再 Base64；`timestamp`（秒级）与 `sign` 放请求体最外层。飞书 `code=19021` = 签名不过或时间戳超出 1 小时。
 - **旁路降级**：通知失败只打 `[feishu]` 日志，绝不抛到撮合主流程；未配置地址时不发请求。卡片 schema 用 `msg_type=interactive` + `card.elements`/`header`（schema 1.0，已用真实 webhook 验证 `code=0`）。飞书限流 100 次/分钟、5 次/秒、单条 ≤20KB。
 - 单测：`backend/tests/test_feishu_notify.py`（签名黄金向量、卡片结构、降级、API 契约、成交→推送接线）。

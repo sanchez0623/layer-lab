@@ -17,7 +17,7 @@ import requests
 from fastapi.testclient import TestClient
 
 import app.notifier as notifier_module
-from app.domain import Fill
+from app.domain import Fill, Order
 from app.main import create_app
 from app.notifier import FeishuNotifier, build_card, gen_sign, mask_secret, mask_webhook
 from app.storage import SQLiteStorage
@@ -47,6 +47,17 @@ def _account():
     from app.broker import BrokerAccount
 
     return BrokerAccount(initial_cash=4_000_000)
+
+
+def _order(**overrides) -> Order:
+    base = dict(
+        id="O00000001", symbol="sz.000001", side="BUY", order_type="MARKET",
+        quantity=1000, remaining=1000, limit_price=None, purpose="PERMANENT",
+        execution_mode="NEXT_BAR", reason="模拟手工单",
+        created_at="2026-11-12T09:55:00",
+    )
+    base.update(overrides)
+    return Order(**base)
 
 
 def _ok_response(**overrides):
@@ -174,6 +185,27 @@ def test_notify_fills_skips_replay(storage, monkeypatch):
     assert posted == []
 
 
+def test_notify_orders_skips_replay(storage, monkeypatch):
+    """/advance 数据集回放同样不推信号卡片（notify=False）。"""
+    posted = _capture(monkeypatch)
+    notifier = FeishuNotifier(storage, default_webhook=WEBHOOK)
+    assert notifier.notify_orders(_account(), [_order()], notify=False) == []
+    assert posted == []
+
+
+def test_signal_card_sell_is_orange_and_carries_reason(storage, monkeypatch):
+    """卖出信号卡片：橙头 + 拟卖出 + 信号原因 + 待撮合说明。"""
+    posted = _capture(monkeypatch)
+    notifier = FeishuNotifier(storage, default_webhook=WEBHOOK, default_sign_secret=SECRET)
+    notifier.notify_signal(_account(), _order(side="SELL", quantity=500), "T+1尾盘截止平T")
+    payload = posted[0]["json"]
+    assert payload["card"]["header"]["template"] == "orange"
+    card_text = json.dumps(payload["card"], ensure_ascii=False)
+    assert "拟卖出" in card_text
+    assert "T+1尾盘截止平T" in card_text
+    assert "待撮合" in card_text
+
+
 def test_network_failure_degrades_to_structured_result(storage, monkeypatch):
     def boom(*args, **kwargs):
         raise requests.RequestException("connection reset")
@@ -248,21 +280,32 @@ def test_feishu_put_and_test_message(client, monkeypatch):
 # -- 模拟盘成交接线 ---------------------------------------------------------
 
 
-def test_paper_fill_pushes_one_card_per_trade(client, monkeypatch):
-    """手工挂单 + 一根 tick → 该笔买入成交推一条卡片；无新成交不再重复推送。"""
+def test_paper_fill_pushes_signal_then_fill_cards(client, monkeypatch):
+    """挂单即推「拟买入」信号卡片；下一根K线成交推「已成交」确认卡片；无新动作不再推。"""
     account = client.post(
         "/api/paper/accounts", json={"name": "飞书通知", "initial_cash": 4_000_000},
     ).json()
-    order = client.post(
-        f"/api/paper/accounts/{account['id']}/orders",
-        json={"symbol": "000001", "side": "BUY", "quantity": 1000},
-    )
-    assert order.status_code == 200, order.text
     assert client.put(
         "/api/feishu", json={"webhook_url": WEBHOOK, "sign_secret": SECRET},
     ).status_code == 200
 
     posted = _capture(monkeypatch)
+    order = client.post(
+        f"/api/paper/accounts/{account['id']}/orders",
+        json={"symbol": "000001", "side": "BUY", "quantity": 1000},
+    )
+    assert order.status_code == 200, order.text
+    # 1) 信号卡片：挂单即发「拟买入」（turquoise 头 + 待撮合说明）。
+    assert len(posted) == 1
+    signal = posted[0]["json"]
+    assert signal["msg_type"] == "interactive"
+    assert signal["timestamp"] and signal["sign"]
+    signal_text = json.dumps(signal["card"], ensure_ascii=False)
+    assert "拟买入" in signal_text
+    assert "待撮合" in signal_text
+    assert signal["card"]["header"]["template"] == "turquoise"
+    assert "sz.000001" in signal_text
+
     tick = client.post(
         f"/api/paper/accounts/{account['id']}/ticks",
         json={
@@ -272,15 +315,15 @@ def test_paper_fill_pushes_one_card_per_trade(client, monkeypatch):
         },
     )
     assert tick.status_code == 200, tick.text
+    # 2) 成交确认卡片：下一根K线成交后再推「已成交」（绿头）。
+    assert len(posted) == 2
+    fill = posted[1]["json"]
+    assert fill["card"]["header"]["template"] == "green"
+    fill_text = json.dumps(fill["card"], ensure_ascii=False)
+    assert "模拟盘买入" in fill_text
+    assert "sz.000001" in fill_text
 
-    assert len(posted) == 1
-    payload = posted[0]["json"]
-    assert payload["msg_type"] == "interactive"
-    assert payload["timestamp"] and payload["sign"]
-    card_text = json.dumps(payload["card"], ensure_ascii=False)
-    assert "模拟盘买入" in card_text
-    assert "sz.000001" in card_text
-
+    # 3) 再一根K线：无新委托、无新成交 → 不再推送。
     client.post(
         f"/api/paper/accounts/{account['id']}/ticks",
         json={
@@ -289,7 +332,7 @@ def test_paper_fill_pushes_one_card_per_trade(client, monkeypatch):
             "volume": 1_000_000, "amount": 10_240_000,
         },
     )
-    assert len(posted) == 1
+    assert len(posted) == 2
 
 
 def test_sell_card_carries_realized_pnl(storage, monkeypatch):

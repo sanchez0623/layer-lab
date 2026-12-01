@@ -724,7 +724,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.5.0",
+        version="3.6.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1135,6 +1135,8 @@ def create_app() -> FastAPI:
                 strategy.start_day(bar.timeframe != "daily")
 
         account.new_day(bar.date)
+        # 本根行情开始前已挂委托数：策略/手工单在本根新增的委托 = 信号，成交卡片单独推。
+        orders_before = len(account.orders)
         fills = account.process_bar(execution_bar or bar, modes={"NEXT_BAR", "NEXT_OPEN"})
         # 每笔买卖成交各推一条飞书卡片（旁路：通知失败只打日志，不影响撮合）。
         feishu.notify_fills(account, fills, notify=notify)
@@ -1211,6 +1213,8 @@ def create_app() -> FastAPI:
                 record_paper_equity(account, bar.timestamp, source=source)
             account.strategy_state = strategy.state_dict()
             account.armed_state = "ARMED" if strategy.armed else ("EXIT" if strategy.liquidating else "OFF")
+            # 本根新挂的委托（策略信号）：每条推一张「拟买入/拟卖出」，成交后另有确认卡片。
+            feishu.notify_orders(account, account.orders[orders_before:], notify=notify)
             return
 
         if position.permanent_cost > 0:
@@ -1223,6 +1227,7 @@ def create_app() -> FastAPI:
                 account.armed_state = "OFF"
         if daily_close:
             record_paper_equity(account, bar.timestamp, source=source)
+        feishu.notify_orders(account, account.orders[orders_before:], notify=notify)
 
     # ------------------------------------------------------------------
     # 后端定时驱动：live-tick 由进程内调度器推进，不再依赖前端定时器
@@ -2647,6 +2652,8 @@ def create_app() -> FastAPI:
         if order.status == "REJECTED":
             raise HTTPException(status_code=400, detail=order.message or "委托被拒绝")
         save_paper(account)
+        # 手工委托同样是一条信号：推「拟买入/拟卖出」，成交后由 apply_bar 推确认卡片。
+        feishu.notify_orders(account, [order], notify=True)
         return {"order": order.to_dict(), "account": account.to_dict()}
 
     @application.post("/api/paper/accounts/{account_id}/orders/{order_id}/cancel")
