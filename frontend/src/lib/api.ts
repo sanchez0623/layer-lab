@@ -16,6 +16,9 @@ import type {
   FeeConfig,
   FunnelBacktestRequest,
   FeeConfigResponse,
+  FeishuConfig,
+  FeishuConfigPatch,
+  FeishuTestResponse,
   HealthResponse,
   MarketFetchRequest,
   MarketFetchResponse,
@@ -173,6 +176,23 @@ function query(params: Record<string, string | undefined>): string {
   return value ? `?${value}` : '';
 }
 
+/* ---------- 飞书群机器人通知（模拟盘成交推送） ----------
+   GET 返回脱敏视图（webhook_url / sign_secret 只露首尾），一律只展示后端给的值；
+   PUT 是局部更新：未给字段保留原值，sign_secret 传空串 = 清空密钥；
+   webhook 地址不合法时后端抛 400，detail 为中文说明（由 ApiError.message 带出）。 */
+export function fetchFeishu(): Promise<FeishuConfig> {
+  return request<FeishuConfig>('/feishu');
+}
+
+export function saveFeishuConfig(payload: FeishuConfigPatch): Promise<FeishuConfig> {
+  return request<FeishuConfig>('/feishu', { method: 'PUT', body: JSON.stringify(payload) });
+}
+
+/** 发一条测试卡片到当前配置的群（无视 enabled 开关，便于刚保存完立刻验证）。 */
+export function sendFeishuTest(): Promise<FeishuTestResponse> {
+  return request<FeishuTestResponse>('/feishu/test', { method: 'POST' });
+}
+
 export const api = {
   health: () => request<HealthResponse>('/health'),
   strategyDefaults: () => request<StrategyDefaults>('/strategy/defaults'),
@@ -189,6 +209,10 @@ export const api = {
   fees: () => request<FeeConfigResponse>('/fees'),
   saveFees: (fees: FeeConfig) => request<FeeConfigResponse>('/fees', { method: 'PUT', body: JSON.stringify(fees) }),
   resetFees: () => request<FeeConfigResponse>('/fees/reset', { method: 'POST' }),
+  // 飞书群机器人通知：全局配置（不挂在账户上），GET 返回脱敏视图。
+  feishu: fetchFeishu,
+  saveFeishu: saveFeishuConfig,
+  feishuTest: sendFeishuTest,
   datasets: () => request<Dataset[]>('/datasets'),
   marketSources: () => request<MarketSourceStatus>('/market/sources'),
   fetchMarketData: (payload: MarketFetchRequest) =>

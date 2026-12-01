@@ -1329,6 +1329,39 @@ export interface TradingSession {
   session_windows?: string[];
 }
 
+/* ---------- 飞书群机器人通知（模拟盘成交推送） ---------- */
+
+/** GET /api/feishu：飞书通知配置。webhook_url / sign_secret 均为后端脱敏值，只用于展示。 */
+export interface FeishuConfig {
+  version: string;
+  enabled: boolean;
+  /** 是否有可用 webhook（页面配置或环境变量）。 */
+  configured: boolean;
+  webhook_url: string;
+  /** 生效地址来源：settings = 页面配置 / env = 环境变量 / none = 未配置。 */
+  source: 'settings' | 'env' | 'none' | string;
+  signed: boolean;
+  sign_secret: string;
+  sign_note: string;
+  updated_at: string | null;
+  note: string;
+}
+
+/** PUT /api/feishu 局部更新：只给需要改的字段（未给字段保留原值）；sign_secret 传空串 = 清空密钥。 */
+export interface FeishuConfigPatch {
+  enabled?: boolean;
+  webhook_url?: string | null;
+  sign_secret?: string | null;
+}
+
+/** POST /api/feishu/test：ok=true 表示飞书已收到测试卡片。 */
+export interface FeishuTestResponse {
+  ok: boolean;
+  status: number | null;
+  code: number | null;
+  error: string;
+}
+
 /* ---------- 应用级登录（替代 nginx HTTP Basic 认证） ---------- */
 
 /** POST /api/auth/login 请求体；remember_me=true 签发 7 天令牌，否则 12 小时。 */

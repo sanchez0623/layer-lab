@@ -36,6 +36,7 @@ from .market import (
     MarketDataService,
     normalize_symbol,
 )
+from .notifier import ENV_SIGN_SECRET_KEY, ENV_WEBHOOK_KEY, FeishuNotifier
 from .pagination import paginate, page_params
 from .paper_analytics import (
     paper_account_metrics,
@@ -359,6 +360,14 @@ class TickRequest(BaseModel):
 
 class AdvanceRequest(BaseModel):
     bars: int = Field(default=1, ge=1, le=1000)
+
+
+class FeishuConfigRequest(BaseModel):
+    """PUT /api/feishu：只更新显式给出的字段（None = 保留当前值，空串 = 清空签名密钥）。"""
+
+    enabled: bool | None = None
+    webhook_url: str | None = None
+    sign_secret: str | None = None
 
 
 class MarketFetchRequest(BaseModel):
@@ -715,10 +724,17 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.4.3",
+        version="3.5.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
+    # 飞书群机器人通知：配置落 app_settings，环境变量可作默认 webhook / 签名密钥。
+    feishu = FeishuNotifier(
+        storage,
+        default_webhook=os.environ.get(ENV_WEBHOOK_KEY, ""),
+        default_sign_secret=os.environ.get(ENV_SIGN_SECRET_KEY, ""),
+    )
+    application.state.feishu = feishu
     application.state.data_dir = data_dir
     # 交易日历（同花顺 fuyao，含未来交易日）：周末/节假日不轮询的权威来源。
     application.state.fuyao_calendar = FuyaoCalendar(data_dir)
@@ -1092,7 +1108,7 @@ def create_app() -> FastAPI:
         index_history: list[Bar] | None = None, recent_bars: list[Bar] | None = None,
         daily_close: bool = False, execution_bar: Bar | None = None,
         signal_bar: Bar | None = None, detect_intraday: bool = True,
-        source: str = "live",
+        source: str = "live", notify: bool = True,
     ) -> None:
         """推进一根行情。
 
@@ -1102,6 +1118,9 @@ def create_app() -> FastAPI:
 
         ``daily_close=True`` 的日终分支会额外落一条净值快照；``source`` 默认 live，
         /advance 数据集回放同样写 live 序列（与 live-tick 一致）。
+
+        每笔成交（买入/卖出）都会推一条飞书卡片；``notify=False`` 时跳过
+        （/advance 数据集回放会一次推进多根 bar，推送只会刷群）。
         """
         strategy: LayeredTStrategy | None = None
         is_new_day = account.current_date != bar.date
@@ -1117,6 +1136,8 @@ def create_app() -> FastAPI:
 
         account.new_day(bar.date)
         fills = account.process_bar(execution_bar or bar, modes={"NEXT_BAR", "NEXT_OPEN"})
+        # 每笔买卖成交各推一条飞书卡片（旁路：通知失败只打日志，不影响撮合）。
+        feishu.notify_fills(account, fills, notify=notify)
         account.mark(bar.symbol, bar.close)
         position = account.position(bar.symbol)
 
@@ -1753,6 +1774,23 @@ def create_app() -> FastAPI:
         storage.delete_setting(FEE_SETTING_KEY)
         storage.delete_setting(FEE_SETTING_KEY + "_at")
         return fee_response(FeeConfig())
+
+    # -- 飞书群机器人通知：模拟盘每笔买卖成交推一条卡片 ----------------------
+
+    @application.get("/api/feishu")
+    def feishu_status():
+        """当前通知配置；webhook 与签名密钥脱敏返回。"""
+        return feishu.status()
+
+    @application.put("/api/feishu")
+    def update_feishu(request: FeishuConfigRequest):
+        """局部更新：未给出的字段保留当前值；签名密钥清空用空串（合并逻辑在 notifier.save）。"""
+        return feishu.save(request.model_dump())
+
+    @application.post("/api/feishu/test")
+    def feishu_test():
+        """发一条测试卡片到当前配置的群，验证连通性与签名；不改任何账户状态。"""
+        return feishu.send_test()
 
     @application.get("/api/datasets")
     def datasets():
@@ -2709,9 +2747,11 @@ def create_app() -> FastAPI:
             # /advance 是真实的账户状态推进（会改并持久化 positions/cash/cursor），
             # 日终净值随状态落 live 序列，与 live-tick 路径一致；否则「选股带入」这类
             # 只靠 advance 驱动的账户，live 净值序列永远为空，pnl/持有交易日全废。
+            # 回放一次可推多根 bar，成交卡片只按真实 live 信号推送，这里不推。
             apply_bar(
                 account, bar, daily_history=daily_history, index_history=index_history,
                 recent_bars=recent, daily_close=daily_close, source="live",
+                notify=False,
             )
             account.cursor += 1
             account.status = "ACTIVE" if account.cursor < len(bars) else "COMPLETED"

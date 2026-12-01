@@ -65,3 +65,11 @@
   - `universe.py` 已做对：单 login 复用全部查询 + `threading.RLock` 串行 + 后台单线程回补（`_relogin` 定时轮换）。
   - ⚠️ `market.py` 是隐患：`fetch_baostock_daily` / 两处 `fetch_*_index` 各自独立 `bs.login()`（约 317/378/431 行），**没有全局锁**；调度线程（paper-scheduler）与用户触发请求并发打 baostock 会撞车。新增任何 baostock 调用前，先确认已被全局锁串行化，或复用 `universe.py` 的会话，别再各开 login。
   - 默认数据源已是 quan_parquet（只读本地 parquet，无并发限制），只有回落旧链路时才真正打 baostock——回落路径同样要串行。
+
+## 飞书通知（模拟盘成交推送，3.5.0 起）
+
+- **模块**：`backend/app/notifier.py`（`FeishuNotifier` + `gen_sign` + `build_card`），配置存 `app_settings` key=`feishu_notify_v1`（`webhook_url` / `sign_secret` / `enabled`）；模拟盘页「飞书通知」面板可视化编辑；环境变量 `WB_FEISHU_WEBHOOK` / `WB_FEISHU_SIGN_SECRET` 可作默认值（页面未配置时生效）。
+- **触发点唯一**：`main.apply_bar` 成交后调 `feishu.notify_fills(account, fills, notify=...)`，每笔买入/卖出成交各一条卡片；**`/advance` 数据集回放传 `notify=False`**（一次推多根 bar，开了会刷群）。回测路径不接通知。
+- **签名校验**（机器人开了「签名校验」时必填密钥）：把 `timestamp + "\n" + 密钥` 当 HMAC-SHA256 的 key，对**空字符串**求签名再 Base64；`timestamp`（秒级）与 `sign` 放请求体最外层。飞书 `code=19021` = 签名不过或时间戳超出 1 小时。
+- **旁路降级**：通知失败只打 `[feishu]` 日志，绝不抛到撮合主流程；未配置地址时不发请求。卡片 schema 用 `msg_type=interactive` + `card.elements`/`header`（schema 1.0，已用真实 webhook 验证 `code=0`）。飞书限流 100 次/分钟、5 次/秒、单条 ≤20KB。
+- 单测：`backend/tests/test_feishu_notify.py`（签名黄金向量、卡片结构、降级、API 契约、成交→推送接线）。
