@@ -782,6 +782,31 @@ export default function PaperPage() {
     }
   };
 
+  // 做T每日次数上限：一个交易日内最多允许的做T完整回合数（1~20 整数，默认 1 = 旧行为每日一次）。
+  // 单独 PATCH 保存，下一根K线起生效。
+  const [dailyCountInput, setDailyCountInput] = useState('');
+  const [savingDailyCount, setSavingDailyCount] = useState(false);
+  const tDailyCount = account?.config?.t_daily_count ?? 1;
+  const saveDailyCount = async () => {
+    if (!account) return;
+    const value = Number(dailyCountInput);
+    if (!Number.isInteger(value) || value < 1 || value > 20) {
+      setError('做T每日次数需为 1–20 的整数。');
+      return;
+    }
+    setSavingDailyCount(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { t_daily_count: value });
+      setAccount(next);
+      setDailyCountInput('');
+      toast.success(`做T每日次数已更新为 ${value} 次，下一根K线起生效。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '做T每日次数更新失败。');
+    } finally {
+      setSavingDailyCount(false);
+    }
+  };
+
   // Armed 量价背离缩量项口径：盘中把当日累计量折算成日量当量再与前5日均量比。
   // annualized=线性年化（默认，只会高估早盘量→缩量项偏保守）/debiased=实测分布去偏/
   // cumulative=旧口径（累计量直比，偏松，仅回滚）。缩量阈值一起保存。
@@ -1512,6 +1537,12 @@ export default function PaperPage() {
                     <NumberInput unit="笔" min={1} max={16} step={1} allowEmpty placeholder={String(baseEntries)} value={baseEntriesInput} onChange={setBaseEntriesInput} disabled={savingBaseEntries} />
                   </Field>
                   <Button size="sm" className="h-8" onClick={() => void saveBaseEntries()} disabled={savingBaseEntries || baseEntriesInput === ''}>{savingBaseEntries ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingBaseEntries ? '正在保存' : '保存门槛'}</Button>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-end gap-2">
+                  <Field label="每日次数上限（次）" hint="日内最多做T回合数（1~20，默认1）" className="w-44">
+                    <NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(tDailyCount)} value={dailyCountInput} onChange={setDailyCountInput} disabled={savingDailyCount} />
+                  </Field>
+                  <Button size="sm" className="h-8" onClick={() => void saveDailyCount()} disabled={savingDailyCount || dailyCountInput === ''}>{savingDailyCount ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDailyCount ? '正在保存' : '保存次数'}</Button>
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-end gap-2">
                   <Field label="缩量口径" hint="annualized=线性年化（默认）/debiased=实测去偏/cumulative=旧口径（回滚）" className="w-44">

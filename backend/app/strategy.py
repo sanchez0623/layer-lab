@@ -125,7 +125,9 @@ STRATEGY_STATE_FIELDS: list[tuple[str, str, object]] = [
     ("round_t_start", "float", 0.0),
     ("t_order_submitted", "bool", False),
     ("t_exit_submitted", "bool", False),
-    ("t_traded_today", "bool", False),
+    # 当日已成交的做T BUY 回合计数（int）：_t_eligible 以「已达 t_daily_count 上限」拦截，
+    # 取代旧 bool t_traded_today（仅能表达 0/1 次/天）。start_day 清零；T BUY 成交时 +1。
+    ("t_traded_today_count", "int", 0),
     ("recent_long_upper", "bool", False),
     ("event_halt", "bool", False),
     # 方案A 两段式止盈（达标转 trailing）运行态：浮盈达到激活点（price_take_profit）后
@@ -254,7 +256,7 @@ class LayeredTStrategy(Strategy):
         self.round_t_start = 0.0
         self.t_order_submitted = False
         self.t_exit_submitted = False
-        self.t_traded_today = False
+        self.t_traded_today_count = 0
         self.recent_long_upper = False
         self.event_halt = False
         # 方案A 两段式止盈（达标转 trailing）运行态，见 STRATEGY_STATE_FIELDS 注释。
@@ -321,11 +323,16 @@ class LayeredTStrategy(Strategy):
         # 未来改字段语义时在这里按 _coerce("int", state.get("state_version"), 1) 分支迁移。
         for name, kind, default in STRATEGY_STATE_FIELDS:
             setattr(self, name, _coerce(kind, state.get(name), default))
+        # 迁移：旧结构用 t_traded_today(bool) 记录「当日是否已做T」，新结构改为
+        # t_traded_today_count(int) 计数（支持每日多次）。老账户当日已做T且无计数时，
+        # 回填 count=1，防止盘中重载状态后把「已做的那次」漏计、当天又多做一次。
+        if self.t_traded_today_count <= 0 and bool(state.get("t_traded_today")):
+            self.t_traded_today_count = 1
 
     def start_day(self, has_intraday: bool) -> None:
         self.t_order_submitted = False
         self.t_exit_submitted = False
-        self.t_traded_today = False
+        self.t_traded_today_count = 0
         self.recent_long_upper = False
         # 新交易日：昨日未成交的首仓委托已在日切取消，允许今天重新发尾盘首仓。
         self.entry_submitted_date = None
@@ -408,10 +415,17 @@ class LayeredTStrategy(Strategy):
                 self.round_entry_date = fill.timestamp[:10]
         if fill.purpose == "T":
             if fill.side == "BUY":
-                self.t_traded_today = True
+                # 一个新做T回合开始：当日已成交回合 +1（_t_eligible 以「已达 t_daily_count
+                # 上限」拦截后续入场）；复位退出提交标记，避免上一回合的 t_exit_submitted
+                # 卡住本回合的退出判定（on_intraday 在 t_qty>0 且 t_exit_submitted 时直接 return）。
+                self.t_traded_today_count += 1
                 self.t_order_submitted = True
+                self.t_exit_submitted = False
             else:
+                # 回合平仓完成：释放「入场提交」闩锁，允许当日再次入场（若 t_daily_count > 1）。
+                # t_qty 已归零（position.t_qty 在 _t_eligible 里天然互斥），下一根 bar 即可再评估。
                 self.t_exit_submitted = True
+                self.t_order_submitted = False
 
     @staticmethod
     def _returns(account: BrokerAccount, symbol: str, current_price: float, round_t_start: float) -> tuple[float, float]:
@@ -1028,7 +1042,10 @@ class LayeredTStrategy(Strategy):
             not self.config.enable_t
             or (account.sequence_index < self.config.t_min_base_entries and not deep_drop)
             or self.armed
-            or self.liquidating or self.t_traded_today or self.t_order_submitted
+            or self.liquidating
+            # 当日做T回合已达上限（t_daily_count 可配置，默认 1 = 旧行为每日一次）。
+            or self.t_traded_today_count >= self.config.t_daily_count
+            or self.t_order_submitted
             or position.t_qty or len(history) < 5
         ):
             return False

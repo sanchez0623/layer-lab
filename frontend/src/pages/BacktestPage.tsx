@@ -75,6 +75,8 @@ const fallbackConfig: StrategyConfig = {
   t_min_expected_net_spread: 0.03,
   // 做T底仓笔数门槛：累计底仓（sequence_index）达到该笔数才允许做T准入（默认 1 = 首笔建仓后即可）。
   t_min_base_entries: 1,
+  // 做T每日次数上限：一个交易日内最多允许的做T完整回合数（默认 1 = 旧行为每日一次）。
+  t_daily_count: 1,
   // 指数 beta 腿默认开启（需求：空仓期默认用创业板 ETF 承接 beta，可手动关闭）。
   etf_beta_enabled: true,
   // beta 腿与个股「并存」（不互斥）：必须登记在 fallbackConfig 里，否则 mergeKnown
@@ -1064,6 +1066,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                       </Field>
                       <Field label="底仓笔数门槛（笔）" hint="累计底仓达到该笔数才允许做T准入；深跌幅当日可绕过。1~16，默认 1（首笔建仓后即可做T）" error={configIssues.t_min_base_entries}>
                         <NumberInput unit="笔" min={1} max={16} step={1} value={config.t_min_base_entries ?? 1} onChange={(value) => updateConfig('t_min_base_entries', Number(value))} />
+                      </Field>
+                      <Field label="做 T 每日次数" hint="一个交易日内最多做 T 回合数（1~20，默认 1 = 每日一次）" error={configIssues.t_daily_count}>
+                        <NumberInput unit="次" min={1} max={20} step={1} value={config.t_daily_count ?? 1} onChange={(value) => updateConfig('t_daily_count', Number(value))} />
                       </Field>
                     </FormGrid>
                   )}

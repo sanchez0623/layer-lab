@@ -23,6 +23,12 @@
   - 用 `position.t_qty > today_t_buy_qty` 区分隔夜仓（T1）与当日仓（T0）——**`T+1` 口径下 T0 当日不强平**可留到 T1，保证做 T 资金最迟 T+1 收盘前了结；`T+0` 口径不看隔夜与否、当日到点必平。
   - 三个参数（`t_target_net_spread` / `t_exit_cutoff_day` / `t_exit_cutoff`）都在模拟盘做 T 面板与回测页可视化编辑。
   - ⚠️ 旧的 `t_target_spread`（毛价差）**已废弃**，不再驱动平 T，仅保留字段兼容老账户快照，别再读它。
+- **做T每日次数可配置（`t_daily_count`，默认 1，3.6.1 起）**
+  - 一个交易日内最多允许的做T完整回合数（一次 T 建仓→平仓 = 1 回合）；默认 1 = 旧行为（每日一次），可配置放大到每天多次（1~20）。
+  - 计数走 `strategy.t_traded_today_count`（T BUY 成交时 +1，`start_day` 清零；取代旧 bool `t_traded_today`，`load_state` 自动迁移旧 bool）。
+  - `_t_eligible` 以「当日已达 `t_daily_count` 上限」拦截；每回合先平掉上一回合 T 仓才能再开（`position.t_qty` 天然互斥），T SELL 成交时复位 `t_order_submitted` 允许下一回合。
+  - 已在 `AccountConfigRequest`（可局部更新）+ 回测页 FormGrid + 模拟盘「做 T 面板」可视化编辑。
+  - 单测：`backend/tests/test_t_daily_count.py`。
 - **做T准入的四阈值已可视化（2.5.0 起）**
   - `t_min_amplitude`(4%) / `t_min_turnover`(3%) / `t_max_turnover`(12%) / `t_min_expected_net_spread`(3%)。
   - 已进 `AccountConfigRequest`（可局部更新）+ 回测页 FormGrid + 模拟盘「做 T 准入门槛」块。

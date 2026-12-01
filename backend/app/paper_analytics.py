@@ -763,6 +763,11 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
                 "底仓不足时不允许做 T",
             ),
             _switch(
+                "t_daily_count", "每日次数上限", t_on,
+                f"{int(config.t_daily_count)} 次", _SWITCH_GROUP_T,
+                "日内最多做 T 回合数（默认 1 = 每日一次）",
+            ),
+            _switch(
                 "t_min_amplitude", "最小振幅", t_on,
                 _fmt_pct(config.t_min_amplitude), _SWITCH_GROUP_T,
             ),
