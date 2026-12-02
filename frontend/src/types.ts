@@ -95,6 +95,8 @@ export interface StrategyConfig {
   t_min_expected_net_spread?: number;
   /** 做T底仓笔数门槛：累计底仓（sequence_index）达到该笔数才允许做T准入（1~16 笔，默认 1 = 首笔建仓后即可）；深跌幅当日可绕过 */
   t_min_base_entries?: number;
+  /** 做T每日次数上限：一个交易日内最多允许的做T完整回合数（1~20，默认 1 = 旧行为每日一次） */
+  t_daily_count?: number;
   /** 指数 beta 腿：空仓期间持有创业板 ETF，选到个股后卖出换股 */
   etf_beta_enabled?: boolean;
   etf_symbol?: string;

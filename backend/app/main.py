@@ -284,6 +284,9 @@ class AccountConfigRequest(BaseModel):
     # 做T底仓笔数门槛：累计底仓（sequence_index）达到该笔数才允许做T准入（1~16 笔）。
     # 深跌幅当日做T（t_deep_drop_pct）仍可绕过。之前硬编码为 4，现可视化可调。
     t_min_base_entries: int | None = Field(default=None, ge=1, le=16)
+    # 做T每日次数上限：一个交易日内最多允许的做T完整回合数（1~20，默认 1 = 旧行为）。
+    # 改完立刻生效：下一根 K 的 _t_eligible 即按新上限拦截。
+    t_daily_count: int | None = Field(default=None, ge=1, le=20)
     # 指数 beta 腿（ETF）：空仓期间用创业板 ETF 承接 beta，选到个股后卖出换股。
     etf_beta_enabled: bool | None = None
     etf_symbol: str | None = Field(default=None, pattern=r"^(sh|sz)\.\d{6}$")
@@ -729,7 +732,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.7.0",
+        version="3.8.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

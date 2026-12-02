@@ -27,6 +27,7 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   t_max_turnover: '做 T 换手率上限',
   t_min_expected_net_spread: '做 T 最小期望净利',
   t_min_base_entries: '做 T 底仓笔数门槛',
+  t_daily_count: '做 T 每日次数',
   force_exit_holding_days: '最大持仓天数',
   stop_loss_pct: '硬止损',
   stop_loss_mode: '止损模式',
@@ -124,6 +125,11 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
   const baseEntries = config.t_min_base_entries;
   if (baseEntries !== undefined && !(isNum(baseEntries) && Number.isInteger(baseEntries) && baseEntries >= 1 && baseEntries <= 16)) {
     issue('t_min_base_entries', '须为 1~16 笔之间的整数（做T的底仓笔数门槛）');
+  }
+  // 做T每日次数上限：1~20 整数（后端同口径 400，默认 1 = 旧行为每日一次）。
+  const dailyCount = config.t_daily_count;
+  if (dailyCount !== undefined && !(isNum(dailyCount) && Number.isInteger(dailyCount) && dailyCount >= 1 && dailyCount <= 20)) {
+    issue('t_daily_count', '做T每日次数需为 1–20 的整数');
   }
   // 硬性最大持仓天数：0~250 交易日整数（0 = 不限）。
   const forceDays = config.force_exit_holding_days;

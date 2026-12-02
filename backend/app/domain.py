@@ -270,6 +270,11 @@ class StrategyConfig:
     # 允许做T。默认 0.10 = 启用（对齐 d3deea07 高年化配置的深跌加仓逻辑）。
     # 开启时须 (0,1]；设为 None 可关闭该旁路。
     t_deep_drop_pct: float | None = 0.10
+    # 做T每日次数上限：一个交易日内最多允许的做T完整回合数（一次 T 建仓→平仓 = 1 回合）。
+    # 默认 1 = 旧行为（日内只做 1 次），可配置放大到每天多次（1~20）。校验见 __post_init__。
+    # 计数用 strategy.t_traded_today_count（T BUY 成交时 +1，start_day 清零），
+    # _t_eligible 以「当日已达上限」拦截；每回合需先平掉上一回合 T 仓才能再开（position.t_qty 天然互斥）。
+    t_daily_count: int = 1
     # ---- 指数 beta 腿（ETF）------------------------------------------------
     # 个股轮动空仓期间，用创业板 ETF 承接 beta，避免「大门关闭 → 整段上涨 0 收益」。
     # 与个股互斥：选到股票时先卖 ETF 再建个股仓；ETF 期间不占用轮动序列。
@@ -419,6 +424,11 @@ class StrategyConfig:
         if not 1 <= int(self.t_min_base_entries) <= 16:
             raise ValueError("t_min_base_entries 必须在 1~16 笔之间（做T的底仓笔数门槛）")
         self.t_min_base_entries = int(self.t_min_base_entries)
+        # 做T每日次数上限：1~20 次/天。0 或负值无意义（默认 1 = 旧行为，允许 1 次）；
+        # 过大上限让「每日最多 x 次」形同虚设，在源头拦下自相矛盾/误填值。
+        if not 1 <= int(self.t_daily_count) <= 20:
+            raise ValueError("t_daily_count 必须在 1~20 次之间（做T每日次数上限，1 = 旧行为）")
+        self.t_daily_count = int(self.t_daily_count)
         forced = int(self.force_exit_holding_days or 0)
         if not 0 <= forced <= 250:
             raise ValueError("force_exit_holding_days 必须在 0~250 个交易日之间（0 = 不限）")
@@ -750,7 +760,7 @@ class Dataset:
 STRATEGY_RULES = [
     "初始资金400万元；16笔资金依次为10万×4、20万×4、30万×4、40万×4。",
     "永久仓只进不出，直至双轨整体止盈或事件熔断；T仓独立且不占加仓序列。",
-    "做T底仓笔数门槛可配置（默认 1 笔 = 首笔建仓后即可做T；深跌幅当日可绕过）；每日最多一次，Armed暂停，14:50后用旧仓轧平。",
+    "做T底仓笔数门槛可配置（默认 1 笔 = 首笔建仓后即可做T；深跌幅当日可绕过）；每日最多 t_daily_count 次（默认 1 = 旧行为，可配置放大到每天多次），Armed暂停，14:50后用旧仓轧平。",
     "浮盈右侧加仓：近期小高点回撤≥5%、不破前三天低点、间隔≥1交易日。",
     "浮亏超跌加仓（A3）按档位先松后紧：档1 仅浮亏+缩量，档2 +收盘站回前3日低点，档3 +此前破过新低（a3_require_new_low=False 时不要求），档4 +缩量收紧到 oversold_volume_ratio（默认 0.80）；T日信号，T+1开盘执行，每日最多一笔。",
     "换票日检查指数20日收益；20日跌幅<0时不建立新永久仓。",

@@ -60,7 +60,7 @@ def test_state_dict_round_trip_preserves_all_fields():
     strategy.round_t_start = -10.5
     strategy.t_order_submitted = True
     strategy.t_exit_submitted = True
-    strategy.t_traded_today = True
+    strategy.t_traded_today_count = 1
     strategy.recent_long_upper = True
     strategy.event_halt = False
     strategy.entry_submitted_date = "2026-11-13"
@@ -94,6 +94,28 @@ def test_load_state_tolerates_explicit_nulls_and_garbage():
     # 无 state_version 的老结构也能读
     strategy.load_state({"last_add_price": 10.0})
     assert strategy.last_add_price == 10.0
+
+
+def test_load_state_migrates_old_t_traded_today_bool():
+    """旧 state 用 bool t_traded_today 记录「当日已做T」→ 迁移为 t_traded_today_count。
+
+    旧字段只在 count 尚未有计数（<=0）时回填 1，避免把「已做的 1 次」漏计后当天
+    又多做一次（t_daily_count 默认 1 = 旧行为）；已有 count>0 时不被旧 bool 覆盖。
+    """
+    # 旧结构：只有 t_traded_today=True，无计数 → 回填 count=1
+    strategy = LayeredTStrategy(StrategyConfig())
+    strategy.load_state({"t_traded_today": True})
+    assert strategy.t_traded_today_count == 1
+
+    # 已有 count=2 时，旧 bool 不再覆盖（保持 2）
+    strategy2 = LayeredTStrategy(StrategyConfig())
+    strategy2.load_state({"t_traded_today": True, "t_traded_today_count": 2})
+    assert strategy2.t_traded_today_count == 2
+
+    # 旧结构：t_traded_today=False 且无计数 → 保持 0
+    strategy3 = LayeredTStrategy(StrategyConfig())
+    strategy3.load_state({"t_traded_today": False})
+    assert strategy3.t_traded_today_count == 0
 
 
 def test_ensure_round_state_repairs_from_fills():
