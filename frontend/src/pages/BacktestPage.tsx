@@ -272,6 +272,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   const [symbolDraft, setSymbolDraft] = useState('');
   const [tradeFilter, setTradeFilter] = useState<TradeFilters>(EMPTY_TRADE_FILTERS);
   const tradeFilterOn = tradeFilterActive(tradeFilter);
+  // 轮次下拉的轮次 id 列表：新报告主报告已瘦身（rounds=[]），成交明细 tab 下按需
+  // 从 /records/rounds 分页端点回退拉取填充；旧报告自带 rounds 时直接用报告内的，不用此列表。
+  const [roundList, setRoundList] = useState<string[]>([]);
   // 工作台视图：运行回测 / 回测报告。报告列表走后台分页 + 服务端搜索，列表项只含轻量摘要。
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('run');
   const [viewingReport, setViewingReport] = useState(false);
@@ -926,6 +929,33 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     setRecordPage(1);
   };
 
+  // 轮次下拉选项来源：旧报告主报告自带 rounds；新报告已被 _slim_records 瘦身成 []，
+  // 切到成交明细 tab 时按需从 /records/rounds 分页端点回退拉取轮次 id（去重保序）。
+  // 失败降级为仅「全部」，不阻塞页面。
+  useEffect(() => {
+    setRoundList([]);
+    if (!report || tableTab !== 'trades') return;
+    const inReport = report.rounds;
+    if (Array.isArray(inReport) && inReport.length > 0) return; // 旧报告自带 rounds，直接用
+    let cancelled = false;
+    api.backtestRecords(report.id, 'rounds', 1, 1000)
+      .then((paged) => {
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const ids: string[] = [];
+        for (const round of paged.items ?? []) {
+          if (round?.id == null) continue;
+          const key = String(round.id);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          ids.push(key);
+        }
+        setRoundList(ids);
+      })
+      .catch(() => { if (!cancelled) setRoundList([]); });
+    return () => { cancelled = true; };
+  }, [report?.id, tableTab]);
+
   useEffect(() => {
     if (!report) { setRecordData(null); return; }
     let cancelled = false;
@@ -1008,20 +1038,22 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       disabled: Boolean(sideCounts) && count === 0 && tradeFilter.side !== value,
     };
   }), [sideCounts, tradeFilter.side]);
-  // 轮次下拉选项：来自主报告 rounds（取 id 作为 value/label，形如 R001，去重保持顺序）。
-  // 注意：新报告主报告已把 rounds 瘦身成空数组（只留 rounds_total），此时仅「全部」可选。
+  // 轮次下拉选项：旧报告用主报告自带 rounds；新报告（rounds 被瘦身成 []）用从
+  // /records/rounds 回退拉取的 roundList。统一去重保序，形如 R001。
   const roundFilterOptions = useMemo(() => {
     const seen = new Set<string>();
     const options: Array<{ value: string; label: string; disabled?: boolean }> = [];
-    for (const round of report?.rounds ?? []) {
-      if (round.id == null) continue;
-      const id = String(round.id);
-      if (seen.has(id)) continue;
+    const inReport = report?.rounds;
+    const sourceIds = (Array.isArray(inReport) && inReport.length > 0)
+      ? inReport.map((round) => (round.id == null ? '' : String(round.id)))
+      : roundList;
+    for (const id of sourceIds) {
+      if (!id || seen.has(id)) continue;
       seen.add(id);
       options.push({ value: id, label: id });
     }
     return options;
-  }, [report?.rounds]);
+  }, [report?.rounds, roundList]);
 
   // 明细分页总数：筛选时跟随过滤后条数，否则用报告自带 *_total。
   const recordsTotal = tableTab === 'trades' ? tradesTotal : tableTab === 'orders' ? ordersTotal : withdrawalsTotal;
