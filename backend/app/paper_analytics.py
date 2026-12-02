@@ -827,11 +827,13 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
         ],
         _SWITCH_GROUP_EXIT: [
             _switch(
-                "max_holding_days", "超期降阈止盈",
+                "max_holding_days", "超期未 arm 处理",
                 config.max_holding_days is not None,
-                f"{int(config.max_holding_days)} 个交易日"
+                (f"持有 ≥{int(config.max_holding_days)} 日未arm即清"
+                 if config.max_holding_mode == "unarmed_clear"
+                 else f"持有 ≥{int(config.max_holding_days)} 日降阈止盈")
                 if config.max_holding_days is not None else "关闭",
-                _SWITCH_GROUP_EXIT, "超期持仓降阈止盈",
+                _SWITCH_GROUP_EXIT, "超期持仓未arm处理",
             ),
             _switch(
                 "force_exit_holding_days", "最大持仓天数（强平）",

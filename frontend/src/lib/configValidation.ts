@@ -28,6 +28,9 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   t_min_expected_net_spread: '做 T 最小期望净利',
   t_min_base_entries: '做 T 底仓笔数门槛',
   t_daily_count: '做 T 每日次数',
+  max_holding_days: '超期未 arm 天数',
+  max_holding_mode: '超期未 arm 模式',
+  holding_tp_override: '降阈后止盈',
   force_exit_holding_days: '最大持仓天数',
   stop_loss_pct: '硬止损',
   stop_loss_mode: '止损模式',
@@ -171,6 +174,24 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
     const value = config[field];
     if (value !== undefined && !(isNum(value) && value > 0 && value <= 1)) {
       issue(field, '须为 0~100%（不含 0）的百分数');
+    }
+  }
+
+  // ---- 超期未 arm 处理（max_holding_days + max_holding_mode + holding_tp_override）------
+  const maxDays = config.max_holding_days;
+  if (maxDays !== undefined && maxDays !== null) {
+    if (!(Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 250)) {
+      issue('max_holding_days', '须为 1~250 个交易日之间的整数（留空 = 关闭）');
+    }
+  }
+  const maxMode = config.max_holding_mode;
+  if (maxMode !== undefined && !['unarmed_clear', 'tp_override'].includes(maxMode)) {
+    issue('max_holding_mode', '须为 unarmed_clear / tp_override 之一');
+  }
+  const tpOverride = config.holding_tp_override;
+  if (tpOverride !== undefined && tpOverride !== null) {
+    if (!(isNum(tpOverride) && tpOverride > 0 && tpOverride <= 1)) {
+      issue('holding_tp_override', '须为 0~100%（不含 0）的百分数');
     }
   }
 

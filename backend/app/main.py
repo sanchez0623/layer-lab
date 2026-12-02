@@ -253,7 +253,11 @@ class AccountConfigRequest(BaseModel):
     # 超期降阈：持有 ≥N 交易日后止盈降到 override。两项需同时配置才生效
     # （strategy._effective_take_profit 任一为 None 即维持原止盈）。
     max_holding_days: int | None = Field(default=None, ge=1, le=250)
-    holding_tp_override: float | None = Field(default=None, ge=0, le=1)
+    # 超期未 arm 处理模式：unarmed_clear（持有 ≥N 日未arm即清，默认）/ tp_override（超期降阈止盈）。
+    # 与 max_holding_days 配套；拼错写法在源头 400（同 __post_init__ 口径）。
+    max_holding_mode: str | None = Field(default=None, pattern=r"^(unarmed_clear|tp_override)$")
+    # 降阈后止盈：须为 (0,1] 小数（0 会让 min(base,0)=0 触发「任意微利即清」，无意义，源头拦下）。
+    holding_tp_override: float | None = Field(default=None, gt=0, le=1)
     # 硬性最大持仓天数：持有 ≥N 个交易日后无条件强平；0 = 不限/关闭。
     force_exit_holding_days: int | None = Field(default=None, ge=0, le=250)
     # 硬止损（开关：0 = 关闭，负值 = 启用）。持仓价格收益 ≤ 止损线即立即清仓，
@@ -732,7 +736,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.8.0",
+        version="3.8.1",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

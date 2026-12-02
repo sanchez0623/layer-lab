@@ -235,15 +235,22 @@ class StrategyConfig:
     # 立即平掉 T 腿（不等净利止盈/尾盘截止），砍断亏损做T。校验见 __post_init__（[-1,0]，仿 stop_loss_pct）。
     # B3 调优：默认 -0.015 = -1.5%，比底仓止损更紧，做T是超短交易，浮亏到线即走。
     t_stop_loss_pct: float = -0.015
-    # 硬二元「未 arm 即清」（实验 M1）的截止交易日：持有 ≥N 个交易日后，若 trailing
-    # 尚未 arm（trailing_armed=False），立即清仓（不论浮盈/浮亏/横盘，+8% 也清）——
-    # 「弱家」路径，消除旧「超期降阈 arm trailing」制造的低位锚亏损 bug。已 arm 的赢家
-    # 不受此规则限制（trailing 接管，不被强平打断）。None = 关闭（向后兼容，旧行为）。
-    # 定稿默认 22 由调用方传入，不在 dataclass 默认里写死。
+    # 超期未 arm 处理的天数阈值：持有 ≥N 个交易日触发「超期规则」（配合 max_holding_mode
+    # 决定触发后怎么处理）。None = 关闭（向后兼容，旧行为）；定稿默认 22 由调用方传入，
+    # 不在 dataclass 默认里写死。校验见 __post_init__（1~250）。
     max_holding_days: int | None = None
-    # 已废弃：旧「超期降阈止盈」阈值，现被 max_holding_days 硬二元「未 arm 即清」取代。
-    # strategy._effective_take_profit 不再读本字段（不再降阈、不再借低位 arm trailing），
-    # 仅为兼容老账户已快照的 config 保留，避免 from_dict 因「未知字段」报错。请勿再使用。
+    # 超期未 arm 处理模式（与 max_holding_days 配套）：
+    #   unarmed_clear = 持有 ≥N 个交易日后若 trailing 尚未 arm（未到 15% 激活点）→ 立即清仓，
+    #                  不论浮盈/浮亏/横盘（+8% 也清）——硬二元「未 arm 即清」（实验 M1，默认），
+    #                  消除旧「超期降阈 arm trailing」制造的低位锚亏损 bug。已 arm 的赢家
+    #                  不受此规则限制（trailing 接管，不被强平打断）。
+    #   tp_override   = 持有 ≥N 个交易日后价格轨/账户轨止盈阈值降为 holding_tp_override
+    #                  （旧「超期降阈止盈」行为：超期后不硬清，等回落/继续持有到降阈后止盈）。
+    # 定稿默认 unarmed_clear（实验 M1 已取代旧降阈行为，作为默认口径向后兼容）。
+    max_holding_mode: str = "unarmed_clear"
+    # 降阈后止盈阈值：仅在 max_holding_mode == "tp_override" 时读取——持有 ≥max_holding_days
+    # 个交易日后，价格轨/账户轨止盈阈值降为该值（0.03 = 3%）。默认 None = 不降阈（维持原止盈）。
+    # 校验见 __post_init__（(0,1]）。
     holding_tp_override: float | None = None
     # 硬性最大持仓天数：持有 ≥N 个交易日后无条件强平（0 = 不限/关闭）。
     # 独立于 max_holding_days（超期降阈止盈）——那个只是降阈，这个是到期强制清仓兜底。
@@ -433,6 +440,23 @@ class StrategyConfig:
         if not 0 <= forced <= 250:
             raise ValueError("force_exit_holding_days 必须在 0~250 个交易日之间（0 = 不限）")
         self.force_exit_holding_days = forced
+        # 超期未 arm 处理模式：unarmed_clear（持有N日未arm即清，默认）/ tp_override（超期降阈止盈）
+        # 二选一，拼错在源头拦下，避免面板选了却悄悄退回默认口径。
+        if self.max_holding_mode not in ("unarmed_clear", "tp_override"):
+            raise ValueError("max_holding_mode 必须是 unarmed_clear/tp_override 之一")
+        # 超期天数阈值：None = 关闭；配置时须为 1~250 个交易日之间的整数（前端同口径预校验）。
+        if self.max_holding_days is not None:
+            days = int(self.max_holding_days)
+            if not 1 <= days <= 250:
+                raise ValueError("max_holding_days 必须在 1~250 个交易日之间（None = 关闭）")
+            self.max_holding_days = days
+        # 降阈后止盈阈值：仅在 tp_override 模式读取，须为 (0,1] 小数（0.03 = 3%）。
+        # 0 会让 min(base, 0)=0 触发「任意微利即清」，无意义，在源头拦下。
+        if self.holding_tp_override is not None:
+            tp = float(self.holding_tp_override)
+            if not 0 < tp <= 1:
+                raise ValueError("holding_tp_override 必须在 (0,1] 内（降阈后止盈比例，0.03 = 3%）")
+            self.holding_tp_override = tp
         # 硬止损：0 = 关闭；负值必须是 [-1, 0) 内的止损比例（如 -0.10 = -10%）。
         if not -1 <= float(self.stop_loss_pct) <= 0:
             raise ValueError("stop_loss_pct 必须在 [-1, 0] 内（0 = 关闭，负值 = 止损比例）")
