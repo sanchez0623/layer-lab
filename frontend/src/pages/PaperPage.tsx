@@ -1059,6 +1059,10 @@ export default function PaperPage() {
   const trailingEnabled = Boolean(account?.config?.trailing_take_profit_enabled);
   const trailingDd = account?.config?.trailing_drawdown_pct ?? 0.06;
   const [trailingDdInput, setTrailingDdInput] = useState('');
+  // ATR 自适应（实验 M5）：阈值 = clamp(回撤清仓, 2×ATR/价格, 回撤上限)，上限须大于下限。
+  const trailingAtrEnabled = Boolean(account?.config?.trailing_atr_adaptive);
+  const trailingAtrCap = account?.config?.trailing_atr_cap ?? 0.15;
+  const [trailingAtrCapInput, setTrailingAtrCapInput] = useState('');
   const toggleTrailing = async (checked: boolean) => {
     if (!account) return;
     setSavingTrailing(true); setError('');
@@ -1089,6 +1093,44 @@ export default function PaperPage() {
       toast.success(`Trailing 回撤清仓已更新为 ${number(pct, 1)}%，下一根K线起生效。`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Trailing 回撤更新失败。');
+    } finally {
+      setSavingTrailing(false);
+    }
+  };
+  const toggleTrailingAtr = async (checked: boolean) => {
+    if (!account) return;
+    setSavingTrailing(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { trailing_atr_adaptive: checked });
+      setAccount(next);
+      toast.success(checked
+        ? 'Trailing ATR 自适应已开启：按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽，高波动让大趋势奔跑。'
+        : 'Trailing ATR 自适应已关闭：固定用回撤清仓比例。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Trailing ATR 开关更新失败。');
+    } finally {
+      setSavingTrailing(false);
+    }
+  };
+  const saveTrailingAtrCap = async () => {
+    if (!account) return;
+    const pct = Number(trailingAtrCapInput);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      setError('Trailing 回撤上限需为 0–100 之间的百分数（不含 0）。');
+      return;
+    }
+    if (pct / 100 <= trailingDd) {
+      setError('Trailing 回撤上限须大于回撤清仓（下限），否则 ATR 自适应区间为空。');
+      return;
+    }
+    setSavingTrailing(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { trailing_atr_cap: pct / 100 });
+      setAccount(next);
+      setTrailingAtrCapInput('');
+      toast.success(`Trailing 回撤上限已更新为 ${number(pct, 1)}%，下一根K线起生效。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Trailing 回撤上限更新失败。');
     } finally {
       setSavingTrailing(false);
     }
@@ -1668,10 +1710,15 @@ export default function PaperPage() {
           {account.auto_strategy && (
             <Panel className="mb-3" title="达标转 Trailing（两段式止盈）" description={`浮盈达到价格轨止盈（默认15%）后：开启则转跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭则到点一次性清仓。当前：${trailingEnabled ? `已开启 · 回撤 ${number(trailingDd * 100, 1)}% 清仓` : '关闭（到点即清仓）'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{trailingEnabled ? '两段式止盈' : '到点即清仓'}</span><Switch checked={trailingEnabled} onCheckedChange={(checked) => void toggleTrailing(checked)} disabled={savingTrailing} /></div>}>
               {trailingEnabled && (
-                <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                  <Field label="回撤清仓（%）" hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} /></Field>
-                  <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingDd()} disabled={savingTrailing || trailingDdInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存回撤'}</Button>
-                </div>
+                <>
+                  <SwitchRow className="mb-2" label="ATR 自适应回撤（实验M5）" description="开启：每根bar按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值，高波动让大趋势奔跑；关闭 = 固定用回撤清仓比例" checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} disabled={savingTrailing} />
+                  <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    <Field label="回撤清仓（%）" hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} /></Field>
+                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingDd()} disabled={savingTrailing || trailingDdInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存回撤'}</Button>
+                    <Field label="回撤上限（%）" hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} /></Field>
+                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingAtrCap()} disabled={savingTrailing || trailingAtrCapInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存上限'}</Button>
+                  </div>
+                </>
               )}
               <p className="mt-2 text-[10px] leading-4 text-muted-foreground">激活点复用价格轨止盈（默认15%），不额外设阈值。回撤比例越大越「拿得住」，越小越「锁利快」。改动保存后下一根 K 线起生效。</p>
             </Panel>

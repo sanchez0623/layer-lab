@@ -137,3 +137,44 @@ def test_strategy_config_rejects_zero_amplitude_gate():
     """振幅门槛为 0 会让振幅校验形同虚设，需在 StrategyConfig 校验里拒掉。"""
     with pytest.raises(ValueError, match="t_min_amplitude"):
         StrategyConfig(t_min_amplitude=0.0)
+
+
+def test_paper_config_accepts_trailing_atr_params(tmp_path, monkeypatch):
+    """Trailing ATR 自适应两参数已可视化可调：/config 局部更新后立刻反映到账户 config。
+
+    回归哨兵：AccountConfigRequest 必须显式收 trailing_atr_adaptive / trailing_atr_cap，
+    否则 extra="forbid" 会拒绝（422）——与 domain.py 默认值（True/0.15）同口径。
+    """
+    monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WB_DB_PATH", str(tmp_path / "app.db"))
+    client = TestClient(create_app())
+    account = client.post("/api/paper/accounts", json={
+        "name": "Trailing ATR", "initial_cash": 4_000_000,
+    }).json()
+    patch = {"trailing_atr_adaptive": True, "trailing_atr_cap": 0.20}
+    response = client.post(f"/api/paper/accounts/{account['id']}/config", json=patch)
+    assert response.status_code == 200, response.text
+    config = response.json()["config"]
+    assert config["trailing_atr_adaptive"] is True
+    assert config["trailing_atr_cap"] == pytest.approx(0.20)
+
+    # 关闭自适应也应能落库（False 是合法值）
+    response = client.post(f"/api/paper/accounts/{account['id']}/config", json={
+        "trailing_atr_adaptive": False,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["config"]["trailing_atr_adaptive"] is False
+
+
+def test_paper_config_rejects_trailing_atr_cap_le_floor(tmp_path, monkeypatch):
+    """回撤上限 ≤ 回撤清仓（下限）自相矛盾：clamp 区间为空、ATR 自适应失效，源头 400。"""
+    monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WB_DB_PATH", str(tmp_path / "app.db"))
+    client = TestClient(create_app())
+    account = client.post("/api/paper/accounts", json={
+        "name": "Trailing ATR 越界", "initial_cash": 4_000_000,
+    }).json()
+    response = client.post(f"/api/paper/accounts/{account['id']}/config", json={
+        "trailing_drawdown_pct": 0.08, "trailing_atr_cap": 0.08,
+    })
+    assert response.status_code == 400, response.text

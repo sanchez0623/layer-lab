@@ -145,6 +145,10 @@ export interface StrategyConfig {
   trailing_take_profit_enabled?: boolean;
   /** trailing 激活后，从浮盈峰值回撤该比例即清仓（小数，0.06 = 6%）；仅在 trailing_take_profit_enabled 时生效 */
   trailing_drawdown_pct?: number;
+  /** trailing 回撤阈值是否用 ATR 自适应（实验 M5）：true=每根bar用 clamp(回撤下限,2×ATR/价格,上限) 作生效阈值；false=固定 trailing_drawdown_pct */
+  trailing_atr_adaptive?: boolean;
+  /** ATR 自适应回撤阈值的 clamp 上限（小数，0.15 = 15%）；须大于 trailing_drawdown_pct */
+  trailing_atr_cap?: number;
 }
 
 export type StrategyDefaults = Partial<StrategyConfig> & {

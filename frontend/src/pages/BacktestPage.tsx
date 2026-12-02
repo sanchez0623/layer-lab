@@ -122,6 +122,10 @@ const fallbackConfig: StrategyConfig = {
   // 必须登记在 fallbackConfig，否则「带入回测」会静默丢弃报告快照里的值。
   trailing_take_profit_enabled: false,
   trailing_drawdown_pct: 0.06,
+  // ATR 自适应（实验 M5）：默认开启，阈值 = clamp(回撤清仓, 2×ATR/价格, 回撤上限)。
+  // 同样必须登记在 fallbackConfig（与后端 domain.py 默认值一致）。
+  trailing_atr_adaptive: true,
+  trailing_atr_cap: 0.15,
 };
 
 /** 回测仅保留漏斗轮动模式（清仓后重跑选股换票）；旧的单标的模式已下线。 */
@@ -1104,11 +1108,17 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                   {/* 方案A 两段式止盈：浮盈到价格轨止盈（默认15%）后转 trailing；关闭 = 旧的到点即清仓 */}
                   <SwitchRow label="达标转 Trailing（两段式止盈）" description="开启后：浮盈达到价格轨止盈（默认15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓。关闭 = 到点即一次性清仓（旧行为）" checked={Boolean(config.trailing_take_profit_enabled)} onCheckedChange={(checked) => updateConfig('trailing_take_profit_enabled', checked)} />
                   {config.trailing_take_profit_enabled && (
-                    <FormGrid className="mt-2">
-                      <Field label="Trailing 回撤清仓（%）" hint="转 trailing 后，从浮盈峰值回撤该比例即清仓（0~100，不含 0）。默认 6%" error={configIssues.trailing_drawdown_pct}>
-                        <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_drawdown_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_drawdown_pct', Number(value) / 100)} />
-                      </Field>
-                    </FormGrid>
+                    <>
+                      <SwitchRow label="ATR 自适应回撤（实验M5）" description="开启：每根bar按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值，高波动让大趋势奔跑；关闭 = 固定用回撤清仓比例" checked={Boolean(config.trailing_atr_adaptive)} onCheckedChange={(checked) => updateConfig('trailing_atr_adaptive', checked)} />
+                      <FormGrid className="mt-2">
+                        <Field label="Trailing 回撤清仓（%）" hint="转 trailing 后，从浮盈峰值回撤该比例即清仓（0~100，不含 0）。默认 6%；ATR 自适应时作为下限" error={configIssues.trailing_drawdown_pct}>
+                          <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_drawdown_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_drawdown_pct', Number(value) / 100)} />
+                        </Field>
+                        <Field label="Trailing 回撤上限（%）" hint="ATR 自适应时阈值最高到此（默认 15%），须大于回撤清仓（下限）" error={configIssues.trailing_atr_cap}>
+                          <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_atr_cap ?? 0.15) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_atr_cap', Number(value) / 100)} />
+                        </Field>
+                      </FormGrid>
+                    </>
                   )}
                   <FormGrid>
                     <Field label="价格轨止盈（%）" hint="持仓浮盈达到该幅度即清仓（默认 15%）；超期降阈也以该值为基准" error={configIssues.price_take_profit}>

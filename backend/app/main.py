@@ -323,6 +323,12 @@ class AccountConfigRequest(BaseModel):
     # 方案A 两段式止盈：达标转移动止盈开关 + 从浮盈峰值回撤的清仓比例（激活点复用 price_take_profit）。
     trailing_take_profit_enabled: bool | None = None
     trailing_drawdown_pct: float | None = Field(default=None, gt=0, le=1)
+    # trailing 回撤阈值是否用 ATR 自适应（实验 M5）：True 时每根 bar 用
+    # clamp(trailing_drawdown_pct, 2×ATR/价格, trailing_atr_cap) 作生效阈值，False 固定
+    # trailing_drawdown_pct。trailing_atr_cap 为 clamp 上限（须 > 下限 trailing_drawdown_pct，
+    # 由 StrategyConfig.__post_init__ 校验，非法值 400）。
+    trailing_atr_adaptive: bool | None = None
+    trailing_atr_cap: float | None = Field(default=None, gt=0, le=1)
     # 闲置资金逆回购：空仓/未占用现金每日盘后结算模拟国债逆回购收益。
     # repo_yield_min/max 为年化小数（0.010=1.00%）；合并进 StrategyConfig 后由
     # __post_init__ 校验 0 <= min <= max 且都在 [0, 0.1]（年化最多 10%），非法值 400。
@@ -736,7 +742,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.8.1",
+        version="3.8.2",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

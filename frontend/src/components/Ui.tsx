@@ -247,21 +247,22 @@ export function FilterSelect({
 }
 
 export function SwitchRow({
-  label, description, checked, onCheckedChange, className = '',
+  label, description, checked, onCheckedChange, className = '', disabled = false,
 }: {
   label: string;
   description?: string;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   className?: string;
+  disabled?: boolean;
 }) {
   return (
-    <label className={cn('flex cursor-pointer items-center justify-between gap-4 rounded-lg border bg-card px-3 py-2.5', className)}>
+    <label className={cn('flex cursor-pointer items-center justify-between gap-4 rounded-lg border bg-card px-3 py-2.5', disabled && 'opacity-60', className)}>
       <span className="min-w-0">
         <strong className="block text-[13px] font-medium text-foreground">{label}</strong>
         {description && <small className="mt-0.5 block text-[11px] text-muted-foreground">{description}</small>}
       </span>
-      <Switch checked={checked} onCheckedChange={onCheckedChange} />
+      <Switch checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
     </label>
   );
 }
