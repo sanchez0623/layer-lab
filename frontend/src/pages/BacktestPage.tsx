@@ -349,6 +349,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
         etf_beta_enabled: defaultConfig.etf_beta_enabled ?? true,
         etf_beta_coexist: defaultConfig.etf_beta_coexist ?? false,
         max_holding_days: defaultConfig.max_holding_days ?? 22,
+        max_holding_mode: defaultConfig.max_holding_mode ?? 'unarmed_clear',
         holding_tp_override: defaultConfig.holding_tp_override ?? 0.03,
         etf_entry_max_deviation: defaultConfig.etf_entry_max_deviation || 0.08,
         etf_reentry_cooldown_days: defaultConfig.etf_reentry_cooldown_days || 5,
@@ -1116,12 +1117,20 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                     <Field label="账户轨止盈（%）" hint="账户口径浮盈达到该幅度即清仓（默认 15%）；当前清仓判定沿用价格轨阈值" error={configIssues.account_take_profit}>
                       <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.account_take_profit ?? 0.15) * 100).toFixed(2))} onChange={(value) => updateConfig('account_take_profit', Number(value) / 100)} />
                     </Field>
-                    <Field label="超期降阈天数" hint="持有 ≥N 个交易日后止盈降阈；留空=关闭">
+                    <Field label="超期未 arm 模式" hint="持有 ≥N 个交易日后如何处理未激活 trailing 的弱家：unarmed_clear = 持有 N 日未 arm 即清（默认，硬二元，+8% 也清）；tp_override = 超期后止盈阈值降为下方百分比（旧「超期降阈止盈」）" error={configIssues.max_holding_mode}>
+                      <SelectField value={config.max_holding_mode ?? 'unarmed_clear'} onValueChange={(value) => updateConfig('max_holding_mode', value as StrategyConfig['max_holding_mode'])} options={[
+                        { value: 'unarmed_clear', label: '持有 N 日未 arm 即清' },
+                        { value: 'tp_override', label: '超期降阈止盈（降阈后止盈）' },
+                      ]} />
+                    </Field>
+                    <Field label="超期天数（N）" hint="持有 ≥N 个交易日后触发上方规则；留空=关闭" error={configIssues.max_holding_days}>
                       <NumberInput unit="交易日" min={1} max={250} step={1} allowEmpty value={config.max_holding_days ?? ''} onChange={(value) => updateConfig('max_holding_days', value === '' ? null : Number(value))} />
                     </Field>
-                    <Field label="降阈后止盈（%）" hint="超期后价格轨/账户轨止盈阈值">
-                      <NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty value={config.holding_tp_override != null ? Number((config.holding_tp_override * 100).toFixed(2)) : ''} onChange={(value) => updateConfig('holding_tp_override', value === '' ? null : Number(value) / 100)} />
-                    </Field>
+                    {config.max_holding_mode === 'tp_override' && (
+                      <Field label="降阈后止盈（%）" hint="超期后价格轨/账户轨止盈阈值降为该值（不含 0）" error={configIssues.holding_tp_override}>
+                        <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty value={config.holding_tp_override != null ? Number((config.holding_tp_override * 100).toFixed(2)) : ''} onChange={(value) => updateConfig('holding_tp_override', value === '' ? null : Number(value) / 100)} />
+                      </Field>
+                    )}
                     <Field label="最大持仓天数" hint="持有 ≥N 个交易日后无条件强平（兜底）；0 = 不限" error={configIssues.force_exit_holding_days}>
                       <NumberInput unit="交易日" min={0} max={250} step={1} value={config.force_exit_holding_days ?? 0} onChange={(value) => updateConfig('force_exit_holding_days', Number(value))} />
                     </Field>

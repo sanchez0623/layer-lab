@@ -199,6 +199,82 @@ def test_hard_binary_disabled_by_default():
 
 
 # ---------------------------------------------------------------------------
+# 改动 2b：超期未 arm 处理模式（下拉框：unarmed_clear / tp_override）
+# ---------------------------------------------------------------------------
+def _strategy_with_mode(account: BrokerAccount, *, mode: str, max_days: int = 22,
+                        tp_override: float | None = 0.03,
+                        trailing: bool = False) -> LayeredTStrategy:
+    config = StrategyConfig(
+        slippage_bps=0, volume_participation=1.0,
+        trailing_take_profit_enabled=trailing, trailing_drawdown_pct=0.06,
+        max_holding_days=max_days, max_holding_mode=mode, holding_tp_override=tp_override,
+    )
+    strategy = LayeredTStrategy(config)
+    strategy.last_add_price = 10.0
+    strategy.last_add_session = 0
+    strategy.round_entry_date = "2025-01-01"
+    return strategy
+
+
+def test_tp_override_mode_reduces_threshold_and_clears():
+    """tp_override 模式：持有 ≥22 日、浮盈 +5%（≥降阈后 3%）→ 到降阈线即清（旧「超期降阈止盈」行为）。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="tp_override")
+    cost = _cost(account)
+    # 持有 25 天、+5%：降阈到 3% → 触发止盈清仓（非「未arm即清」）。
+    history = [daily(i, cost * 1.05) for i in range(1, 26)]
+    requests = strategy.on_daily(history, [], account, 25, False)
+    assert any(item.side == "SELL" and item.purpose == "PERMANENT" for item in requests)
+    assert strategy.liquidating is True
+    assert "止盈降至3%" in strategy.close_reason
+    assert "未arm即清" not in strategy.close_reason
+
+
+def test_tp_override_mode_waits_below_reduced_threshold():
+    """tp_override 模式：持有 ≥22 日但 +2% < 降阈后 3%：不硬清（等回落/继续持有到降阈线）。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="tp_override")
+    cost = _cost(account)
+    history = [daily(i, cost * 1.02) for i in range(1, 26)]
+    assert strategy.on_daily(history, [], account, 25, False) == []
+    assert strategy.liquidating is False
+
+
+def test_tp_override_mode_no_reduction_below_days():
+    """tp_override 模式：未到天数阈值（持有 20 天 < 22 天）不降阈，+5% 维持原 15% 止盈不清。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="tp_override")
+    cost = _cost(account)
+    history = [daily(i, cost * 1.05) for i in range(1, 21)]
+    assert strategy.on_daily(history, [], account, 20, False) == []
+    assert strategy.liquidating is False
+
+
+def test_unarmed_clear_mode_is_default_and_clears_hard():
+    """unarmed_clear（默认模式）：持有 ≥22 日未 arm → 硬清（实验 M1，现有行为）。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="unarmed_clear")
+    cost = _cost(account)
+    # +8% < 15% 激活点 → 未 arm；22 天阈值触发硬二元清仓。
+    history = [daily(i, cost * 1.08) for i in range(1, 23)]
+    requests = strategy.on_daily(history, [], account, 22, False)
+    assert any(item.side == "SELL" and item.purpose == "PERMANENT" for item in requests)
+    assert "未arm即清" in strategy.close_reason
+
+
+def test_max_holding_mode_invalid_raises():
+    with pytest.raises(ValueError):
+        StrategyConfig(max_holding_mode="bogus")
+
+
+def test_max_holding_days_out_of_range_raises():
+    with pytest.raises(ValueError):
+        StrategyConfig(max_holding_days=0)
+    with pytest.raises(ValueError):
+        StrategyConfig(max_holding_days=251)
+
+
+# ---------------------------------------------------------------------------
 # 改动 3：trailing ATR 自适应（M5）
 # ---------------------------------------------------------------------------
 def test_trailing_adaptive_low_vol_clamps_to_floor():

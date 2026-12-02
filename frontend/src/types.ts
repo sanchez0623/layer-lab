@@ -65,9 +65,11 @@ export interface StrategyConfig {
   price_take_profit?: number;
   /** 账户轨止盈阈值（小数，0.15 = 15%）：账户口径浮盈达到该幅度触发清仓（当前实际清仓判定沿用价格轨阈值） */
   account_take_profit?: number;
-  /** 超期降阈：持有 ≥ 该交易日数后，价格轨/账户轨止盈阈值降为 holding_tp_override；与 holding_tp_override 必须同时配置 */
+  /** 超期处理的天数阈值（交易日）：持有 ≥N 个交易日后触发「超期规则」；留空/None = 关闭 */
   max_holding_days?: number | null;
-  /** 超期降阈后的止盈阈值（小数，0.03 = 3%）；与 max_holding_days 必须同时配置 */
+  /** 超期处理模式：unarmed_clear = 持有 ≥N 日未 arm 即清（默认，硬二元）；tp_override = 超期降阈止盈（持有 ≥N 日后止盈阈值降为 holding_tp_override） */
+  max_holding_mode?: 'unarmed_clear' | 'tp_override';
+  /** 超期降阈后的止盈阈值（小数，0.03 = 3%）；仅 max_holding_mode='tp_override' 时生效 */
   holding_tp_override?: number | null;
   /** 硬性最大持仓天数：持有 ≥ 该交易日数后无条件强平（0 = 不限/关闭）；独立于 max_holding_days（超期降阈） */
   force_exit_holding_days?: number;

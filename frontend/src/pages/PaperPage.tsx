@@ -620,11 +620,13 @@ export default function PaperPage() {
   const tCutoff = account?.config?.t_exit_cutoff ?? defaultConfig.t_exit_cutoff ?? '14:50';
   const [tCutoffDayInput, setTCutoffDayInput] = useState('');
   const tCutoffDay = account?.config?.t_exit_cutoff_day ?? defaultConfig.t_exit_cutoff_day ?? 'T+1';
-  // 超期降阈：持有 ≥N 交易日后止盈降到 override（两项需同时配置才生效）。
+  // 超期未 arm 处理：持有 ≥N 交易日后对未激活 trailing 的弱家的处理方式（下拉框二选一）。
   const [holdingDaysInput, setHoldingDaysInput] = useState('');
+  const [holdingModeInput, setHoldingModeInput] = useState('');
   const [holdingTpInput, setHoldingTpInput] = useState('');
   const [savingHolding, setSavingHolding] = useState(false);
   const holdingDays = account?.config?.max_holding_days ?? null;
+  const holdingMode = account?.config?.max_holding_mode ?? 'unarmed_clear';
   const holdingTp = account?.config?.holding_tp_override ?? null;
   // 指数 beta 腿（ETF）：个股空仓时用创业板 ETF 承接 beta，选到个股后卖出换股。
   const [etfSymbolInput, setEtfSymbolInput] = useState('');
@@ -969,21 +971,31 @@ export default function PaperPage() {
 
   const saveHoldingOverride = async () => {
     if (!account) return;
+    const mode = (holdingModeInput || holdingMode) as StrategyConfig['max_holding_mode'];
     const days = Number(holdingDaysInput);
-    const pct = Number(holdingTpInput);
-    if (!Number.isInteger(days) || days < 1) { setError('超期降阈天数需为正整数交易日。'); return; }
-    if (!Number.isFinite(pct) || pct <= 0 || pct >= 100) { setError('降阈后止盈需为 0–100 之间的百分数。'); return; }
+    if (!Number.isInteger(days) || days < 1) { setError('超期天数需为正整数交易日。'); return; }
+    const patch: Record<string, unknown> = { max_holding_days: days, max_holding_mode: mode };
+    if (mode === 'tp_override') {
+      const pct = Number(holdingTpInput);
+      if (!Number.isFinite(pct) || pct <= 0 || pct >= 100) { setError('降阈后止盈需为 0–100 之间的百分数（不含 0）。'); return; }
+      patch.holding_tp_override = pct / 100;
+    } else {
+      // unarmed_clear 模式不读降阈值；清空该字段避免历史值残留造成误导。
+      patch.holding_tp_override = null;
+    }
     setSavingHolding(true); setError('');
     try {
-      const next = await api.updateAccountConfig(account.id, {
-        max_holding_days: days, holding_tp_override: pct / 100,
-      });
+      const next = await api.updateAccountConfig(account.id, patch);
       setAccount(next);
       setHoldingDaysInput('');
+      setHoldingModeInput('');
       setHoldingTpInput('');
-      toast.success(`超期降阈已更新：持有 ≥${days} 个交易日后止盈降为 ${number(pct, 2)}%，下一根K线起生效。`);
+      const summary = mode === 'unarmed_clear'
+        ? `持有 ≥${days} 日未 arm 即清`
+        : `持有 ≥${days} 日后止盈降为 ${number(Number(patch.holding_tp_override) * 100, 2)}%`;
+      toast.success(`超期未 arm 处理已更新：${summary}，下一根K线起生效。`);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '超期降阈更新失败。');
+      setError(cause instanceof Error ? cause.message : '超期未 arm 处理更新失败。');
     } finally {
       setSavingHolding(false);
     }
@@ -1615,13 +1627,21 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="超期降阈止盈" description={`持有交易日数达到阈值后，价格轨/账户轨止盈阈值从 15% 降为设定值。当前：${holdingDays != null && holdingTp != null ? `持有 ≥${holdingDays} 日 → ${number(holdingTp * 100, 2)}%` : '关闭'}。两项需同时填写，保存后下一根 K 线起生效。`} action={<Badge tone={holdingDays != null && holdingTp != null ? 'indigo' : 'neutral'}>{holdingDays != null && holdingTp != null ? '已开启' : '关闭'}</Badge>}>
+            <Panel className="mb-3" title="超期未 arm 处理" description={`持有天数达到阈值后对未激活 trailing 的弱家的处理方式。当前：${holdingDays != null ? (holdingMode === 'unarmed_clear' ? `持有 ≥${holdingDays} 日未arm即清` : `持有 ≥${holdingDays} 日降阈止盈${holdingTp != null ? ` → ${number(holdingTp * 100, 2)}%` : ''}`) : '关闭'}。保存后下一根 K 线起生效。`} action={<Badge tone={holdingDays != null ? 'indigo' : 'neutral'}>{holdingDays != null ? (holdingMode === 'unarmed_clear' ? '未arm即清' : '降阈止盈') : '关闭'}</Badge>}>
               <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                <Field label="超期天数（交易日）" hint="持有 ≥N 个交易日后降阈"><NumberInput unit="日" min={1} max={250} step={1} allowEmpty placeholder={holdingDays != null ? String(holdingDays) : '22'} value={holdingDaysInput} onChange={setHoldingDaysInput} disabled={savingHolding} /></Field>
-                <Field label="降阈后止盈（%）" hint="价格轨/账户轨同时降为该值"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={holdingTp != null ? number(holdingTp * 100, 2) : '3'} value={holdingTpInput} onChange={setHoldingTpInput} disabled={savingHolding} /></Field>
-                <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveHoldingOverride()} disabled={savingHolding || holdingDaysInput === '' || holdingTpInput === ''}>{savingHolding ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingHolding ? '正在保存' : '保存降阈'}</Button>
+                <Field label="模式" hint="unarmed_clear=持有N日未arm即清（默认）；tp_override=超期降阈止盈">
+                  <SelectField value={holdingModeInput || holdingMode} onValueChange={setHoldingModeInput} disabled={savingHolding} options={[
+                    { value: 'unarmed_clear', label: '持有 N 日未 arm 即清' },
+                    { value: 'tp_override', label: '超期降阈止盈（降阈后止盈）' },
+                  ]} ariaLabel="超期未 arm 处理模式" />
+                </Field>
+                <Field label="超期天数（交易日）" hint="持有 ≥N 个交易日后触发上方规则；留空=关闭"><NumberInput unit="日" min={1} max={250} step={1} allowEmpty placeholder={holdingDays != null ? String(holdingDays) : '22'} value={holdingDaysInput} onChange={setHoldingDaysInput} disabled={savingHolding} /></Field>
+                {(holdingModeInput || holdingMode) === 'tp_override' && (
+                  <Field label="降阈后止盈（%）" hint="价格轨/账户轨同时降为该值"><NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={holdingTp != null ? number(holdingTp * 100, 2) : '3'} value={holdingTpInput} onChange={setHoldingTpInput} disabled={savingHolding} /></Field>
+                )}
+                <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveHoldingOverride()} disabled={savingHolding || holdingDaysInput === '' || ((holdingModeInput || holdingMode) === 'tp_override' && holdingTpInput === '')}>{savingHolding ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingHolding ? '正在保存' : '保存超期规则'}</Button>
               </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">两项需同时填写才生效；只填一项时后端维持原 15% 止盈。建议 22 个交易日 / 3%。</p>
+              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">unarmed_clear：持有 ≥N 日且 trailing 未 arm（未到 15% 激活点）立即清仓（+8% 也清）；tp_override：持有 ≥N 日后止盈阈值降为设定百分比（两项需同时填写）。建议 22 个交易日 / 3%。</p>
             </Panel>
           )}
 
