@@ -654,6 +654,9 @@ class Fill:
     # 新增分项放在末尾并带默认值，兼容旧账户/旧报告里的成交记录反序列化。
     handling_fee: float = 0.0
     regulatory_fee: float = 0.0
+    # 所属回测轮次 id（如 R001）；None = 非轮内成交（如 ETF beta 腿或轮外成交）。
+    # 新增字段放末尾并带默认值，兼容旧账户/旧报告里的成交记录反序列化。
+    round_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

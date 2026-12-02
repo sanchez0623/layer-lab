@@ -644,11 +644,12 @@ def _normalize_side(value: str) -> str | None:
     return side if side in {"BUY", "SELL"} else None
 
 
-def _record_matches(row: dict, *, symbol_q: str, purpose_q: str, side_q: str) -> bool:
-    """单行是否命中成交明细筛选：symbol 子串 + purpose/side 全等（AND）。
+def _record_matches(row: dict, *, symbol_q: str, purpose_q: str, side_q: str, round_q: str = "") -> bool:
+    """单行是否命中成交明细筛选：symbol 子串 + purpose/side/round 全等（AND）。
 
     ``purpose_q`` / ``side_q`` 须已由 :func:`_normalize_purpose` /
-    :func:`_normalize_side` 规范化；空字符串表示该条件不生效。
+    :func:`_normalize_side` 规范化；``round_q`` 直接与 ``row["round_id"]`` 全等
+    （大小写敏感，如 ``R001``）。空字符串表示该条件不生效。
     前端旧报告本地回退路径 lib/recordFilters.ts 与此口径保持一致。
     """
     if symbol_q and symbol_q not in str(row.get("symbol") or "").lower():
@@ -657,16 +658,18 @@ def _record_matches(row: dict, *, symbol_q: str, purpose_q: str, side_q: str) ->
         return False
     if side_q and str(row.get("side") or "").strip().upper() != side_q:
         return False
+    if round_q and str(row.get("round_id") or "").strip() != round_q:
+        return False
     return True
 
 
 def _filter_records(
-    rows: list[dict], *, symbol_q: str = "", purpose_q: str = "", side_q: str = ""
+    rows: list[dict], *, symbol_q: str = "", purpose_q: str = "", side_q: str = "", round_q: str = ""
 ) -> list[dict]:
     """按成交明细筛选条件过滤全量行（条件间为 AND，空条件不生效）。"""
     return [
         row for row in rows
-        if _record_matches(row, symbol_q=symbol_q, purpose_q=purpose_q, side_q=side_q)
+        if _record_matches(row, symbol_q=symbol_q, purpose_q=purpose_q, side_q=side_q, round_q=round_q)
     ]
 
 
@@ -2282,6 +2285,7 @@ def create_app() -> FastAPI:
         symbol: str | None = Query(None, description="按标的过滤：子串匹配，如 688200 / sh.688200"),
         purpose: str | None = Query(None, description="按用途过滤：枚举（PERMANENT/T/BETA）或中文标签（永久仓/T仓/ETF对冲），全等匹配"),
         side: str | None = Query(None, description="按方向过滤：BUY / SELL（大小写不敏感）"),
+        round: str | None = Query(None, description="按轮次过滤：成交行 round_id 全等匹配，如 R001"),
     ):
         """成交明细 / 委托记录 / 已结束轮次 / 事件 分页：后台切片返回。
 
@@ -2289,8 +2293,9 @@ def create_app() -> FastAPI:
         避免长回测一次性传输 / 渲染成千上万行导致 REPORT 卡顿。
 
         支持可选 ``symbol``（子串）/ ``purpose``（枚举或中文标签，全等）/
-        ``side``（BUY/SELL，全等）组合过滤（条件间 AND），过滤在切片前完成，
-        ``total`` 反映过滤后条数。``kind=trades`` 时额外返回 ``facets``
+        ``side``（BUY/SELL，全等）/ ``round``（round_id 全等，如 R001）组合过滤
+        （条件间 AND），过滤在切片前完成，``total`` 反映过滤后条数。
+        ``kind=trades`` 时额外返回 ``facets``
         （各用途 / 方向条数，按「剔除自身条件、其余条件生效」口径计算），
         供前端筛选下拉展示条数并禁用 0 条选项。
         """
@@ -2318,7 +2323,10 @@ def create_app() -> FastAPI:
             if normalized_side is None:
                 raise HTTPException(status_code=422, detail="side 需为 BUY 或 SELL")
             side_q = normalized_side
-        filtered = _filter_records(rows, symbol_q=symbol_q, purpose_q=purpose_q, side_q=side_q)
+        round_q = (round or "").strip()
+        filtered = _filter_records(
+            rows, symbol_q=symbol_q, purpose_q=purpose_q, side_q=side_q, round_q=round_q,
+        )
         page, page_size = params
         body = paginate(filtered, page=page, page_size=page_size)
         if kind == "trades":
