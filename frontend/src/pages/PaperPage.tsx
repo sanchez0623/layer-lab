@@ -4,7 +4,7 @@ import {
   Plus, Radio, RefreshCw, Repeat2, RotateCcw, Send, ShieldCheck, StepForward, Timer, Wallet, XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { ApiError, api } from '../lib/api';
+import { ApiError, api, fetchFeishu, saveFeishuConfig, sendFeishuTest } from '../lib/api';
 import { cleanSymbolInput, dateTime, displaySymbol, integer, lower, money, number, orderTypeLabel, purposeLabel, shortDate, sideLabel, signedMoney, signedPercent, statusLabel } from '../lib/format';
 import FeeConfigPanel from '../components/FeeConfigPanel';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -19,7 +19,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { defaultFeeConfig, feeBreakdownTitle, strategyToFeeConfig, stripFeeFields } from '../lib/feeConfig';
-import type { AccountState, BoardRules, Dataset, FeeConfig, OrderPurpose, OrderSide, OrderType, Paginated, PaperBetaSummary, PaperMetrics, PaperRound, PaperStrategyMetrics, PaperSwitchesResponse, PositionQuote, RotationPoolItem, SchedulerStatus, StrategyConfig, TradingRulesResponse, TradingSession } from '../types';
+import type { AccountState, BoardRules, Dataset, FeeConfig, FeishuConfig, FeishuConfigPatch, FeishuTestResponse, OrderPurpose, OrderSide, OrderType, Paginated, PaperBetaSummary, PaperMetrics, PaperRound, PaperStrategyMetrics, PaperSwitchesResponse, PositionQuote, RotationPoolItem, SchedulerStatus, StrategyConfig, TradingRulesResponse, TradingSession } from '../types';
 
 const POOL_PREVIEW_LIMIT = 10;
 
@@ -1217,6 +1217,75 @@ export default function PaperPage() {
     }
   };
 
+  // 飞书群机器人通知：全局配置（不挂在账户上），每笔买卖成交各推一条卡片。
+  // 输入框只填「要改的字段」，留空表示沿用当前值；页面上展示的地址/密钥一律用后端脱敏值。
+  const [feishu, setFeishu] = useState<FeishuConfig | null>(null);
+  const [feishuUrlInput, setFeishuUrlInput] = useState('');
+  const [feishuSecretInput, setFeishuSecretInput] = useState('');
+  const [savingFeishu, setSavingFeishu] = useState(false);
+  const [testingFeishu, setTestingFeishu] = useState(false);
+  const [feishuTestResult, setFeishuTestResult] = useState<FeishuTestResponse | null>(null);
+
+  const loadFeishu = async () => {
+    try {
+      setFeishu(await fetchFeishu());
+      setFeishuTestResult(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '飞书通知配置读取失败。');
+    }
+  };
+
+  useEffect(() => { void loadFeishu(); }, []);
+
+  const submitFeishuConfig = async () => {
+    const patch: FeishuConfigPatch = {};
+    if (feishuUrlInput.trim() !== '') patch.webhook_url = feishuUrlInput.trim();
+    if (feishuSecretInput.trim() !== '') patch.sign_secret = feishuSecretInput.trim();
+    if (!Object.keys(patch).length) { setError('没有要更新的飞书通知字段。'); return; }
+    setSavingFeishu(true); setError('');
+    try {
+      setFeishu(await saveFeishuConfig(patch));
+      setFeishuUrlInput(''); setFeishuSecretInput(''); setFeishuTestResult(null);
+      toast.success('飞书通知配置已保存，后续成交会推送到该群。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '飞书通知配置保存失败。');
+    } finally {
+      setSavingFeishu(false);
+    }
+  };
+
+  const toggleFeishuEnabled = async (checked: boolean) => {
+    setSavingFeishu(true); setError('');
+    try {
+      setFeishu(await saveFeishuConfig({ enabled: checked }));
+      toast.success(checked ? '飞书通知已开启：每笔买入/卖出成交各推一条卡片。' : '飞书通知已关闭：不再推送成交卡片。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '飞书通知开关更新失败。');
+    } finally {
+      setSavingFeishu(false);
+    }
+  };
+
+  const sendFeishuTestMessage = async () => {
+    setTestingFeishu(true); setError('');
+    try {
+      setFeishuTestResult(await sendFeishuTest());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '测试消息发送失败。');
+    } finally {
+      setTestingFeishu(false);
+    }
+  };
+
+  // 飞书通知：测试消息的中文反馈（成功带飞书返回，失败带后端 error）。
+  const feishuTestText = feishuTestResult
+    ? (feishuTestResult.ok
+      ? `飞书已收到测试卡片（HTTP ${feishuTestResult.status ?? '—'} · code ${feishuTestResult.code ?? 0}）。`
+      : `测试消息未送达：${feishuTestResult.error || `HTTP ${feishuTestResult.status ?? '—'}（code ${feishuTestResult.code ?? '—'}）`}`)
+    : '';
+  // 飞书通知：生效地址来源（页面配置优先于环境变量）。
+  const feishuSourceText = feishu?.source === 'settings' ? '页面配置' : feishu?.source === 'env' ? '环境变量' : '未配置';
+
   const placeOrder = async () => {
     if (!account) return;
     const code = cleanSymbolInput(symbol);
@@ -1577,6 +1646,45 @@ export default function PaperPage() {
               </div>
             </Panel>
           )}
+
+          <Panel
+            className="mb-3"
+            title="飞书通知"
+            description="模拟盘每笔买入/卖出成交各推一条卡片到飞书群（自定义机器人）；通知失败只打日志，不影响撮合。配置全局生效，不挂在单个账户上。"
+            action={feishu ? (
+              <div className="flex items-center gap-2">
+                <Badge tone={feishu.enabled ? 'green' : 'neutral'}>{feishu.enabled ? '已启用' : '未启用'}</Badge>
+                <span className="text-[10px] text-muted-foreground">{feishu.source === 'env' ? '地址来自环境变量' : feishu.configured ? '地址已配置' : '尚未配置地址'}</span>
+                <Switch checked={feishu.enabled} onCheckedChange={(checked) => void toggleFeishuEnabled(checked)} disabled={savingFeishu} />
+              </div>
+            ) : <span className="text-[10px] text-muted-foreground">正在读取飞书配置</span>}
+          >
+            <div className="mb-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">当前生效地址（脱敏）</span><strong className="block truncate font-mono text-[12px]" title={feishu?.webhook_url || undefined}>{feishu?.webhook_url || '未配置'}</strong><small className="block text-[10px] text-muted-foreground">只读展示，后端一律脱敏返回</small></div>
+              <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">地址来源</span><strong className="block text-[13px]">{feishuSourceText}</strong><small className="block text-[10px] text-muted-foreground">页面保存的地址优先于环境变量</small></div>
+              <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">签名校验</span><strong className={cn('block text-[13px]', feishu?.signed && 'text-success')}>{feishu?.signed ? `已启用（${feishu.sign_secret}）` : '未启用'}</strong><small className="block text-[10px] text-muted-foreground">{feishu?.sign_note}</small></div>
+              <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">最近保存</span><strong className="block font-mono text-[13px]">{feishu?.updated_at ? dateTime(feishu.updated_at) : '—'}</strong><small className="block text-[10px] text-muted-foreground">{feishu?.note}</small></div>
+            </div>
+            {feishuTestResult && (
+              <div className={cn('mb-2 flex items-start gap-1.5 rounded-lg border px-2.5 py-2 text-[11px]', feishuTestResult.ok ? 'border-success/25 bg-success/5 text-success' : 'border-destructive/25 bg-destructive/5 text-destructive')}>
+                {feishuTestResult.ok ? <ShieldCheck className="mt-0.5 size-3.5 shrink-0" /> : <XCircle className="mt-0.5 size-3.5 shrink-0" />}
+                <span>{feishuTestText}</span>
+              </div>
+            )}
+            <FormGrid>
+              <Field label="飞书 Webhook 地址" hint={feishu?.webhook_url ? `当前 ${feishu.webhook_url}` : '尚未配置'} wide>
+                <Input value={feishuUrlInput} onChange={(event) => setFeishuUrlInput(event.target.value)} placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxx" disabled={savingFeishu} />
+              </Field>
+              <Field label="签名密钥" hint="机器人开启「签名校验」时必填，留空 = 未开启">
+                <Input value={feishuSecretInput} onChange={(event) => setFeishuSecretInput(event.target.value)} placeholder="开启签名校验时粘贴密钥" disabled={savingFeishu} />
+              </Field>
+            </FormGrid>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button size="sm" className="h-8" onClick={() => void submitFeishuConfig()} disabled={savingFeishu}>{savingFeishu ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingFeishu ? '正在保存' : '保存'}</Button>
+              <Button size="sm" className="h-8" variant="outline" onClick={() => void sendFeishuTestMessage()} disabled={testingFeishu}>{testingFeishu ? <Loader2 className="animate-spin" /> : <Send />}{testingFeishu ? '正在发送' : '发送测试消息'}</Button>
+              <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；签名密钥填空串表示清空。「发送测试消息」无视开关，直接发一条卡片验证连通性与签名。</p>
+            </div>
+          </Panel>
 
           <Panel className="mb-3" title="盈利提现" description="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）；仅按已实现盈亏计算，持仓浮盈不计。两种模式：每月提现（跨月按上一自然月已实现盈亏提取一次）/ 每笔提现（每笔盈利卖出后立即提取）。" action={<span className="text-[10px] text-muted-foreground">{wdMode === 'none' ? '提现关闭' : wdMode === 'monthly' ? '每月提现' : '每笔提现'}</span>}>
             <div className="mb-2 flex items-center gap-2 text-[11px]">

@@ -36,6 +36,7 @@ from .market import (
     MarketDataService,
     normalize_symbol,
 )
+from .notifier import ENV_SIGN_SECRET_KEY, ENV_WEBHOOK_KEY, FeishuNotifier
 from .pagination import paginate, page_params
 from .paper_analytics import (
     paper_account_metrics,
@@ -45,7 +46,10 @@ from .paper_analytics import (
     paper_strategy_switches,
 )
 from .quan_data import QuanRefresher, QuanStore, quan_data_dir
-from .rotation import rescreen_and_advance, set_from_run as set_rotation_from_run, set_pool as set_rotation_pool
+from .rotation import (
+    rescreen_and_advance, should_rescreen, _current_symbol, NOTE_STALE_DATA,
+    set_from_run as set_rotation_from_run, set_pool as set_rotation_pool,
+)
 from .rotation_trail import (
     TRAIL_CSV_FIELDS,
     aggregate_trail,
@@ -363,6 +367,14 @@ class AdvanceRequest(BaseModel):
     bars: int = Field(default=1, ge=1, le=1000)
 
 
+class FeishuConfigRequest(BaseModel):
+    """PUT /api/feishu：只更新显式给出的字段（None = 保留当前值，空串 = 清空签名密钥）。"""
+
+    enabled: bool | None = None
+    webhook_url: str | None = None
+    sign_secret: str | None = None
+
+
 class MarketFetchRequest(BaseModel):
     symbol: str
     start_date: str | None = None
@@ -666,6 +678,50 @@ def _facet_counts(
     return {"purpose": purpose_counts, "side": side_counts}
 
 
+def _rotation_data_fresh(
+    bar_date: str,
+    *,
+    store: "QuanStore | None",
+    calendar: "FuyaoCalendar | None",
+) -> bool:
+    """重筛前数据新鲜度门槛（防御）：store 最新交易日须落在 ``bar_date`` 的 1 个交易日内。
+
+    正常允许「昨日收盘数据」（盘中当日日线尚未入库）；落后 ≥2 个交易日 → 陈旧，
+    返回 False 表示行情未更新，本次不选股、保留 pending、等待数据刷新后重试。
+
+    判定优先级：fuyao 交易日历（含未来日期，最权威）→ store 本地日历 →
+    自然日启发式（覆盖周末，保守宁可多等勿误判）。``store``/``calendar`` 可注入便于单测。
+    """
+    try:
+        latest = store.latest_trade_date() if store is not None else None
+    except Exception:  # noqa: BLE001 - 数据源异常按「不新鲜」处理，等待重试
+        return False
+    if latest is None:
+        return False
+    if latest >= bar_date:
+        return True
+    # latest < bar_date：最多允许 1 个交易日的滞后。
+    if calendar is not None and getattr(calendar, "enabled", False):
+        try:
+            nxt = calendar.next_trading_day(latest)
+            if nxt is not None:
+                return nxt >= bar_date
+        except Exception:  # noqa: BLE001 - 日历异常回落下一级
+            pass
+    if store is not None:
+        try:
+            days = store.trade_days(latest, bar_date)
+            if days is not None and days:
+                # [latest, bar_date] 内 ≤2 个交易日 → 相邻或同一天 → 新鲜。
+                return len(days) <= 2
+        except Exception:  # noqa: BLE001 - 日历异常回落启发式
+            pass
+    try:
+        return (date.fromisoformat(bar_date) - date.fromisoformat(latest)).days <= 4
+    except Exception:  # noqa: BLE001 - 日期解析异常按「不新鲜」处理
+        return False
+
+
 def create_app() -> FastAPI:
     data_dir = Path(os.environ.get("WB_DATA_DIR", str(BASE_DIR / "data")))
     upload_dir = data_dir / "uploads"
@@ -673,10 +729,17 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.6.0",
+        version="3.7.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
+    # 飞书群机器人通知：配置落 app_settings，环境变量可作默认 webhook / 签名密钥。
+    feishu = FeishuNotifier(
+        storage,
+        default_webhook=os.environ.get(ENV_WEBHOOK_KEY, ""),
+        default_sign_secret=os.environ.get(ENV_SIGN_SECRET_KEY, ""),
+    )
+    application.state.feishu = feishu
     application.state.data_dir = data_dir
     # 交易日历（同花顺 fuyao，含未来交易日）：周末/节假日不轮询的权威来源。
     application.state.fuyao_calendar = FuyaoCalendar(data_dir)
@@ -993,12 +1056,40 @@ def create_app() -> FastAPI:
 
         只有「刚结束一轮」（apply_bar 里清仓归零时置 rotation_pending_advance）
         且空仓、tick 的正好是当前轮动标的时处理，每个交易日最多重筛一次。
+        重筛前做数据新鲜度门槛：行情数据未更新到最新交易日时不选股、保留
+        pending、返回「等待」事件（见 ``_rotation_data_fresh``）。
         """
         if not (account.auto_strategy and account.rotation_enabled):
             return None
         if not account.rotation_pending_advance:
             return None
         config = rotation_screener_config(account)
+
+        # A：数据新鲜度门槛——重筛前检查行情数据是否已更新到最新交易日。
+        # 陈旧（落后 ≥2 个交易日）则不选股、保留 rotation_pending_advance、返回
+        # 「等待」事件，且不计入当天已尝试（数据更新后同一天可重试）。
+        # 只有真正会触发重筛（should_rescreen 成立）时才检查，避免空仓/未到
+        # 当前标的时误报等待。
+        if should_rescreen(account, today=bar.date, current_symbol=bar.symbol):
+            store = screener_service().store
+            if not _rotation_data_fresh(
+                bar.date,
+                store=store,
+                calendar=application.state.fuyao_calendar,
+            ):
+                latest = None
+                try:
+                    latest = store.latest_trade_date()
+                except Exception:  # noqa: BLE001 - 仅用于提示，失败不阻塞
+                    pass
+                account.rotation_waiting = True
+                account.rotation_note = NOTE_STALE_DATA.format(latest=latest, as_of=bar.date)
+                return {
+                    "rescreened": False, "advanced": False, "waiting": True,
+                    "stale": True, "data_latest": latest, "as_of": bar.date,
+                    "symbol": _current_symbol(account), "run_id": None,
+                    "note": account.rotation_note,
+                }
 
         def runner() -> dict:
             # 重筛用最新日线（include_realtime=False），结果落库供历史回看。
@@ -1022,7 +1113,7 @@ def create_app() -> FastAPI:
         index_history: list[Bar] | None = None, recent_bars: list[Bar] | None = None,
         daily_close: bool = False, execution_bar: Bar | None = None,
         signal_bar: Bar | None = None, detect_intraday: bool = True,
-        source: str = "live",
+        source: str = "live", notify: bool = True,
     ) -> None:
         """推进一根行情。
 
@@ -1032,6 +1123,9 @@ def create_app() -> FastAPI:
 
         ``daily_close=True`` 的日终分支会额外落一条净值快照；``source`` 默认 live，
         /advance 数据集回放同样写 live 序列（与 live-tick 一致）。
+
+        每笔成交（买入/卖出）都会推一条飞书卡片；``notify=False`` 时跳过
+        （/advance 数据集回放会一次推进多根 bar，推送只会刷群）。
         """
         strategy: LayeredTStrategy | None = None
         is_new_day = account.current_date != bar.date
@@ -1046,7 +1140,11 @@ def create_app() -> FastAPI:
                 strategy.start_day(bar.timeframe != "daily")
 
         account.new_day(bar.date)
+        # 本根行情开始前已挂委托数：策略/手工单在本根新增的委托 = 信号，成交卡片单独推。
+        orders_before = len(account.orders)
         fills = account.process_bar(execution_bar or bar, modes={"NEXT_BAR", "NEXT_OPEN"})
+        # 每笔买卖成交各推一条飞书卡片（旁路：通知失败只打日志，不影响撮合）。
+        feishu.notify_fills(account, fills, notify=notify)
         account.mark(bar.symbol, bar.close)
         position = account.position(bar.symbol)
 
@@ -1120,6 +1218,8 @@ def create_app() -> FastAPI:
                 record_paper_equity(account, bar.timestamp, source=source)
             account.strategy_state = strategy.state_dict()
             account.armed_state = "ARMED" if strategy.armed else ("EXIT" if strategy.liquidating else "OFF")
+            # 本根新挂的委托（策略信号）：每条推一张「拟买入/拟卖出」，成交后另有确认卡片。
+            feishu.notify_orders(account, account.orders[orders_before:], notify=notify)
             return
 
         if position.permanent_cost > 0:
@@ -1132,6 +1232,7 @@ def create_app() -> FastAPI:
                 account.armed_state = "OFF"
         if daily_close:
             record_paper_equity(account, bar.timestamp, source=source)
+        feishu.notify_orders(account, account.orders[orders_before:], notify=notify)
 
     # ------------------------------------------------------------------
     # 后端定时驱动：live-tick 由进程内调度器推进，不再依赖前端定时器
@@ -1683,6 +1784,23 @@ def create_app() -> FastAPI:
         storage.delete_setting(FEE_SETTING_KEY)
         storage.delete_setting(FEE_SETTING_KEY + "_at")
         return fee_response(FeeConfig())
+
+    # -- 飞书群机器人通知：模拟盘每笔买卖成交推一条卡片 ----------------------
+
+    @application.get("/api/feishu")
+    def feishu_status():
+        """当前通知配置；webhook 与签名密钥脱敏返回。"""
+        return feishu.status()
+
+    @application.put("/api/feishu")
+    def update_feishu(request: FeishuConfigRequest):
+        """局部更新：未给出的字段保留当前值；签名密钥清空用空串（合并逻辑在 notifier.save）。"""
+        return feishu.save(request.model_dump())
+
+    @application.post("/api/feishu/test")
+    def feishu_test():
+        """发一条测试卡片到当前配置的群，验证连通性与签名；不改任何账户状态。"""
+        return feishu.send_test()
 
     @application.get("/api/datasets")
     def datasets():
@@ -2539,6 +2657,8 @@ def create_app() -> FastAPI:
         if order.status == "REJECTED":
             raise HTTPException(status_code=400, detail=order.message or "委托被拒绝")
         save_paper(account)
+        # 手工委托同样是一条信号：推「拟买入/拟卖出」，成交后由 apply_bar 推确认卡片。
+        feishu.notify_orders(account, [order], notify=True)
         return {"order": order.to_dict(), "account": account.to_dict()}
 
     @application.post("/api/paper/accounts/{account_id}/orders/{order_id}/cancel")
@@ -2639,9 +2759,11 @@ def create_app() -> FastAPI:
             # /advance 是真实的账户状态推进（会改并持久化 positions/cash/cursor），
             # 日终净值随状态落 live 序列，与 live-tick 路径一致；否则「选股带入」这类
             # 只靠 advance 驱动的账户，live 净值序列永远为空，pnl/持有交易日全废。
+            # 回放一次可推多根 bar，成交卡片只按真实 live 信号推送，这里不推。
             apply_bar(
                 account, bar, daily_history=daily_history, index_history=index_history,
                 recent_bars=recent, daily_close=daily_close, source="live",
+                notify=False,
             )
             account.cursor += 1
             account.status = "ACTIVE" if account.cursor < len(bars) else "COMPLETED"

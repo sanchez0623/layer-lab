@@ -28,6 +28,7 @@ NOTE_NO_CANDIDATE = "本轮无符合条件的标的，空仓等待"
 NOTE_SAME_SYMBOL = "重新建仓→{symbol}（清仓后重新选股仍为该标的）"
 NOTE_SWITCH = "换票→{symbol}（重新选股）"
 NOTE_FAILED = "重新选股失败，空仓等待：{error}"
+NOTE_STALE_DATA = "行情数据未更新至最新交易日（最新={latest}，当前={as_of}），等待数据刷新后重试"
 NOTE_EMPTY_POOL = "轮动池为空，空仓等待"
 
 
