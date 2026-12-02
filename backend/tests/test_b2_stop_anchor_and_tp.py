@@ -267,6 +267,49 @@ def test_max_holding_mode_invalid_raises():
         StrategyConfig(max_holding_mode="bogus")
 
 
+# ---------------------------------------------------------------------------
+# 用户本意回归：超期降阈（tp_override）后达到降阈止盈应直接清仓，
+# 而不是仍叠加移动止盈（trailing）去追踪。方案A开启时同样如此。
+# ---------------------------------------------------------------------------
+def test_tp_override_with_trailing_clears_not_arms():
+    """超期降阈到 3% 后 +5%（≥3%）：直接清仓（旧超期降阈行为），不 arm 移动止盈。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="tp_override", trailing=True)
+    cost = _cost(account)
+    history = [daily(i, cost * 1.05) for i in range(1, 26)]
+    requests = strategy.on_daily(history, [], account, 25, False)
+    assert any(item.side == "SELL" and item.purpose == "PERMANENT" for item in requests)
+    assert strategy.liquidating is True
+    assert strategy.trailing_armed is False
+    assert "止盈降至3%" in strategy.close_reason
+
+
+def test_tp_override_with_trailing_waits_below_threshold():
+    """超期降阈但浮盈 +2% < 3%：不硬清（方案A开启同口径），等涨到降阈线。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="tp_override", trailing=True)
+    cost = _cost(account)
+    history = [daily(i, cost * 1.02) for i in range(1, 26)]
+    assert strategy.on_daily(history, [], account, 25, False) == []
+    assert strategy.liquidating is False
+    assert strategy.trailing_armed is False
+
+
+def test_tp_override_armed_winner_keeps_trailing():
+    """已 arm 的赢家（>15% 激活）在超期降阈后仍走移动止盈，不被降阈打断。"""
+    account = funded_account()
+    strategy = _strategy_with_mode(account, mode="tp_override", trailing=True)
+    cost = _cost(account)
+    # 先涨到 +20% 激活 trailing（trailing_armed 闩锁）。
+    strategy.on_daily([daily(1, cost * 1.20)], [], account, 1, False)
+    assert strategy.trailing_armed is True
+    # 持有到 25 天（超期降阈到 3%），浮盈 +16%（峰值 +20%，回撤 4% < 6%）：继续持有。
+    history = [daily(i, cost * 1.16) for i in range(1, 26)]
+    requests = strategy.on_daily(history, [], account, 25, False)
+    assert not any(item.side == "SELL" and item.purpose == "PERMANENT" for item in requests)
+    assert strategy.trailing_armed is True
+
+
 def test_max_holding_days_out_of_range_raises():
     with pytest.raises(ValueError):
         StrategyConfig(max_holding_days=0)

@@ -467,20 +467,24 @@ class LayeredTStrategy(Strategy):
                          tp_overridden: bool, bar: Bar, account: BrokerAccount, mode: str) -> list[OrderRequest] | None:
         """价格轨/账户轨止盈共用的「激活 trailing or 旧清仓」分支（单一真相源）。
 
-        方案A 开关开：首次达到激活点不立即清仓，转 trailing（置 trailing_armed/峰值/
-        liquidating 闩锁），返回 None（调用方继续走到 trailing 判定块）。
+        方案A 开关开且未超期降阈：首次达到激活点不立即清仓，转 trailing（置
+        trailing_armed/峰值/liquidating 闩锁），返回 None（调用方继续走到 trailing 判定块）。
         开关关：完全旧行为，到点即一次性清仓，返回清仓委托。
+        超期降阈（tp_overridden=True）且尚未 arm：**直接清仓，不再叠加移动止盈**——用户本意是
+        「超期后把止盈降到 holding_tp_override（如3%），到点即清」，而不是降阈后仍转移动止盈去追踪。
+        已 arm 的赢家不受降阈影响（trailing_armed=True → 继续 trailing，不被强平打断）。
         价格轨与账户轨任一先到激活点都走这里——账户轨（含做T净利）常先于价格轨到点，
         两者都必须挂 trailing，否则账户轨会抢在 trailing 激活前用旧逻辑清仓。
         """
-        if self.config.trailing_take_profit_enabled and not self.trailing_armed:
+        if (self.config.trailing_take_profit_enabled and not self.trailing_armed
+                and not tp_overridden):
             self.trailing_armed = True
             price_return, account_return = self._returns(account, bar.symbol, bar.close, self.round_t_start)
             self.trailing_peak_return = max(price_return, account_return)
             self.liquidating = True
             return None
-        if not self.config.trailing_take_profit_enabled:
-            # 开关关 = 完全旧行为：到点即一次性清仓。
+        if not self.config.trailing_take_profit_enabled or (tp_overridden and not self.trailing_armed):
+            # 开关关 = 完全旧行为；或超期降阈且尚未 arm = 直接清仓（不叠加移动止盈）。
             self.liquidating = True
             self.close_reason = (
                 f"超期持仓{holding_days}日_{'账户轨' if '账户' in trigger else ''}止盈降至{effective_tp * 100:.0f}%"
@@ -488,8 +492,8 @@ class LayeredTStrategy(Strategy):
             )
             self._set_close_signal(trigger + "止盈", bar, account)
             return self._liquidation_requests(account.position(bar.symbol), mode)
-        # trailing_armed 已 True（激活后的后续 bar 仍 ≥ 激活点）：返回 None，
-        # 调用方落到 trailing 判定块统一处理（更新峰值 / 判回撤）。
+        # trailing_armed 已 True（激活后的后续 bar 仍 ≥ 激活点，即使超期降阈也继续 trailing）：
+        # 返回 None，调用方落到 trailing 判定块统一处理（更新峰值 / 判回撤）。
         return None
 
     def _set_armed(self, account: BrokerAccount, armed: bool, account_return: float) -> None:
