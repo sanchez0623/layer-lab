@@ -1565,6 +1565,11 @@ class FunnelRotationBacktest:
             _normalize_fill_timestamp(fill, bar)
             if fill.side == "BUY" and fill.purpose == "PERMANENT" and self.current_round is None:
                 self._new_round(fill, session_index)
+            # 给该笔成交打上所属轮次 id：首笔永久仓 BUY 先建 current_round 再打标；
+            # 同一 bar 内 current_round 在循环结束前不会清空（轮次闭合在循环外），
+            # 故该 bar 所有成交都归属当前轮，符合日线口径。
+            if self.current_round is not None:
+                fill.round_id = self.current_round["id"]
             self.strategy.on_fill(fill, session_index)
             self.events.append({
                 "date": fill.timestamp, "type": "FILL", "fill_id": fill.id,
