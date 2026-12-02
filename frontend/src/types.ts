@@ -583,6 +583,8 @@ export interface Trade {
   symbol: string;
   purpose?: string;
   realized_pnl?: number;
+  /** 所属轮次编号（形如 R001）；旧报告成交行无此字段。 */
+  round_id?: string;
 }
 
 export interface Order {

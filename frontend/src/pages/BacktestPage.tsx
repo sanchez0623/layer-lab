@@ -272,6 +272,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   const [symbolDraft, setSymbolDraft] = useState('');
   const [tradeFilter, setTradeFilter] = useState<TradeFilters>(EMPTY_TRADE_FILTERS);
   const tradeFilterOn = tradeFilterActive(tradeFilter);
+  // 轮次下拉的轮次 id 列表：新报告主报告已瘦身（rounds=[]），成交明细 tab 下按需
+  // 从 /records/rounds 分页端点回退拉取填充；旧报告自带 rounds 时直接用报告内的，不用此列表。
+  const [roundList, setRoundList] = useState<string[]>([]);
   // 工作台视图：运行回测 / 回测报告。报告列表走后台分页 + 服务端搜索，列表项只含轻量摘要。
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('run');
   const [viewingReport, setViewingReport] = useState(false);
@@ -837,17 +840,17 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       return next;
     });
   };
-  // 轮次行 →「成交明细」联动：切 tab 会清空筛选，因此先把标的存 ref，由下面的 effect 清空后应用。
-  const pendingTrailSymbolRef = useRef<string | null>(null);
-  const focusRoundTrades = (symbol: string) => {
+  // 轮次行 →「成交明细」联动：切 tab 会清空筛选，因此先把标的（+可选轮次）存 ref，由下面的 effect 清空后应用。
+  const pendingTrailSymbolRef = useRef<{ symbol: string; round: string } | null>(null);
+  const focusRoundTrades = (symbol: string, round?: string) => {
     const code = displaySymbol(symbol);
     if (!code || code === '—') return;
     if (tableTab === 'trades') {
       setSymbolDraft(code);
-      setTradeFilter((previous) => ({ ...previous, symbol: code }));
+      setTradeFilter((previous) => ({ ...previous, symbol: code, round: round ?? previous.round }));
       setRecordPage(1);
     } else {
-      pendingTrailSymbolRef.current = code;
+      pendingTrailSymbolRef.current = { symbol: code, round: round ?? '' };
       setTableTab('trades');
     }
     window.requestAnimationFrame(() => {
@@ -890,8 +893,8 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   useEffect(() => {
     const pending = pendingTrailSymbolRef.current;
     pendingTrailSymbolRef.current = null;
-    setSymbolDraft(pending ?? '');
-    setTradeFilter(pending ? { ...EMPTY_TRADE_FILTERS, symbol: pending } : EMPTY_TRADE_FILTERS);
+    setSymbolDraft(pending?.symbol ?? '');
+    setTradeFilter(pending ? { ...EMPTY_TRADE_FILTERS, symbol: pending.symbol, round: pending.round } : EMPTY_TRADE_FILTERS);
   }, [report?.id, tableTab]);
 
   /** 提交标的筛选（防抖回调与 Enter 立即提交共用）；值未变化时返回 prev，避免多余请求。 */
@@ -913,7 +916,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   const updateTradeFilter = (patch: Partial<TradeFilters>) => {
     setTradeFilter((prev) => {
       const next = { ...prev, ...patch };
-      const unchanged = next.symbol === prev.symbol && next.purpose === prev.purpose && next.side === prev.side;
+      const unchanged = next.symbol === prev.symbol && next.purpose === prev.purpose && next.side === prev.side && next.round === prev.round;
       return unchanged ? prev : next;
     });
     setRecordPage(1);
@@ -926,12 +929,39 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     setRecordPage(1);
   };
 
+  // 轮次下拉选项来源：旧报告主报告自带 rounds；新报告已被 _slim_records 瘦身成 []，
+  // 切到成交明细 tab 时按需从 /records/rounds 分页端点回退拉取轮次 id（去重保序）。
+  // 失败降级为仅「全部」，不阻塞页面。
+  useEffect(() => {
+    setRoundList([]);
+    if (!report || tableTab !== 'trades') return;
+    const inReport = report.rounds;
+    if (Array.isArray(inReport) && inReport.length > 0) return; // 旧报告自带 rounds，直接用
+    let cancelled = false;
+    api.backtestRecords(report.id, 'rounds', 1, 1000)
+      .then((paged) => {
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const ids: string[] = [];
+        for (const round of paged.items ?? []) {
+          if (round?.id == null) continue;
+          const key = String(round.id);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          ids.push(key);
+        }
+        setRoundList(ids);
+      })
+      .catch(() => { if (!cancelled) setRoundList([]); });
+    return () => { cancelled = true; };
+  }, [report?.id, tableTab]);
+
   useEffect(() => {
     if (!report) { setRecordData(null); return; }
     let cancelled = false;
     setRecordLoading(true);
     const filters = tableTab === 'trades' && tradeFilterOn
-      ? { symbol: tradeFilter.symbol, purpose: tradeFilter.purpose, side: tradeFilter.side }
+      ? { symbol: tradeFilter.symbol, purpose: tradeFilter.purpose, side: tradeFilter.side, round: tradeFilter.round || undefined }
       : undefined;
     api.backtestRecords(report.id, tableTab, recordPage, recordPageSize, filters)
       .then((paged) => {
@@ -1008,6 +1038,22 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       disabled: Boolean(sideCounts) && count === 0 && tradeFilter.side !== value,
     };
   }), [sideCounts, tradeFilter.side]);
+  // 轮次下拉选项：旧报告用主报告自带 rounds；新报告（rounds 被瘦身成 []）用从
+  // /records/rounds 回退拉取的 roundList。统一去重保序，形如 R001。
+  const roundFilterOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: Array<{ value: string; label: string; disabled?: boolean }> = [];
+    const inReport = report?.rounds;
+    const sourceIds = (Array.isArray(inReport) && inReport.length > 0)
+      ? inReport.map((round) => (round.id == null ? '' : String(round.id)))
+      : roundList;
+    for (const id of sourceIds) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      options.push({ value: id, label: id });
+    }
+    return options;
+  }, [report?.rounds, roundList]);
 
   // 明细分页总数：筛选时跟随过滤后条数，否则用报告自带 *_total。
   const recordsTotal = tableTab === 'trades' ? tradesTotal : tableTab === 'orders' ? ordersTotal : withdrawalsTotal;
@@ -1106,7 +1152,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                 <div className="rounded-xl border bg-muted/25 p-3">
                   <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">止盈</strong>
                   {/* 方案A 两段式止盈：浮盈到价格轨止盈（默认15%）后转 trailing；关闭 = 旧的到点即清仓 */}
-                  <SwitchRow label="达标转 Trailing（两段式止盈）" description="开启后：浮盈达到价格轨止盈（默认15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓。关闭 = 到点即一次性清仓（旧行为）" checked={Boolean(config.trailing_take_profit_enabled)} onCheckedChange={(checked) => updateConfig('trailing_take_profit_enabled', checked)} />
+                  <div className="mt-2 rounded-lg border bg-card p-3">
+                    <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">开关与配套参数</strong>
+                    <SwitchRow label="达标转 Trailing（两段式止盈）" description="开启后：浮盈达到价格轨止盈（默认15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓。关闭 = 到点即一次性清仓（旧行为）" checked={Boolean(config.trailing_take_profit_enabled)} onCheckedChange={(checked) => updateConfig('trailing_take_profit_enabled', checked)} />
                   {config.trailing_take_profit_enabled && (
                     <>
                       <SwitchRow label="ATR 自适应回撤（实验M5）" description="开启：每根bar按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值，高波动让大趋势奔跑；关闭 = 固定用回撤清仓比例" checked={Boolean(config.trailing_atr_adaptive)} onCheckedChange={(checked) => updateConfig('trailing_atr_adaptive', checked)} />
@@ -1120,7 +1168,10 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                       </FormGrid>
                     </>
                   )}
-                  <FormGrid>
+                  </div>
+                  <div className="mt-2 rounded-lg border bg-card p-3">
+                    <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">其他参数</strong>
+                    <FormGrid>
                     <Field label="价格轨止盈（%）" hint="持仓浮盈达到该幅度即清仓（默认 15%）；超期降阈也以该值为基准" error={configIssues.price_take_profit}>
                       <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.price_take_profit ?? 0.15) * 100).toFixed(2))} onChange={(value) => updateConfig('price_take_profit', Number(value) / 100)} />
                     </Field>
@@ -1168,6 +1219,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                       </Field>
                     )}
                   </FormGrid>
+                  </div>
                 </div>
 
                 {/* Armed 量价背离（辅助清仓）缩量项口径 */}
@@ -1872,7 +1924,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                                       )}
                                       {item.screen_warnings && item.screen_warnings.length > 0 ? <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[10px] text-muted-foreground">{item.screen_warnings.map((warning, wIndex) => <li key={wIndex}>{warning}</li>)}</ul> : <p className="mt-1.5 text-[10px] text-muted-foreground">{isBeta || isBetaSpan ? '该 ETF 持仓区间无额外决策提示。' : isSpan ? '该空仓区间无额外决策提示。' : '本轮选股无逐轮决策提示。'}</p>}
                                       {!isSpan && item.symbol && (
-                                        <Button variant="outline" size="sm" className="mt-1.5 h-7" type="button" onClick={() => focusRoundTrades(String(item.symbol))}>
+                                        <Button variant="outline" size="sm" className="mt-1.5 h-7" type="button" onClick={() => focusRoundTrades(String(item.symbol), String(item.round ?? ''))}>
                                           <ArrowDownToLine className="rotate-180" />在成交明细中查看
                                         </Button>
                                       )}
@@ -1906,6 +1958,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                         <SearchInput value={symbolDraft} onChange={setSymbolDraft} onEnter={() => commitSymbol(symbolDraft)} placeholder="标的代码（如 688200）" ariaLabel="按标的筛选成交明细" className="w-48" />
                         <FilterSelect value={tradeFilter.purpose} onValueChange={(value) => updateTradeFilter({ purpose: value })} options={purposeFilterOptions} allLabel="全部用途" ariaLabel="按用途筛选成交明细" className="w-40" />
                         <FilterSelect value={tradeFilter.side} onValueChange={(value) => updateTradeFilter({ side: value })} options={sideFilterOptions} allLabel="全部方向" ariaLabel="按方向筛选成交明细" className="w-36" />
+                        <FilterSelect value={tradeFilter.round} onValueChange={(value) => updateTradeFilter({ round: value })} options={roundFilterOptions} allLabel="全部轮次" ariaLabel="按轮次筛选成交明细" className="w-32" />
                         {tradeFilterOn && <Button variant="ghost" size="sm" type="button" onClick={clearTradeFilters}>清空筛选</Button>}
                       </div>
                       <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground" aria-live="polite">
@@ -1914,8 +1967,8 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                       </div>
                     </div>
                   )}
-                  {tableTab === 'trades' && <Table><TableHeader><TableRow><TableHead>成交时间</TableHead><TableHead>标的</TableHead><TableHead>方向</TableHead><TableHead>用途</TableHead><TableHead className="text-right">价格</TableHead><TableHead className="text-right">数量</TableHead><TableHead className="text-right">成交额</TableHead><TableHead className="text-right">费用</TableHead><TableHead className="text-right">已实现盈亏</TableHead></TableRow></TableHeader><TableBody>
-                    {tradesTotal === 0 ? <TableEmpty colSpan={9} message="本次回测没有成交记录" /> : tradeFilterOn && recordItems.length === 0 && !recordLoading ? <TableEmpty colSpan={9} message="没有符合条件的成交记录" action={<Button variant="outline" size="sm" type="button" onClick={clearTradeFilters}>清空筛选</Button>} /> : recordItems.map((trade, index) => <TableRow key={String(trade.id ?? `${trade.timestamp}-${index}`)}><TableCell>{dateTime(trade.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={trade.symbol}>{displaySymbol(trade.symbol)}</strong></TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(trade.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(trade.side)}</span></TableCell><TableCell>{purposeLabel(trade.purpose)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.price)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(trade.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.amount ?? trade.notional)}</TableCell><TableCell className="text-right font-mono text-[12px]" title={feeBreakdownTitle(trade)}>{money(trade.total_fee ?? trade.fee)}</TableCell><TableCell className={cn('text-right font-mono text-[12px]', (trade.realized_pnl || 0) >= 0 ? 'text-destructive' : 'text-success')}>{trade.realized_pnl === undefined ? '—' : signedMoney(trade.realized_pnl)}</TableCell></TableRow>)}
+                  {tableTab === 'trades' && <Table><TableHeader><TableRow><TableHead>成交时间</TableHead><TableHead>标的</TableHead><TableHead>轮次</TableHead><TableHead>方向</TableHead><TableHead>用途</TableHead><TableHead className="text-right">价格</TableHead><TableHead className="text-right">数量</TableHead><TableHead className="text-right">成交额</TableHead><TableHead className="text-right">费用</TableHead><TableHead className="text-right">已实现盈亏</TableHead></TableRow></TableHeader><TableBody>
+                    {tradesTotal === 0 ? <TableEmpty colSpan={10} message="本次回测没有成交记录" /> : tradeFilterOn && recordItems.length === 0 && !recordLoading ? <TableEmpty colSpan={10} message="没有符合条件的成交记录" action={<Button variant="outline" size="sm" type="button" onClick={clearTradeFilters}>清空筛选</Button>} /> : recordItems.map((trade, index) => <TableRow key={String(trade.id ?? `${trade.timestamp}-${index}`)}><TableCell>{dateTime(trade.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={trade.symbol}>{displaySymbol(trade.symbol)}</strong></TableCell><TableCell className="font-mono text-[11px]">{trade.round_id || '—'}</TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(trade.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(trade.side)}</span></TableCell><TableCell>{purposeLabel(trade.purpose)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.price)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(trade.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.amount ?? trade.notional)}</TableCell><TableCell className="text-right font-mono text-[12px]" title={feeBreakdownTitle(trade)}>{money(trade.total_fee ?? trade.fee)}</TableCell><TableCell className={cn('text-right font-mono text-[12px]', (trade.realized_pnl || 0) >= 0 ? 'text-destructive' : 'text-success')}>{trade.realized_pnl === undefined ? '—' : signedMoney(trade.realized_pnl)}</TableCell></TableRow>)}
                   </TableBody></Table>}
                   {tableTab === 'orders' && <Table><TableHeader><TableRow><TableHead>委托时间</TableHead><TableHead>标的</TableHead><TableHead>方向</TableHead><TableHead>类型</TableHead><TableHead className="text-right">限价</TableHead><TableHead className="text-right">委托数量</TableHead><TableHead className="text-right">已成交</TableHead><TableHead>状态</TableHead></TableRow></TableHeader><TableBody>
                     {ordersTotal === 0 ? <TableEmpty colSpan={8} message="本次回测没有委托记录" /> : recordItems.map((order) => <TableRow key={order.id}><TableCell>{dateTime(order.created_at || order.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={order.symbol}>{displaySymbol(order.symbol)}</strong></TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(order.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(order.side)}</span></TableCell><TableCell>{orderTypeLabel(order.order_type || order.type)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(order.limit_price ?? order.price)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(order.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(order.filled_quantity ?? order.filled_qty)}</TableCell><TableCell><Badge>{statusLabel(order.status)}</Badge></TableCell></TableRow>)}

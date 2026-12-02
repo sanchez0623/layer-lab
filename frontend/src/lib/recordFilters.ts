@@ -9,9 +9,11 @@ export interface TradeFilters {
   purpose: string;
   /** 方向：BUY / SELL，全等匹配。 */
   side: string;
+  /** 轮次：全等匹配（形如 R001；空串不生效）。 */
+  round: string;
 }
 
-export const EMPTY_TRADE_FILTERS: TradeFilters = { symbol: '', purpose: '', side: '' };
+export const EMPTY_TRADE_FILTERS: TradeFilters = { symbol: '', purpose: '', side: '', round: '' };
 
 /** 筛选用途选项（与后端 _PURPOSE_ENUMS 一致；展示名走 purposeLabel）。 */
 export const PURPOSE_FILTER_OPTIONS = ['PERMANENT', 'T', 'BETA'] as const;
@@ -20,7 +22,7 @@ export const PURPOSE_FILTER_OPTIONS = ['PERMANENT', 'T', 'BETA'] as const;
 export const SIDE_FILTER_OPTIONS = ['BUY', 'SELL'] as const;
 
 export function tradeFilterActive(filters: TradeFilters): boolean {
-  return Boolean(filters.symbol.trim() || filters.purpose || filters.side);
+  return Boolean(filters.symbol.trim() || filters.purpose || filters.side || filters.round.trim());
 }
 
 /**
@@ -37,5 +39,6 @@ export function matchesTradeFilters(trade: Trade, filters: TradeFilters): boolea
     if (raw !== query && label !== query) return false;
   }
   if (filters.side && lower(trade.side).trim() !== filters.side.trim().toLowerCase()) return false;
+  if (filters.round && String((trade as any).round_id ?? '').trim() !== filters.round.trim()) return false;
   return true;
 }
