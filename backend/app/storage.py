@@ -153,6 +153,14 @@ class SQLiteStorage:
                     expires_at TEXT NOT NULL, created_at TEXT NOT NULL
                 );
             """)
+            # 既有库补列（一次性幂等迁移）：多账户批次的结果摘要（逐账户报告 id + 关键指标）。
+            for column, definition in (("result", "TEXT"),):
+                try:
+                    connection.execute(
+                        f"ALTER TABLE backtest_jobs ADD COLUMN {column} {definition}"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # 列已存在
 
     def get_setting(self, key: str) -> str | None:
         with self._connect() as connection:
@@ -556,6 +564,7 @@ class SQLiteStorage:
         self, job_id: str, *, status: str | None = None, progress: float | None = None,
         cursor_date: str | None = None, cursor_index: int | None = None,
         total_days: int | None = None, error: str | None = None,
+        result: dict[str, Any] | None = None,
     ) -> None:
         fields = ["updated_at"]
         values: list[Any] = [utc_now()]
@@ -572,6 +581,11 @@ class SQLiteStorage:
         # 后红字提示一路残留（2026-11-24 实测踩坑）。这里始终写入（有文案写文案，None 写 NULL）。
         fields.append("error")
         values.append(error)
+        # 批次结果摘要：多账户作业完成后写入（逐账户报告 id + 关键指标），供前端展示批次对比。
+        # 沿用「None 即跳过」——只有 on_complete 明确传入时才写。
+        if result is not None:
+            fields.append("result")
+            values.append(json.dumps(result, ensure_ascii=False, allow_nan=False))
         placeholders = ", ".join(f"{name}=?" for name in fields)
         values.append(job_id)
         with self._lock, self._connect() as connection:
@@ -600,11 +614,15 @@ class SQLiteStorage:
 
     @staticmethod
     def _job_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        # result 是后补列（见 _initialize 的 ALTER TABLE）：老库尚未迁移时按缺失处理。
+        keys = set(row.keys())
+        raw_result = row["result"] if "result" in keys else None
         return {
             "id": row["id"], "name": row["name"], "status": row["status"],
             "progress": row["progress"], "cursor_date": row["cursor_date"],
             "cursor_index": row["cursor_index"], "total_days": row["total_days"],
             "params": json.loads(row["params"]), "error": row["error"],
+            "result": json.loads(raw_result) if raw_result else None,
             "created_at": row["created_at"], "updated_at": row["updated_at"],
         }
 
