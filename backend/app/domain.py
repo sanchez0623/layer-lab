@@ -666,6 +666,9 @@ class Fill:
     # 所属回测轮次 id（如 R001）；None = 非轮内成交（如 ETF beta 腿或轮外成交）。
     # 新增字段放末尾并带默认值，兼容旧账户/旧报告里的成交记录反序列化。
     round_id: str | None = None
+    # 操作原因：成交对应委托的 reason（建仓 / 整体止盈 / 止损X% / T止盈 / 最大持仓N日强平 …）。
+    # 放末尾并带默认空串，兼容旧账户/旧报告里没有该字段的成交记录反序列化。
+    reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

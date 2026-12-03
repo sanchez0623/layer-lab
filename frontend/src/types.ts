@@ -587,6 +587,8 @@ export interface Trade {
   realized_pnl?: number;
   /** 所属轮次编号（形如 R001）；旧报告成交行无此字段。 */
   round_id?: string;
+  /** 操作原因：成交对应委托的 reason（建仓 / 整体止盈 / 止损X% / T止盈 / 最大持仓N日强平 …）。旧报告成交行无此字段。 */
+  reason?: string;
 }
 
 export interface Order {

@@ -661,6 +661,7 @@ class BrokerAccount:
                 timestamp=bar.timestamp.isoformat(), purpose=order.purpose,
                 cash_flow=money(-amount - fees.total_fee if order.side == "BUY" else amount - fees.total_fee),
                 realized_pnl=money(realized),
+                reason=order.reason,
             )
             self._next_fill_number += 1
             self.trades.append(fill)
