@@ -886,11 +886,16 @@ class FunnelRotationBacktest:
         start_date: str | None = None, end_date: str | None = None,
         name: str = "选股漏斗轮动回测",
         quan: Any = None, hooks: dict[str, Callable[..., Any]] | None = None,
+        pick_index: int = 1,
     ) -> None:
         self.store = store
         self.market = market
         # 可选 QuanStore：提供 5 分钟数据源（做 T 用）。缺省 None → 降级日线口径。
         self.quan = quan
+        # 选股名次：每次重筛时选 eligible（L0→L4 通过者，按 Chg20D 升序）里的第几个。
+        # 1 = 现行为（第一名，跌幅最深）；多账户回测里各账户可取不同名次做对比。
+        # eligible 不足该名次时回退第一名（_screen 内记录实际名次 pick_rank）。
+        self.pick_index = max(1, int(pick_index))
         # 持仓标的 5 分钟惰性缓存：任意时刻最多驻留一只标的的持有期分钟数据。
         self._held_m5_code: str | None = None
         self._held_m5_bars: list[Bar] = []
@@ -1428,12 +1433,17 @@ class FunnelRotationBacktest:
     # -- 与 BacktestEngine 一致的轮次记账 --------------------------------
 
     def _new_round(self, fill: Fill, session_index: int) -> None:
+        screen_snapshot = self._screen_by_symbol.get(fill.symbol) or {}
         self.current_round = {
             "id": f"R{len(self.rounds) + 1:03d}", "symbol": fill.symbol,
             "name": self.name_by_code.get(fill.symbol, ""),
             "board": self.board_by_code.get(fill.symbol, ""),
             "chg20d_at_select": self._chg20d_at_select.get(fill.symbol),
-            "screen": self._screen_by_symbol.get(fill.symbol),
+            "screen": screen_snapshot,
+            # 本轮选中的名次（请求名次 / 实际名次，eligible 不足时回退第一名）；
+            # 前端在轮次卡片与换票轨迹里展示「第 N 名」。
+            "pick_index": screen_snapshot.get("pick_index"),
+            "pick_rank": screen_snapshot.get("pick_rank"),
             "start_date": fill.timestamp[:10], "end_date": None, "status": "OPEN",
             "start_equity": money(self.account.equity + fill.total_fee),
             "installment_count": 0, "invested": 0.0, "max_invested": 0.0,
@@ -1615,7 +1625,13 @@ class FunnelRotationBacktest:
             index_history=self.index_history,
             daily_panel=getattr(self, "_daily_panel", None),
         )
-        first = result.first
+        # 选股名次：eligible 是 L0→L4 通过者按 (Chg20D, code) 升序的列表，
+        # 取第 pick_index 名；eligible 不足该名次时回退第一名（记录实际名次 pick_rank）。
+        eligible = list(result.eligible or [])
+        picked_rank: int | None = None
+        if eligible:
+            picked_rank = self.pick_index if len(eligible) >= self.pick_index else 1
+        first = eligible[picked_rank - 1] if picked_rank else None
         # 拆分本轮 warnings：全局口径声明去重进 self.warnings；逐轮决策日志留在本轮，
         # 由调用方挂到该选股日的轨迹项（否则平铺成无时间戳的一长串，无法对应轮次）。
         round_warnings = [
@@ -1646,7 +1662,7 @@ class FunnelRotationBacktest:
                 "chg20d": candidate.chg20d, "score": candidate.score,
                 "deep_checked": bool(candidate.deep_checked),
             }
-            for candidate in (result.eligible or [])[:3]
+            for candidate in (result.eligible or [])[: max(3, picked_rank or 0)]
         ]
         snapshot = {
             "as_of": result.as_of,
@@ -1656,6 +1672,10 @@ class FunnelRotationBacktest:
             "first_code": first.code if first else "",
             "first_name": first.name if first else "",
             "first_chg20d": (first.chg20d if first else None),
+            # 本轮请求的名次与实际选到的名次（eligible 不足时回退第一名）。
+            # 前端在换票轨迹/轮次里展示「第 N 名」，candidates 按此高亮被选中的候选。
+            "pick_index": self.pick_index,
+            "pick_rank": picked_rank,
             "candidates": candidates,
             "screen_warnings": round_warnings,
         }
@@ -1663,7 +1683,8 @@ class FunnelRotationBacktest:
             "date": as_of, "type": "SCREEN", "as_of": result.as_of,
             "gate_open": snapshot["gate_open"], "first_code": snapshot["first_code"],
             "first_name": snapshot["first_name"], "funnel": dict(result.funnel),
-            "eligible_count": len(result.eligible),
+            "eligible_count": len(eligible),
+            "pick_index": self.pick_index, "pick_rank": picked_rank,
             "screen_warnings": round_warnings,
         })
         return snapshot
@@ -1857,6 +1878,9 @@ class FunnelRotationBacktest:
                     "exit_date": None, "pnl": None,
                     "chg20d_at_select": chg20d_at_select,
                     "gate_open": snapshot["gate_open"], "status": "WAITING",
+                    # 本轮请求的名次与实际选中的名次（空仓日为 None）。
+                    "pick_index": snapshot["pick_index"],
+                    "pick_rank": snapshot["pick_rank"],
                     # 逐轮决策日志：本轮为什么开门/关门/空仓/旁路几只，挂在对应选股日。
                     "screen_warnings": snapshot["screen_warnings"],
                     # 漏斗计数（universe→L0→L1→L2→L3→eligible），供展开行显示 narrowing。
@@ -1880,6 +1904,7 @@ class FunnelRotationBacktest:
                     self._trail[-1]["status"] = "OPEN"
                     self.events.append({
                         "date": date_str, "type": "SELECT", "symbol": first_code,
+                        "pick_rank": snapshot["pick_rank"],
                         "note": "选中标的，次一交易日开盘建仓",
                     })
                 elif beta_held:
@@ -2060,6 +2085,9 @@ class FunnelRotationBacktest:
                 len(item) for item in self.index_history.values()
             ),
             "execution": "T日收盘选股/T+1开盘建仓；T日收盘信号/T+1开盘；无未来价",
+            # 选股名次：本账户每次重筛取 eligible（按 Chg20D 升序）的第几个。
+            # 放 data_info 而非 config：report.config 的键会被 StrategyConfig.from_dict 严格校验。
+            "pick_index": self.pick_index,
             "start": used_dates[0] if used_dates else None, "end": used_dates[-1] if used_dates else None,
             "date_range": [self.timeline[0], self.timeline[-1]],
             "screening_count": screening_count,

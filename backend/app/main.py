@@ -169,8 +169,25 @@ class FunnelBacktestRequest(BaseModel):
     screener: dict | None = None
 
 
+class BacktestAccountRequest(BaseModel):
+    """多账户并行回测里的单个账户（一个作业可同时跑 1–5 个）。
+
+    每个账户独立初始资金与选股名次：``pick_index`` 是重筛后 eligible 列表（L0→L4 通过者，
+    按 Chg20D 升序）里的第几个，1 即现行为（取第一名）；eligible 不足时引擎回退第一名，
+    实际名次记录在报告各轮的 ``pick_rank``。
+    """
+
+    name: str = Field(default="账户", max_length=40)
+    initial_cash: float = Field(default=4_000_000.0, gt=0)
+    pick_index: int = Field(default=1, ge=1)
+
+
 class BacktestJobRequest(BaseModel):
-    """后台回测任务请求：仅支持漏斗轮动（单标的模式已随前端下线而移除）。"""
+    """后台回测任务请求：仅支持漏斗轮动（单标的模式已随前端下线而移除）。
+
+    ``accounts`` 为空时用顶层 ``initial_cash`` 跑单账户（旧请求兼容）；
+    非空时逐账户并行跑（最多 5 个），每账户一份独立报告 + 作业行留批次摘要。
+    """
 
     mode: Literal["funnel"] = "funnel"
     name: str = "选股漏斗轮动回测"
@@ -180,6 +197,7 @@ class BacktestJobRequest(BaseModel):
     config: dict = Field(default_factory=dict)
     fees: dict | None = None
     screener: dict | None = None
+    accounts: list[BacktestAccountRequest] = Field(default_factory=list, max_length=5)
 
 
 class BacktestConfigDraftRequest(BaseModel):
@@ -202,6 +220,7 @@ class BacktestConfigDraftRequest(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
     fees: dict[str, Any] | None = None
     screener: dict[str, Any] | None = None
+    accounts: list[BacktestAccountRequest] | None = None
 
 
 class PaperAccountRequest(BaseModel):
@@ -785,7 +804,11 @@ def create_app() -> FastAPI:
     )
 
     def build_backtest_execution(params, hooks, resume_state, checkpoint):
-        """按任务参数重建引擎（断点续传时同样走此工厂，保证口径一致）。"""
+        """按任务参数重建引擎（断点续传时同样走此工厂，保证口径一致）。
+
+        ``params["accounts"]`` 为空 → 单账户（旧口径，job_id 即报告 id）；非空 → 逐账户各建
+        一个引擎，一个作业并发跑 N 个账户，每账户一份独立报告，作业行留批次摘要。
+        """
         mode = params.get("mode", "funnel")
         config = resolve_config(params.get("config") or {}, params.get("fees"))
         name = params.get("name") or "回测"
@@ -793,20 +816,60 @@ def create_app() -> FastAPI:
             raise ValueError(f"不支持的回测模式: {mode}（单标的回测已下线，仅支持漏斗轮动）")
         screener = ScreenerConfig.from_dict({**(params.get("screener") or {}), "enable_fundamental_veto": False})
         service = screener_service()
-        engine = FunnelRotationBacktest(
-            store=service.store, market=application.state.market_service,
-            screener_config=screener, initial_cash=params["initial_cash"],
-            config=config, start_date=params.get("start_date"), end_date=params.get("end_date"),
-            name=name, quan=getattr(application.state, "quan_store", None), hooks=hooks,
-        )
+        accounts = params.get("accounts") or [
+            {"name": name, "initial_cash": params["initial_cash"], "pick_index": 1}
+        ]
+        engines = [
+            FunnelRotationBacktest(
+                store=service.store, market=application.state.market_service,
+                screener_config=screener, initial_cash=account["initial_cash"],
+                config=config, start_date=params.get("start_date"), end_date=params.get("end_date"),
+                name=account["name"], quan=getattr(application.state, "quan_store", None),
+                pick_index=int(account.get("pick_index") or 1),
+            )
+            for account in accounts
+        ]
 
-        def on_complete(report):
-            report["data_info"]["daily_source"] = getattr(service.store, "provider", "universe_db")
-            report["data_info"]["universe_db"] = str(service.store.path)
+        def _store_report(report, index, account):
+            report.setdefault("id", str(uuid.uuid4()))
+            report["name"] = account["name"]
+            data_info = report.setdefault("data_info", {})
+            data_info["daily_source"] = getattr(service.store, "provider", "universe_db")
+            data_info["universe_db"] = str(service.store.path)
+            data_info["account_index"] = index
+            data_info["account_name"] = account["name"]
+            data_info["pick_index"] = int(account.get("pick_index") or 1)
             storage.save_backtest(report)
-            return _slim_records(_slim_rotation_trail(report))
+            return report
 
-        return Execution(engine, on_complete)
+        def on_complete(reports):
+            tagged = [
+                _store_report(report, index, account)
+                for index, (report, account) in enumerate(zip(reports, accounts))
+            ]
+            if len(tagged) <= 1:
+                # 单账户作业沿用旧口径：前端据 job_id 取报告，作业行不必再留摘要。
+                return None
+            metrics_key = ("total_return", "annualized_return", "max_drawdown",
+                           "final_equity", "net_profit", "win_rate", "total_rounds")
+            return {
+                "batch": True,
+                "name": name,
+                "start_date": params.get("start_date"),
+                "end_date": params.get("end_date"),
+                "accounts": [
+                    {
+                        "id": report["id"], "index": index, "name": account["name"],
+                        "initial_cash": money(account["initial_cash"]),
+                        "pick_index": int(account.get("pick_index") or 1),
+                        "status": report.get("status"),
+                        **{key: report.get("metrics", {}).get(key) for key in metrics_key},
+                    }
+                    for index, (report, account) in enumerate(zip(tagged, accounts))
+                ],
+            }
+
+        return Execution(engines, on_complete)
 
     backtest_jobs = BacktestJobManager(storage, build_backtest_execution)
     application.state.backtest_jobs = backtest_jobs
@@ -2093,10 +2156,19 @@ def create_app() -> FastAPI:
 
     @application.post("/api/backtests/jobs", status_code=202)
     def create_backtest_job(request: BacktestJobRequest):
-        """提交后台回测任务，立即返回 job_id；串行不排队，忙时返回 409。"""
+        """提交后台回测任务，立即返回 job_id；串行不排队，忙时返回 409。
+
+        ``accounts`` 非空时逐账户并行跑（1–5 个），每账户一份独立报告；
+        为空则按顶层 ``initial_cash`` 跑单账户（旧口径，job_id 即报告 id）。
+        """
         if not (request.screener or {}).get("boards"):
             raise HTTPException(status_code=400, detail="漏斗轮动模式必须至少选择一个板块。")
         params = request.model_dump()
+        # 账户名留空的补默认（账户1…账户N），避免报告名出现空串
+        params["accounts"] = [
+            {**account, "name": account["name"].strip() or f"账户{index + 1}"}
+            for index, account in enumerate(params.get("accounts") or [])
+        ]
         try:
             return backtest_jobs.submit(params, request.name)
         except BacktestBusyError as exc:

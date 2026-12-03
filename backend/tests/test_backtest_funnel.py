@@ -426,6 +426,68 @@ def test_funnel_no_same_day_reentry_after_close(tmp_path):
     assert all(item["type"] in {"ROUND_START", "ROUND_CLOSED", "FILL", "SIGNAL", "SCREEN", "SELECT", "WAIT", "ENTRY_DEFERRED", "ENTRY_ABANDON", "INVESTED_2_4M", "FLOAT_LOSS_OVER_6_23PCT", "BETA_HOLD"} for item in report["events"])
 
 
+def test_funnel_pick_index_selects_ranked_candidate(tmp_path):
+    """pick_index=2/3 应选到 Chg20D 升序第 2/3 名（300102 / 300103），并记录实际名次。
+
+    fixture 三只候选在选中日的 Chg20D 排名固定：300101 最深→第 1 名，300102 次之，
+    300103 第三。多账户回测里每个账户各取一个名次做对比。
+    """
+    for pick_index, expected_code in ((1, "sz.300101"), (2, "sz.300102"), (3, "sz.300103")):
+        report = _run(store=_build_store(tmp_path / f"u_{pick_index}.db"), pick_index=pick_index)
+        assert report["metrics"]["total_rounds"] >= 1
+        rounds = report["rounds"]
+        assert rounds[0]["symbol"] == expected_code, (
+            f"pick_index={pick_index} 应选 {expected_code}，实际 {rounds[0]['symbol']}"
+        )
+        assert rounds[0]["pick_index"] == pick_index
+        assert rounds[0]["pick_rank"] == pick_index
+        assert report["data_info"]["pick_index"] == pick_index
+        # 轨迹项同样带名次；candidates 至少覆盖被选中的那一只。
+        trail_items = report["data_info"]["rotation_trail"]
+        selected_items = [item for item in trail_items if item["symbol"] == expected_code]
+        assert selected_items
+        assert all(item["pick_rank"] == pick_index for item in selected_items)
+
+
+def test_funnel_pick_index_out_of_range_falls_back_to_first(tmp_path):
+    """eligible 不足 pick_index 时回退第一名，且记录的实际名次是 1（不是请求名次）。"""
+    report = _run(store=_build_store(tmp_path / "u.db"), pick_index=99)
+    rounds = report["rounds"]
+    assert rounds, "应产生轮次"
+    assert rounds[0]["symbol"] == "sz.300101", "越界名次应回退第一名"
+    assert rounds[0]["pick_index"] == 99, "请求名次原样保留（便于知道用户填了什么）"
+    assert rounds[0]["pick_rank"] == 1, "实际名次应为回退后的第一名"
+
+
+def test_funnel_pick_index_one_matches_default(tmp_path):
+    """pick_index=1 与不传（默认）完全一致：逐字段等价，保证向后兼容。"""
+    options = {
+        "screener_config": ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
+        "initial_cash": 4_000_000.0, "config": StrategyConfig(),
+        "start_date": "2025-08-20", "end_date": "2025-12-31",
+    }
+    defaults = _run(store=_build_store(tmp_path / "a.db"), **options)
+    explicit = _run(store=_build_store(tmp_path / "b.db"), pick_index=1, **options)
+    for key in ("equity_curve", "rounds", "trades", "metrics", "orders"):
+        assert defaults[key] == explicit[key], f"pick_index=1 应与默认不同：{key}"
+    assert defaults["data_info"]["rotation_trail"] == explicit["data_info"]["rotation_trail"]
+
+
+def test_funnel_pick_rank_flows_through_round_and_event(tmp_path):
+    """名次贯穿 round / trail / SCREEN 事件 / SELECT 事件，前端各处可展示「第 N 名」。"""
+    report = _run(store=_build_store(tmp_path / "u.db"), pick_index=2)
+    assert any(event["pick_index"] == 2 for event in report["events"] if event["type"] == "SCREEN")
+    selected = [event for event in report["events"] if event["type"] == "SELECT"]
+    assert selected and all(event.get("pick_rank") == 2 for event in selected)
+    for item in report["rounds"]:
+        if item["pick_rank"] is not None:
+            assert item["pick_rank"] == 2 and item["pick_index"] == 2
+    import json
+    json.dumps(report, ensure_ascii=False, allow_nan=False)
+
+
 def test_funnel_gate_closed_waits_flat(tmp_path):
     store = _build_store(tmp_path / "u.db", gate_up=True)
     report = _run(store)

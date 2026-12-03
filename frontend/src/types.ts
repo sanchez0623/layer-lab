@@ -172,6 +172,7 @@ export interface BacktestConfigDraft {
   config?: Partial<StrategyConfig>;
   fees?: FeeConfig;
   screener?: Partial<ScreenerConfig>;
+  accounts?: BacktestAccountConfig[];
 }
 
 export interface BacktestConfigDraftResponse {
@@ -202,7 +203,16 @@ export interface FunnelBacktestRequest {
   screener?: Partial<ScreenerConfig>;
 }
 
-/** 后台回测作业请求：single 模式必须带 dataset_id，funnel 模式必须带非空 screener.boards。 */
+/** 多账户并行回测里的单个账户（1–5 个）。initial_cash 可各自修改，默认 400 万。 */
+export interface BacktestAccountConfig {
+  name: string;
+  initial_cash: number;
+  /** 选重筛后 eligible（按 Chg20D 升序）里的第几个，1 即默认取第一名。 */
+  pick_index: number;
+}
+
+/** 后台回测作业请求：single 模式必须带 dataset_id，funnel 模式必须带非空 screener.boards。
+ * accounts 非空时逐账户并行跑（1–5 个），每账户一份独立报告。 */
 export interface BacktestJobRequest {
   mode: 'single' | 'funnel';
   name: string;
@@ -215,6 +225,33 @@ export interface BacktestJobRequest {
   config: Partial<StrategyConfig>;
   fees?: FeeConfig;
   screener?: Partial<ScreenerConfig>;
+  accounts?: BacktestAccountConfig[];
+}
+
+/** 批次里单个账户的关键指标（作业行 result 摘要，供批次结果页横评）。 */
+export interface BacktestBatchAccount {
+  id: string;
+  index: number;
+  name: string;
+  initial_cash: number;
+  pick_index: number;
+  status?: string;
+  total_return?: number | null;
+  annualized_return?: number | null;
+  max_drawdown?: number | null;
+  final_equity?: number | null;
+  net_profit?: number | null;
+  win_rate?: number | null;
+  total_rounds?: number | null;
+}
+
+/** 多账户作业完成后落在作业行的批次摘要（单账户作业为 null）。 */
+export interface BacktestBatchSummary {
+  batch: true;
+  name?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  accounts: BacktestBatchAccount[];
 }
 
 /** 后台回测作业视图（GET /backtests/jobs/{id}）。progress 为 0–100 浮点，cursor_date 为最近完成的交易日。 */
@@ -230,6 +267,8 @@ export interface BacktestJobView {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** 多账户作业的批次摘要；单账户作业为 null（前端据 job_id 取报告）。 */
+  result?: BacktestBatchSummary | null;
 }
 
 /** 选股日 L4 候选前三（仅新报告写入；旧报告为 undefined）。 */
@@ -267,6 +306,10 @@ export interface RotationTrailItem {
   chg20d_at_select: number | null;
   gate_open: boolean;
   status: 'CLOSED' | 'OPEN' | 'WAITING' | 'BETA' | string;
+  /** 该账户设置的名次：取 eligible 里第几个（1 为默认）。 */
+  pick_index?: number;
+  /** 本轮实际选中的名次（eligible 不足时回退 1，pick_index 保留请求值）。 */
+  pick_rank?: number;
   /** 本轮逐股决策日志（为什么开门/关门/空仓/深度超跌旁路几只），挂在对应选股日。 */
   screen_warnings?: string[];
   /** 本轮漏斗计数 universe→L0→L1→L2→L3→eligible。 */
@@ -630,6 +673,9 @@ export interface Round {
   return_rate?: number;
   total_return?: number;
   trade_count?: number;
+  /** 本轮实际选中的名次（eligible 里第几个）；请求名次 pick_index 一并记录。 */
+  pick_rank?: number;
+  pick_index?: number;
   [key: string]: unknown;
 }
 

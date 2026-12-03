@@ -162,7 +162,8 @@ def test_submit_while_running_raises_busy_then_recovers(tmp_path):
     def builder(params, hooks, resume_state, checkpoint):
         engine = _BlockingEngine(release, started)
         engine.hooks = hooks
-        return Execution(engine, lambda report: completed.append(report))
+        # on_complete 收到「报告列表」：单账户作业是长度 1 的列表（多账户是 N 份）。
+        return Execution(engine, lambda reports: completed.extend(reports))
 
     manager = BacktestJobManager(storage, builder)
     first = manager.submit({}, "任务1")
@@ -197,7 +198,7 @@ def test_job_lifecycle_via_manager_completes_with_callback(tmp_path):
     def builder(params, hooks, resume_state, checkpoint):
         engine = _PacedEngine(total_days=total_days, pace=None)
         engine.hooks = hooks
-        return Execution(engine, lambda report: reports.append(report))
+        return Execution(engine, lambda batch: reports.extend(batch))
 
     manager = BacktestJobManager(storage, builder)
     submitted = manager.submit({"name": "生命周期"}, "生命周期回测")
@@ -223,7 +224,7 @@ def test_cancel_via_manager_then_resume_completes(tmp_path):
     def builder(params, hooks, resume_state, checkpoint):
         engine = _PacedEngine(total_days=4, pace=pace)
         engine.hooks = hooks
-        return Execution(engine, lambda report: finished.append(report))
+        return Execution(engine, lambda reports: finished.extend(reports))
 
     manager = BacktestJobManager(storage, builder)
     submitted = manager.submit({}, "可取消任务")
@@ -243,6 +244,103 @@ def test_cancel_via_manager_then_resume_completes(tmp_path):
     job = wait_for_terminal(manager, storage, job_id)
     assert job["status"] == "COMPLETED"
     assert len(finished) == 1                # 续传跑完后 on_complete 被调用
+
+
+# --------------------------------------------------------------------------
+# 4b. 多账户（1–N 个引擎）并行：各自报告 + 打包检查点 + 续传等价
+# --------------------------------------------------------------------------
+
+
+def test_multi_engine_execution_collects_all_reports(tmp_path):
+    """一个作业驱动 N 个账户引擎：on_complete 收到 N 份报告，批次摘要落作业行。"""
+    storage = SQLiteStorage(tmp_path / "multi.db")
+    finished: list[dict] = []
+    total_days = 4
+
+    def builder(params, hooks, resume_state, checkpoint):
+        engines = [
+            _PacedEngine(total_days=total_days, pace=None) for _ in range(3)
+        ]
+        for engine in engines:
+            engine.hooks = hooks                       # manager 会按 engine_index 重接线
+
+        def on_complete(batch):
+            # 真实引擎 _finalize 自带 uuid id；多账户报告不共用 job_id，这里模拟补 id。
+            for index, report in enumerate(batch):
+                report.setdefault("id", f"r{index}")
+            finished.extend(batch)
+            return {"batch_id": "b1", "accounts": [report["id"] for report in batch]}
+
+        return Execution(engines, on_complete)
+
+    manager = BacktestJobManager(storage, builder)
+    submitted = manager.submit({}, "多账户任务")
+    job_id = submitted["job_id"]
+
+    job = wait_for_terminal(manager, storage, job_id)
+    assert job["status"] == "COMPLETED"
+    assert job["progress"] == pytest.approx(100.0)
+    assert len(finished) == 3                        # 每个账户一份独立报告
+    assert all(report["status"] == "COMPLETED" for report in finished)
+    assert storage.get_checkpoint(job_id) is None     # 完成后清检查点
+
+    result = storage.get_job(job_id)["result"]
+    assert result["batch_id"] == "b1"                # 批次摘要落作业行
+    assert len(result["accounts"]) == 3
+    # 作业视图透出 result（前端批次结果页据此展示）
+    assert manager.get_progress(job_id)["result"]["batch_id"] == "b1"
+
+
+def test_multi_engine_cancel_then_resume_matches_full_run(tmp_path):
+    """多账户作业取消后写「_multi 打包检查点」，续传后逐账户结果与一次性跑完一致。"""
+    storage = SQLiteStorage(tmp_path / "multi_resume.db")
+    pace = threading.Event()
+    finished: list[dict] = []
+    total_days = 4
+
+    def builder(params, hooks, resume_state, checkpoint):
+        engines = [_PacedEngine(total_days=total_days, pace=pace) for _ in range(2)]
+        for engine in engines:
+            engine.hooks = hooks
+        return Execution(engines, lambda batch: finished.extend(batch))
+
+    manager = BacktestJobManager(storage, builder)
+    job_id = manager.submit({}, "多账户可取消任务")["job_id"]
+
+    wait_for_checkpoint(storage, job_id)             # 两个引擎都至少报过一次进度才落盘
+    result = manager.cancel(job_id)
+    assert result["cancelled"] is True
+    pace.set()                                      # 放行，让引擎在下一日边界命中取消
+    job = wait_for_terminal(manager, storage, job_id)
+    assert job["status"] == "CANCELLED"
+    assert finished == []                            # 取消不触发 on_complete
+
+    # 检查点是打包格式：N 份 {account_state, strategy_state, engine_state}
+    checkpoint = storage.get_checkpoint(job_id)
+    assert checkpoint["engine_state"].get("_multi") is True
+    states = checkpoint["engine_state"]["states"]
+    assert len(states) == 2
+    assert all(slot["engine_state"]["cursor_index"] >= 0 for slot in states)
+
+    resumed = manager.resume(job_id)
+    assert resumed["resumed"] is True
+    job = wait_for_terminal(manager, storage, job_id)
+    assert job["status"] == "COMPLETED"
+    assert len(finished) == 2
+
+    # 与一次性跑完逐字段一致（断点续传核心保证，多账户同样成立）
+    def one_shot() -> dict:
+        engine = _PacedEngine(total_days=total_days, pace=None)
+        engine.hooks = {
+            "on_progress": lambda *args: None, "should_cancel": lambda: False,
+        }
+        return engine.run()
+
+    for report in finished:
+        assert report["status"] == "COMPLETED"
+        assert report["equity_curve"] == one_shot()["equity_curve"]
+        assert len(report["equity_curve"]) == total_days
+    assert storage.get_checkpoint(job_id) is None
 
 
 # --------------------------------------------------------------------------
@@ -304,7 +402,7 @@ def test_recover_converts_zombie_cancelling_to_resumable_cancelled(tmp_path):
     def resume_builder(params, hooks, resume_state, checkpoint):
         engine = _PacedEngine(total_days=2, pace=None)
         engine.hooks = hooks
-        return Execution(engine, lambda report: finished.append(report))
+        return Execution(engine, lambda reports: finished.extend(reports))
 
     manager._builder = resume_builder
     manager.resume(cancelling)
@@ -319,7 +417,7 @@ def test_resume_after_recover_completes(tmp_path):
     def builder(params, hooks, resume_state, checkpoint):
         engine = _PacedEngine(total_days=3, pace=None)
         engine.hooks = hooks
-        return Execution(engine, lambda report: finished.append(report))
+        return Execution(engine, lambda reports: finished.extend(reports))
 
     manager = BacktestJobManager(storage, builder)
     orphan = _seed_orphan_running_job(storage)
@@ -359,7 +457,7 @@ def test_resume_clears_interrupted_error_in_progress_view(tmp_path):
     def builder(params, hooks, resume_state, checkpoint):
         engine = _PacedEngine(total_days=2, pace=None)
         engine.hooks = hooks
-        return Execution(engine, lambda report: finished.append(report))
+        return Execution(engine, lambda reports: finished.extend(reports))
 
     manager = BacktestJobManager(storage, builder)
     job_id = _seed_orphan_running_job(storage)

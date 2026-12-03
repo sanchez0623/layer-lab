@@ -29,6 +29,7 @@ _BETA_STATUS = "BETA"
 TRAIL_CSV_FIELDS = [
     "kind", "round", "select_date", "entry_date", "exit_date", "symbol", "name", "board",
     "chg20d_at_select", "gate_open", "reason", "bottleneck",
+    "pick_index", "pick_rank",
     "after_l0", "after_l1", "after_l2", "after_l3", "eligible",
     "pnl", "return_rate", "holding_days", "entry_delay_days",
     "max_invested", "t_net_profit", "stock_pnl", "beta_pnl", "withdraw_in_round",
@@ -541,6 +542,8 @@ def flatten_for_csv(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
             "gate_open": "是" if item.get("gate_open") else "否",
             "reason": item.get("reason") or "",
             "bottleneck": item.get("bottleneck") or "",
+            "pick_index": item.get("pick_index") or "",
+            "pick_rank": item.get("pick_rank") or "",
             "after_l0": funnel.get("after_l0", ""),
             "after_l1": funnel.get("after_l1", ""),
             "after_l2": funnel.get("after_l2", ""),

@@ -505,9 +505,11 @@ def test_backtest_job_flow_submit_progress_complete(tmp_path, monkeypatch):
         engine.hooks = hooks
         report_storage = application.state.storage
 
-        def on_complete(report):
-            report["data_info"]["daily_source"] = "stub"
-            report_storage.save_backtest(report)
+        def on_complete(reports):
+            # on_complete 收到「报告列表」：单账户作业是长度 1 的列表（多账户是 N 份）。
+            for report in reports:
+                report["data_info"]["daily_source"] = "stub"
+                report_storage.save_backtest(report)
 
         return Execution(engine, on_complete)
 

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, BarChart3, CalendarDays, ChevronDown, ChevronUp,
-  CircleDollarSign, Clock3, FlaskConical, Gauge, Landmark, Layers3, Loader2, Pencil, Play, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Square, Squirrel, Trash2, TrendingDown, WalletCards, Waves,
+  CircleDollarSign, Clock3, FlaskConical, Gauge, Landmark, Layers3, Loader2, Pencil, Play, Plus, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Square, Squirrel, Trash2, TrendingDown, WalletCards, Waves,
 } from 'lucide-react';
 import {
   Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -32,7 +32,7 @@ import { defaultFeeConfig, feeBreakdownTitle, feeConfigToStrategyPatch, strategy
 import { EMPTY_TRADE_FILTERS, PURPOSE_FILTER_OPTIONS, SIDE_FILTER_OPTIONS, matchesTradeFilters, tradeFilterActive } from '../lib/recordFilters';
 import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
-import type { BacktestConfigDraft, BacktestJobView, BacktestSummary, DepthBucket, FeeConfig, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
+import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestJobView, BacktestSummary, DepthBucket, FeeConfig, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
 const fallbackConfig: StrategyConfig = {
   enable_t: true,
@@ -141,6 +141,25 @@ const JOB_TERMINAL_STATUSES = ['COMPLETED', 'CANCELLED', 'FAILED', 'INTERRUPTED'
 const JOB_RESUMABLE_STATUSES = ['CANCELLED', 'INTERRUPTED', 'FAILED'];
 /** 在途状态：服务端 worker 还挂着（或正在收尾取消），页面重挂后要继续轮询进度。 */
 const JOB_ACTIVE_STATUSES = ['RUNNING', 'CANCELLING'];
+/** 多账户并行回测：最多 5 个账户，每个账户默认 400 万、取第一名（与单账户行为一致）。 */
+const MAX_ACCOUNTS = 5;
+const DEFAULT_ACCOUNTS: BacktestAccountConfig[] = [
+  { name: '账户1', initial_cash: 4_000_000, pick_index: 1 },
+];
+
+/** 归一化账户配置：名称补默认、资金为正数、名次为 ≥1 的整数；截断到 1–5 个。 */
+const normalizeAccounts = (raw?: BacktestAccountConfig[] | null): BacktestAccountConfig[] => {
+  const list = (Array.isArray(raw) ? raw : []).slice(0, MAX_ACCOUNTS);
+  const accounts = list.map((item, index) => ({
+    name: String(item?.name ?? '').trim() || `账户${index + 1}`,
+    initial_cash: Number.isFinite(Number(item?.initial_cash)) && Number(item?.initial_cash) > 0
+      ? Number(item.initial_cash) : 4_000_000,
+    pick_index: Number.isInteger(Number(item?.pick_index)) && Number(item?.pick_index) >= 1
+      ? Number(item.pick_index) : 1,
+  }));
+  return accounts.length > 0 ? accounts : DEFAULT_ACCOUNTS.map((account) => ({ ...account }));
+};
+
 /** 「放弃」过的作业 id 落 sessionStorage：刷新后不再重新弹面板（内存 ref 刷新即丢）。 */
 const DISMISSED_JOBS_KEY = 'layerlab.dismissedBacktestJobs';
 
@@ -230,6 +249,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   const [fees, setFees] = useState<FeeConfig>(defaultFeeConfig);
   const [name, setName] = useState('分层双账本策略回测');
   const [initialCash, setInitialCash] = useState(4000000);
+  // 多账户并行：1–5 个账户，各自初始资金（默认 400 万）与选股名次（1=取第一名）
+  const [accounts, setAccounts] = useState<BacktestAccountConfig[]>(DEFAULT_ACCOUNTS);
+  const [batchResult, setBatchResult] = useState<BacktestBatchSummary | null>(null);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [advanced, setAdvanced] = useState(false);
@@ -377,12 +399,15 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
         if (draft.name !== undefined) setName(draft.name);
         if (draft.start_date && ISO_DATE.test(draft.start_date)) setStartDate(draft.start_date.slice(0, 10));
         if (draft.end_date && ISO_DATE.test(draft.end_date)) setEndDate(draft.end_date.slice(0, 10));
+        // 多账户草稿：空数组/缺省都回落到单个默认账户
+        setAccounts(normalizeAccounts(draft.accounts));
       } else if (resetForm) {
         // 「恢复默认」：表单字段一并回到出厂状态。
         setName('分层双账本策略回测');
         setStartDate('');
         setEndDate('');
         setAdvanced(false);
+        setAccounts(normalizeAccounts(DEFAULT_ACCOUNTS));
       }
       // 漏斗轮动回测：用后端选股默认阈值打底（失败不阻塞，沿用本地 fallbackScreener）。
       // 有草稿时草稿字段优先级最高，避免异步默认值把用户改过的阈值覆盖掉。
@@ -424,6 +449,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       config: stripFeeFields(config),
       fees,
       screener,
+      accounts: normalizeAccounts(accounts),
     };
     const serialized = JSON.stringify(payload);
     // 与已保存内容一致（例如把非法值改回原值）：恢复「已保存」状态并清掉错误。
@@ -443,7 +469,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       });
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [name, initialCash, startDate, endDate, config, fees, screener, configInvalid]);
+  }, [name, initialCash, startDate, endDate, config, fees, screener, accounts, configInvalid]);
 
   // 在途作业：RUNNING/CANCELLING 或可续跑（CANCELLED/INTERRUPTED/FAILED）时禁止再起新回测，
   // 避免与服务端单作业互斥冲突；想另起必须先对旧作业做「继续」或「放弃」。
@@ -465,6 +491,16 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     setRunning(false);
     if (view.status === 'COMPLETED') {
       settledJobIdsRef.current.add(view.id);
+      if (view.result?.batch) {
+        // 多账户作业：job_id 不是报告 id（每账户各有一份报告），改成展示批次摘要，
+        // 用户从摘要里逐账户「查看报告」再进详情。
+        setBatchResult(view.result);
+        setReportSearch('');
+        setReportQuery('');
+        setReportPage(1);
+        setReportListVersion((current) => current + 1);   // N 份新报告落库，回列表即可见
+        return;
+      }
       try {
         const result = await api.backtest(view.id);
         setReport(result);
@@ -484,11 +520,12 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   };
 
   /** 提交后台作业并开始轮询进度；409（已有回测在跑）向上抛出，由调用方 setError 呈现。 */
-  const startJob = async () => {
+  const startJob = async (jobAccounts: BacktestAccountConfig[] = normalizeAccounts(accounts)) => {
     const payload = {
       mode: 'funnel' as const, name: name.trim() || '选股漏斗轮动回测',
       initial_cash: initialCash, start_date: startDate || undefined, end_date: endDate || undefined,
       config: stripFeeFields(config), fees, screener,
+      accounts: jobAccounts,
     };
     const { job_id } = await api.runBacktestJob(payload);
     jobIdRef.current = job_id;
@@ -507,13 +544,25 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     if (configInvalid) { setError(`配置有误：${firstConfigIssueText}`); return; }
     if (startDate && endDate && startDate > endDate) { setError('开始日期不能晚于结束日期，请调整回测区间。'); return; }
     if (!Number.isFinite(initialCash) || initialCash <= 0) { setError('初始资金必须大于 0。'); return; }
+    // 多账户：1–5 个，每个账户资金为正、名次为 ≥1 的整数
+    // 单账户时以上方「初始资金」为准（两个入口是同一个数）；多账户时各自独立。
+    const nextAccounts = normalizeAccounts(accounts).map((account) =>
+      accounts.length === 1 ? { ...account, initial_cash: initialCash } : account);
+    if (nextAccounts.length === 0 || nextAccounts.length > MAX_ACCOUNTS) {
+      setError(`请配置 1–${MAX_ACCOUNTS} 个账户。`); return;
+    }
+    if (nextAccounts.some((account) => !(account.initial_cash > 0) || account.pick_index < 1)) {
+      setError('账户配置有误：初始资金需大于 0，选股名次需 ≥ 1。'); return;
+    }
+    setAccounts(nextAccounts);
     // 漏斗轮动模式用本地 universe.db，无需选择数据集。
     if (screener.boards.length === 0) { setError('请至少选择一个板块（创业板 / 科创板）。'); return; }
     setSubmitting(true);
     setRunning(true);
     setError('');
+    setBatchResult(null);   // 新一轮回测：清掉上一次的多账户批次结果
     try {
-      await startJob();
+      await startJob(nextAccounts);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '回测运行失败，请稍后重试。');
       setRunning(false);
@@ -1325,7 +1374,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
 
                 <div className="flex items-start gap-2 rounded-lg border border-primary/15 bg-accent/40 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
                   <Layers3 className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                  <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、取当时第一名换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
+                  <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、按各账户设定的名次换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
                 </div>
 
                 <FormGrid>
@@ -1342,6 +1391,50 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                     <NumberInput unit="CNY" min={1} step={10000} precision={0} value={initialCash} onChange={(value) => { const parsed = Number(value); setInitialCash(Number.isFinite(parsed) ? parsed : 0); }} />
                   </Field>
                 </FormGrid>
+
+                {/* 多账户并行：1–5 个账户，各自初始资金（默认 400 万）与选股名次 */}
+                <div className="rounded-xl border border-primary/15 bg-accent/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-[12px] font-semibold">
+                      <WalletCards className="size-3.5 text-primary" />
+                      多账户并行（{accounts.length}/{MAX_ACCOUNTS}）
+                    </span>
+                    <Button variant="outline" size="sm" className="h-7" type="button"
+                      disabled={accounts.length >= MAX_ACCOUNTS}
+                      onClick={() => setAccounts([...accounts, { name: `账户${accounts.length + 1}`, initial_cash: initialCash > 0 ? initialCash : 4_000_000, pick_index: 1 }])}>
+                      <Plus className="size-3.5" />添加账户
+                    </Button>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
+                    一个作业同时跑 1–5 个账户，各自独立初始资金与选股名次；名次指重筛后候选按 Chg20D 升序排的第几个，1 = 取第一名（现行为）。
+                  </p>
+                  <div className="mt-2 grid gap-2">
+                    <div className="grid grid-cols-2 gap-2 text-[10px] text-muted-foreground sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
+                      <span>账户名称</span><span>初始资金</span><span>选股名次</span><span aria-hidden="true" />
+                    </div>
+                    {accounts.map((account, index) => (
+                      <div key={index} className="grid grid-cols-2 items-center gap-2 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
+                        <Input value={account.name} placeholder={`账户${index + 1}`} aria-label={`账户${index + 1} 名称`}
+                          onChange={(event) => setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, name: event.target.value } : item)))} />
+                        <NumberInput unit="CNY" min={1} step={100000} precision={0} value={account.initial_cash} aria-label={`账户${index + 1} 初始资金`}
+                          onChange={(value) => {
+                            const parsed = Number(value);
+                            setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, initial_cash: Number.isFinite(parsed) ? parsed : 0 } : item)));
+                          }} />
+                        <NumberInput unit="名" min={1} step={1} precision={0} value={account.pick_index} aria-label={`账户${index + 1} 选股名次`}
+                          onChange={(value) => {
+                            const parsed = Number(value);
+                            setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, pick_index: Number.isInteger(parsed) && parsed >= 1 ? parsed : 1 } : item)));
+                          }} />
+                        <Button variant="ghost" size="sm" className="h-8 px-2" type="button" disabled={accounts.length <= 1}
+                          aria-label={`删除账户${index + 1}`}
+                          onClick={() => setAccounts(accounts.filter((_, itemIndex) => itemIndex !== index))}>
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
                 <ScreenerConfigPanel value={screener} onChange={setScreener} fundamentalLockedOff />
 
@@ -1412,6 +1505,57 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                     {jobView.total_days ? <span>共 {integer(jobView.total_days)} 交易日</span> : null}
                     {jobView.error ? <span className="text-destructive">{jobView.error}</span> : null}
                   </div>
+                </div>
+              )}
+
+              {/* 多账户批次结果：每个账户一份独立报告，这里做横评并给逐账户入口 */}
+              {batchResult && (
+                <div className="mt-3 rounded-xl border bg-card p-3">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-[12px] font-semibold">
+                      <Layers3 className="size-3.5 text-primary" />
+                      批次结果 · {batchResult.accounts.length} 个账户
+                    </span>
+                    <span className="text-[10px] text-muted-foreground">每个账户一份独立报告，点「查看报告」进详情</span>
+                  </div>
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead>账户</TableHead>
+                        <TableHead className="text-right">初始资金</TableHead>
+                        <TableHead>选股名次</TableHead>
+                        <TableHead className="text-right">期末权益</TableHead>
+                        <TableHead className="text-right">总收益</TableHead>
+                        <TableHead className="text-right">年化</TableHead>
+                        <TableHead className="text-right">最大回撤</TableHead>
+                        <TableHead className="text-right">胜率</TableHead>
+                        <TableHead className="text-right">轮次</TableHead>
+                        <TableHead className="w-28 text-right">操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {batchResult.accounts.map((row) => (
+                        <TableRow key={row.id}>
+                          <TableCell className="font-medium">{row.name}</TableCell>
+                          <TableCell className="text-right font-mono text-[12px]">{money(row.initial_cash, 0)}</TableCell>
+                          <TableCell><Badge tone="indigo">第 {row.pick_index} 名</Badge></TableCell>
+                          <TableCell className="text-right font-mono text-[12px]">{row.final_equity != null ? money(row.final_equity, 0) : '—'}</TableCell>
+                          <TableCell className={cn('text-right font-mono text-[12px]', row.total_return != null && (row.total_return >= 0 ? 'text-destructive' : 'text-success'))}>
+                            {row.total_return != null ? signedPercent(row.total_return) : '—'}
+                          </TableCell>
+                          <TableCell className={cn('text-right font-mono text-[12px]', row.annualized_return != null && (row.annualized_return >= 0 ? 'text-destructive' : 'text-success'))}>
+                            {row.annualized_return != null ? signedPercent(row.annualized_return) : '—'}
+                          </TableCell>
+                          <TableCell className="text-right font-mono text-[12px]">{row.max_drawdown != null ? percent(row.max_drawdown) : '—'}</TableCell>
+                          <TableCell className="text-right font-mono text-[12px]">{row.win_rate != null ? percent(row.win_rate) : '—'}</TableCell>
+                          <TableCell className="text-right font-mono text-[12px]">{row.total_rounds != null ? integer(row.total_rounds) : '—'}</TableCell>
+                          <TableCell className="text-right">
+                            <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => void loadReport(row.id)}>查看报告</Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
                 </div>
               )}
             </form>
@@ -1835,7 +1979,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                                     <div><span className="text-[11px] text-muted-foreground">{item.reason === 'gate_closed' ? 'L0 关门' : '无候选'}</span><small className="mt-0.5 block text-[10px] text-muted-foreground">{trailWaitReason(item)}</small></div>
                                   ) : item.symbol ? (
                                     <div className="max-w-[13rem]">
-                                      <div className="flex items-baseline gap-1"><strong className="font-mono text-[12px]" title={item.symbol}>{displaySymbol(item.symbol)}</strong><span className="truncate text-[11px] text-muted-foreground" title={item.name || ''}>{item.name || '—'}</span></div>
+                                      <div className="flex items-baseline gap-1"><strong className="font-mono text-[12px]" title={item.symbol}>{displaySymbol(item.symbol)}</strong><span className="truncate text-[11px] text-muted-foreground" title={item.name || ''}>{item.name || '—'}</span>{item.pick_rank != null ? <Badge tone={item.pick_rank === 1 ? 'green' : 'indigo'}>第 {item.pick_rank} 名</Badge> : null}</div>
                                       <small className="mt-0.5 block text-[10px] text-muted-foreground">{item.board || '—'}{item.chg20d_at_select != null ? <b className={cn('ml-1 font-mono', item.chg20d_at_select >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(item.chg20d_at_select)}</b> : null}</small>
                                     </div>
                                   ) : <span className="text-[11px] text-muted-foreground">空仓等待</span>}
@@ -1894,10 +2038,10 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                                       )}
                                       {!isSpan && candidates.length > 0 && (
                                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                                          <small className="text-muted-foreground">候选前三：</small>
-                                          {candidates.map((candidate) => (
-                                            <span key={candidate.code} className="rounded-md border bg-card px-2 py-0.5 text-[10px]">
-                                              <strong className="font-mono">{displaySymbol(candidate.code)}</strong> {candidate.name}
+                                          <small className="text-muted-foreground">候选列表（按 Chg20D 升序）：</small>
+                                          {candidates.map((candidate, candidateIndex) => (
+                                            <span key={candidate.code} className={cn('rounded-md border bg-card px-2 py-0.5 text-[10px]', item.pick_rank === candidateIndex + 1 && 'border-primary/40 bg-primary/10')}>
+                                              <small className={cn('mr-1 font-mono', item.pick_rank === candidateIndex + 1 ? 'text-primary' : 'text-muted-foreground')}>第 {candidateIndex + 1} 名</small><strong className="font-mono">{displaySymbol(candidate.code)}</strong> {candidate.name}{item.pick_rank === candidateIndex + 1 ? <small className="ml-1 text-primary">已选中</small> : null}
                                               <span className={cn('ml-1 font-mono', candidate.chg20d >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(candidate.chg20d)}</span>
                                             </span>
                                           ))}

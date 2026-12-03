@@ -1,10 +1,13 @@
 """回测后台任务管理器：串行队列 + 断点续传 + 可取消 + 进度可见。
 
 设计约束（对齐 AGENTS.md 与用户决策）：
-- **单工作线程串行、不排队**：同一时刻只允许一个回测运行；运行期间新提交直接拒绝
+- **单作业串行、不排队**：同一时刻只允许一个回测作业运行；运行期间新提交直接拒绝
   （返回「已有回测正在运行」提示），不进入等待队列。
-- **断点续传**：每个交易日边界把账户/策略/引擎状态写检查点；被中断（取消、进程重启、
-  发布新版本重建容器）后可从检查点接着跑，结果与一次性跑完逐字段一致。
+- **一个作业可驱动 1–5 个账户引擎并行**：多账户回测里每个账户是独立引擎（各自初始资金 /
+  选股名次），在同一作业内用线程池并发跑，逐账户产出独立报告。
+- **断点续传**：每个交易日边界把账户/策略/引擎状态写检查点；多账户时把 N 份状态打包成
+  ``engine_state = {"_multi": True, "states": [...]}``（复用 engine_state 列，不改表结构）。
+  被中断（取消、进程重启、发布新版本重建容器）后可从检查点接着跑，结果与一次性跑完逐字段一致。
 - **不碰撮合语义**：本模块只做任务调度与状态落盘，撮合/决策全部在 backtest.py 引擎内。
 """
 
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from .domain import utc_now
@@ -24,20 +28,60 @@ class BacktestBusyError(RuntimeError):
 
 
 class Execution:
-    """builder 的返回值：引擎 + 完成回调（落最终报告 / 瘦身换票轨迹）。"""
+    """builder 的返回值：引擎列表 + 完成回调（逐账户落报告 / 汇总批次摘要）。
 
-    def __init__(self, engine: Any, on_complete: Callable[[dict[str, Any]], Any]) -> None:
-        self.engine = engine
+    - 单账户：``engines`` 长度 1，``on_complete`` 收到 1 份报告（沿用旧行为，作业 id 即报告 id）。
+    - 多账户：``engines`` 长度 N，``on_complete`` 收到 N 份报告，由调用方逐份打标并保存。
+    """
+
+    def __init__(self, engines: list[Any] | Any,
+                 on_complete: Callable[[list[dict[str, Any]]], Any]) -> None:
+        # 兼容旧调用点（传单引擎实例）：统一成列表。
+        self.engines: list[Any] = list(engines) if isinstance(engines, list) else [engines]
         self.on_complete = on_complete
+
+    @property
+    def engine(self) -> Any:
+        """首个引擎：单账户路径与旧调用点的兼容入口。"""
+        return self.engines[0] if self.engines else None
+
+
+def is_multi_state(state: dict[str, Any] | None) -> bool:
+    """判断引擎状态是否为多账户打包格式（``{"_multi": True, "states": [...]}``）。"""
+    return isinstance(state, dict) and bool(state.get("_multi"))
+
+
+def multi_states(state: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+    """取出多账户打包状态里的逐引擎状态列表。"""
+    if not is_multi_state(state):
+        return None
+    return list(state.get("states") or [])
+
+
+def _engine_on_progress(index: int,
+                        on_progress: Callable[[int, int, int, str, dict[str, Any]], None]
+                        ) -> Callable[[int, int, str, dict[str, Any]], None]:
+    """把引擎侧的 4 参 on_progress 适配成作业侧 5 参（前置 engine_index）。
+
+    引擎的钩子契约保持 (done, total, cursor_date, engine_state) 不变；多账户时
+    作业层据 engine_index 给各账户分槽存状态，避免并发回调互相覆盖。
+    """
+
+    def adapted(done: int, total: int, cursor_date: str,
+                engine_state: dict[str, Any]) -> None:
+        on_progress(index, done, total, cursor_date, engine_state)
+
+    return adapted
 
 
 class BacktestJobManager:
     """管理回测后台任务的生命周期。
 
     builder(params, hooks, resume_state, checkpoint) -> Execution：
-      由 main.py 注入的数据依赖工厂，按 params 重建引擎；hooks 透传给引擎；
-      resume_state/checkpoint 非空时把引擎账户/策略恢复到检查点。
-      返回 Execution(engine, on_complete)，on_complete(report) 落最终报告并返回 API 响应。
+      由 main.py 注入的数据依赖工厂，按 params 重建 1–N 个账户引擎；hooks 透传给引擎
+      （多账户时由 builder 给每个引擎包一层，把 engine_index 前置进 on_progress）；
+      resume_state/checkpoint 非空时把各引擎的账户/策略恢复到检查点。
+      返回 Execution(engines, on_complete)，on_complete(reports) 逐份落报告并汇总批次摘要。
     """
 
     def __init__(self, storage: Any, builder: Callable[..., Execution]) -> None:
@@ -63,7 +107,9 @@ class BacktestJobManager:
         return {
             "id": job["id"], "name": job["name"], "status": job["status"],
             "progress": job["progress"], "cursor_date": job["cursor_date"],
-            "total_days": job["total_days"], "error": job["error"],
+            "total_days": job.get("total_days"), "error": job["error"],
+            # 批次结果摘要（多账户作业的逐账户报告 id + 指标）；单账户作业为 None。
+            "result": job.get("result"),
             "created_at": job["created_at"], "updated_at": job["updated_at"],
         }
 
@@ -174,23 +220,47 @@ class BacktestJobManager:
         self._cancel_event.clear()
         # 可变容器：progress 回调在 builder 构造引擎之后才可能触发（引擎 run 时才回调），
         # 这里用 holder 让闭包在触发时读到已构造好的引擎，避免引用未赋值的局部变量。
-        holder: dict[str, Any] = {}
+        # 多账户：states / progress / cursors 按 engine_index 分槽，各账户引擎并发回调互不覆盖。
+        holder: dict[str, Any] = {"engines": [], "states": {}, "progress": {}, "cursors": {}}
 
-        def on_progress(done: int, total: int, cursor_date: str, engine_state: dict[str, Any]) -> None:
+        def on_progress(engine_index: int, done: int, total: int,
+                       cursor_date: str, engine_state: dict[str, Any]) -> None:
             # 引擎交易日边界同步回调；读取账户/策略快照一并落检查点 + 更新进度。
             with self._lock:
                 job = self._storage.get_job(job_id)
                 if not job or job["status"] != "RUNNING":
                     return
-                progress = round(100.0 * done / total, 2) if total else 0.0
-                self._storage.update_job(job_id, progress=progress, cursor_date=cursor_date,
-                                         cursor_index=engine_state.get("cursor_index"), total_days=total)
-                engine = holder.get("engine")
+                engines = holder["engines"]
+                engine = engines[engine_index] if 0 <= engine_index < len(engines) else None
                 account_state = engine.account.snapshot_state() if engine is not None else {}
                 strategy_state = engine.strategy.state_dict() if engine is not None else {}
+                holder["states"][engine_index] = {
+                    "account_state": account_state,
+                    "strategy_state": strategy_state,
+                    "engine_state": engine_state,
+                }
+                holder["progress"][engine_index] = (done, total)
+                holder["cursors"][engine_index] = cursor_date
+                progress = self._aggregate_progress(holder, done, total)
+                self._storage.update_job(job_id, progress=progress,
+                                         cursor_date=self._aggregate_cursor_date(holder, cursor_date),
+                                         cursor_index=engine_state.get("cursor_index"),
+                                         total_days=total)
+                # 多账户：所有引擎都至少报过一次进度才落检查点，否则缺槽位无法续跑
+                # （作业刚起就被打断时宁可整作业重跑，也不写半份状态）。
+                if len(engines) > 1 and len(holder["states"]) < len(engines):
+                    return
+                if len(engines) > 1:
+                    # 多账户：逐引擎状态打包进 engine_state 列，行级 account/strategy/cursor
+                    # 一律留空，续跑按槽位恢复——否则会被读成「某一个账户」的局部状态。
+                    row_account_state, row_strategy_state, row_cursor_index = {}, {}, None
+                else:
+                    row_account_state, row_strategy_state = account_state, strategy_state
+                    row_cursor_index = engine_state.get("cursor_index")
                 self._storage.save_checkpoint(
-                    job_id, cursor_date, engine_state.get("cursor_index"),
-                    account_state, strategy_state, engine_state,
+                    job_id, self._aggregate_cursor_date(holder, cursor_date),
+                    row_cursor_index, row_account_state, row_strategy_state,
+                    self._checkpoint_engine_state(holder, len(engines)),
                 )
 
         def should_cancel() -> bool:
@@ -203,17 +273,38 @@ class BacktestJobManager:
                     {"on_progress": on_progress, "should_cancel": should_cancel},
                     resume_state, checkpoint,
                 )
-                holder["engine"] = execution.engine
-                self._restore_from_checkpoint(execution.engine, checkpoint)
-                report = execution.engine.run(resume_state=resume_state)
-                if report.get("status") == "CANCELLED":
+                engines = list(execution.engines)
+                holder["engines"] = engines
+                # 引擎侧钩子在这里统一接线（引擎自身的钩子契约仍是 4 参）：
+                # 多账户时给每个引擎包上 engine_index，作业层据此分槽落检查点。
+                for index, engine in enumerate(engines):
+                    engine.hooks = {
+                        "on_progress": _engine_on_progress(index, on_progress),
+                        "should_cancel": should_cancel,
+                    }
+                resume_slots = multi_states(resume_state)
+                if len(engines) > 1:
+                    # 多账户作业：逐引擎还原账户/策略状态，然后并发跑 N 个引擎。
+                    # 报告不共用 job_id（job_id 不是报告 id），逐份打标后由 on_complete 落库。
+                    self._restore_multi_from_checkpoint(engines, resume_slots)
+                    reports = self._run_engines(engines, resume_slots)
+                else:
+                    engine = engines[0] if engines else None
+                    self._restore_from_checkpoint(engine, checkpoint)
+                    reports = [engine.run(resume_state=resume_state)] if engine else []
+                if any(report.get("status") == "CANCELLED" for report in reports):
                     self._storage.update_job(job_id, status="CANCELLED",
                                              error="已按请求在交易日边界停止，可从检查点续传。")
                 else:
-                    # job_id 即报告 id：前端完成后据 job_id 取完整报告（GET /api/backtests/{id}）。
-                    report["id"] = job_id
-                    execution.on_complete(report)
-                    self._storage.update_job(job_id, status="COMPLETED", progress=100.0)
+                    # 单账户：job_id 即报告 id，前端完成后据 job_id 取完整报告
+                    # （GET /api/backtests/{id}）。多账户：逐份打标保存，批次摘要落作业行。
+                    if len(engines) <= 1 and reports:
+                        reports[0]["id"] = job_id
+                    summary = execution.on_complete(reports)
+                    self._storage.update_job(
+                        job_id, status="COMPLETED", progress=100.0,
+                        result=summary if isinstance(summary, dict) else None,
+                    )
                     self._storage.delete_checkpoint(job_id)
             except Exception as cause:  # noqa: BLE001 任务线程兜底，错误落库供前端展示
                 self._storage.update_job(job_id, status="FAILED", error=str(cause))
@@ -227,6 +318,65 @@ class BacktestJobManager:
         thread.start()
 
     @staticmethod
+    def _aggregate_progress(holder: dict[str, Any], done: int, total: int) -> float:
+        """进度 = 各账户进度的平均（同一条时间线，口径一致），且单调不回退。"""
+        pairs = [(d, t) for _, (d, t) in holder["progress"].items() if t]
+        ratios = [d / t for d, t in pairs] or [0.0]
+        progress = round(100.0 * (sum(ratios) / len(ratios)), 2)
+        progress = max(progress, float(holder.get("last_progress") or 0.0))
+        holder["last_progress"] = progress
+        return progress
+
+    @staticmethod
+    def _aggregate_cursor_date(holder: dict[str, Any], cursor_date: str | None) -> str | None:
+        """作业级游标取各账户最小值（最慢的那个），与 checkpoint 的恢复口径一致。"""
+        dates = [date for date in holder["cursors"].values() if date]
+        return min(dates) if dates else cursor_date
+
+    @staticmethod
+    def _checkpoint_engine_state(holder: dict[str, Any], count: int) -> dict[str, Any]:
+        """把 N 个引擎的状态打包进检查点的 engine_state 列（单账户沿用旧格式）。"""
+        states = holder["states"]
+        if count <= 1:
+            return (states.get(0) or {}).get("engine_state") or {}
+        return {
+            "_multi": True,
+            "states": [
+                states.get(index) or {"account_state": {}, "strategy_state": {}, "engine_state": {}}
+                for index in range(count)
+            ],
+        }
+
+    def _run_engines(self, engines: list[Any],
+                     multi_states: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """并发跑 N 个账户引擎并收集各自报告。
+
+        每个引擎都挂了同一个 ``should_cancel``（``_cancel_event``），取消时全部在交易日
+        边界停止；某个引擎抛错直接向上抛，由 worker 兜底把作业置 FAILED（可续传）。
+        """
+        reports: list[dict[str, Any] | None] = [None] * len(engines)
+
+        def _one(index: int) -> dict[str, Any]:
+            slot = (
+                multi_states[index]
+                if multi_states and index < len(multi_states) else None
+            )
+            return engines[index].run(resume_state=(slot or {}).get("engine_state") or None)
+
+        with ThreadPoolExecutor(max_workers=max(1, len(engines)),
+                                thread_name_prefix="backtest-engine") as pool:
+            futures = [pool.submit(_one, index) for index in range(len(engines))]
+            errors: list[BaseException] = []
+            for index, future in enumerate(futures):
+                try:
+                    reports[index] = future.result()
+                except Exception as cause:  # noqa: BLE001 透传给 worker 兜底
+                    errors.append(cause)
+        if errors:
+            raise errors[0]
+        return [report or {} for report in reports]
+
+    @staticmethod
     def _restore_from_checkpoint(engine: Any, checkpoint: dict[str, Any] | None) -> None:
         if not checkpoint:
             return
@@ -236,3 +386,24 @@ class BacktestJobManager:
             engine.account.restore_state(account_state)
         if strategy_state and hasattr(engine, "strategy"):
             engine.strategy.load_state(strategy_state)
+
+    @staticmethod
+    def _restore_multi_from_checkpoint(engines: list[Any],
+                                       states: list[dict[str, Any]] | None) -> None:
+        """多账户检查点恢复：逐引擎还原账户/策略状态。
+
+        引擎自身状态（游标 / 净值曲线 / 轨迹…）由 ``run(resume_state=...)`` 传入，
+        这里只补账户与策略两份。
+        """
+        if not states:
+            return
+        for index, engine in enumerate(engines):
+            slot = states[index] if index < len(states) else None
+            if not slot:
+                continue
+            account_state = slot.get("account_state") or {}
+            strategy_state = slot.get("strategy_state") or {}
+            if account_state and hasattr(engine, "account"):
+                engine.account.restore_state(account_state)
+            if strategy_state and hasattr(engine, "strategy"):
+                engine.strategy.load_state(strategy_state)
