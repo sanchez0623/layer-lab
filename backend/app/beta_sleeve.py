@@ -35,12 +35,14 @@ def index_closes(bars: Sequence[Bar]) -> list[float]:
 
 def entry_allowed(
     index_bars: Sequence[Bar], entry_ma_days: int, exit_ma_days: int | None = None,
-    *, max_deviation: float = 0.0,
+    *, max_deviation: float = 0.0, require_exit_ma: bool = True,
 ) -> bool:
     """入场：指数收盘站上 N 日均线（趋势向上才吃 beta）。
 
-    同时要求站上出场均线：否则「刚因跌破 20 日线清仓、次日又因仍在 60 日线上方买回」
-    会在 T+1 限制下反复空转（买了当天卖不掉，只能白扛一天）。
+    ``require_exit_ma``（默认开）：额外要求同时站上出场均线，否则「刚因跌破 20 日线清仓、
+    次日又因仍在 60 日线上方买回」会在 T+1 限制下反复空转（买了当天卖不掉，只能白扛一天）。
+    关闭时入场只看入场均线（+ 不追高 / 冷却），不被出场均线额外卡住——V 型反弹可更早入场，
+    代价是均线粘合期的隔日翻多磨损重新放开。
 
     ``max_deviation``：不追高保护（0~1 小数，0 表示关闭）。指数收盘高于入场均线的
     幅度超过该比例时不建仓——避免在「反弹确认」的末段追买。回测复盘显示，偏离
@@ -53,7 +55,7 @@ def entry_allowed(
     if max_deviation and max_deviation > 0:
         if closes[-1] > average * (1 + float(max_deviation)):
             return False
-    if exit_ma_days:
+    if require_exit_ma and exit_ma_days:
         exit_average = sma(closes, exit_ma_days)
         if exit_average is None or closes[-1] <= exit_average:
             return False

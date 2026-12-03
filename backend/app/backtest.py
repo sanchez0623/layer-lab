@@ -1096,6 +1096,7 @@ class FunnelRotationBacktest:
             index_bars, self.config.etf_entry_ma_days,
             self.config.etf_exit_ma_days,
             max_deviation=self.config.etf_entry_max_deviation,
+            require_exit_ma=self.config.etf_entry_require_exit_ma,
         ):
             return
         if etf_bar is None or etf_bar.close <= 0:

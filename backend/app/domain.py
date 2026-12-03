@@ -301,6 +301,15 @@ class StrategyConfig:
     # 超过则本次不建仓，等回踩到均线附近再确认；0 表示关闭（旧行为）。
     # 依据：回测复盘里偏离 MA60 >8% 的追高入场几乎全是亏损单。
     etf_entry_max_deviation: float = 0.0
+    # 入场是否额外要求「同时站上出场均线」（etf_exit_ma_days）。
+    # True（默认）= 除站上 etf_entry_ma_days 外，还须站上 etf_exit_ma_days 才建仓。
+    #   目的：堵「刚跌破出场均线清仓、次日因仍在入场均线上方又立刻买回」的 T+1 隔日空转。
+    #   代价：V 型反弹时入场系统性变晚（指数常先收复入场均线上方、出场均线还压在上方）。
+    # False = 入场只看 etf_entry_ma_days（+ 不追高/冷却），不被出场均线额外卡住。
+    # 显式开关而非隐式耦合 etf_exit_ma_days：让「入场要不要看出场均线」可单独关，
+    # 避免 etf_exit_ma_days 一个参数同时背「何时走」「何时能进」两个职责。
+    # 回测与模拟盘共用本开关（架构原则 1），随账户/回测快照生效（架构原则 3）。
+    etf_entry_require_exit_ma: bool = True
     # 再入场冷却：ETF 清仓后至少 N 个交易日内不再建仓（0 表示关闭）。
     # 目的：抑制指数在均线附近来回摆动导致的连续「买-卖-买」磨损。
     etf_reentry_cooldown_days: int = 0

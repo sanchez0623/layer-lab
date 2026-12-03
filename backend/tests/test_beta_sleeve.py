@@ -42,6 +42,24 @@ def test_entry_refuses_below_exit_ma():
     assert entry_allowed(bars, 3, 5) is False
 
 
+def test_entry_require_exit_ma_toggle():
+    """新增开关 etf_entry_require_exit_ma：默认开（=旧行为），显式关掉则入场不被出场均线卡住。
+
+    场景构造（复用 test_entry_refuses_below_exit_ma 的数据）：收盘 12 站上入场均线(3 日=10.67)、
+    但压在出场均线(5 日=12.4)下方 → 默认档拒绝（防 T+1 隔日空转），关闭档放行；
+    两均线均在收盘下方时开关两档一致放行。
+    """
+    blocked = _bars([20, 20, 10, 10, 10, 12])
+    assert entry_allowed(blocked, 3, 5) is False                          # 默认开 → 拒
+    assert entry_allowed(blocked, 3, 5, require_exit_ma=False) is True    # 关 → 放行
+    # 两均线都在下方：开关开/关一致放行
+    both_above = _bars([10, 10, 10, 10, 20])
+    assert entry_allowed(both_above, 3, 5) is True                       # 默认开
+    assert entry_allowed(both_above, 3, 5, require_exit_ma=False) is True  # 关
+    # 关闭开关且未传出场均线：与纯入场均线判定一致
+    assert entry_allowed(_bars([10, 11, 12, 13, 14]), 5, require_exit_ma=False) is True
+
+
 def test_entry_max_deviation_blocks_chasing():
     """不追高：指数偏离入场均线超过阈值时不建仓；0 = 关闭（保持旧行为）。"""
     # 前 9 根 10、最后一根 20：均线 11，偏离 +81.8%

@@ -303,6 +303,8 @@ class AccountConfigRequest(BaseModel):
     etf_reentry_cooldown_days: int | None = Field(default=None, ge=0, le=60)
     # beta 腿是否与个股并存（True=同持，额度按可用现金封顶；False=互斥换股）。
     etf_beta_coexist: bool | None = None
+    # 入场是否额外要求「同时站上出场均线」（默认 True=要，防 T+1 隔日空转；False=只看入场均线）。
+    etf_entry_require_exit_ma: bool | None = None
     # 盈利提现：把已落袋盈利从账户现金中取出（模拟真实提现，减少可买资金与权益）。
     # mode: none=关闭 / monthly=每月提现 / per_trade=每笔提现；method: ratio=按盈利比例 / fixed=按固定金额。
     withdraw_mode: Literal["none", "monthly", "per_trade"] | None = None
@@ -745,7 +747,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.8.4",
+        version="3.8.5",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1455,6 +1457,7 @@ def create_app() -> FastAPI:
         if not entry_allowed(
             series, config.etf_entry_ma_days, config.etf_exit_ma_days,
             max_deviation=config.etf_entry_max_deviation,
+            require_exit_ma=config.etf_entry_require_exit_ma,
         ):
             return
         rules = rules_for(bar.symbol)

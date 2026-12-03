@@ -1168,6 +1168,22 @@ export default function PaperPage() {
     }
   };
 
+  const toggleEtfRequireExitMa = async (require: boolean) => {
+    if (!account) return;
+    setSavingEtf(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { etf_entry_require_exit_ma: require });
+      setAccount(next);
+      toast.success(require
+        ? 'ETF 入场须同时站上出场均线：防「刚清仓次日又买回」的隔日空转，V 型反弹入场会更晚。'
+        : 'ETF 入场只看入场均线：不再被出场均线额外卡住，V 型反弹可更早入场。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'ETF 入场门槛切换失败。');
+    } finally {
+      setSavingEtf(false);
+    }
+  };
+
   const saveEtfConfig = async () => {
     if (!account) return;
     const patch: Record<string, unknown> = {};
@@ -1729,6 +1745,9 @@ export default function PaperPage() {
             <Panel className="mb-3" title="指数 beta 腿（创业板 ETF）" description={`个股空仓期间用 ${etfSymbol} 承接 beta：指数收盘站上 ${etfEntryMa} 日线买入，跌破 ${etfExitMa} 日线或 ETF 较成本回撤 ${number(etfStop * 100, 1)}% 卖出；${etfCoexist ? '与个股并存：选到个股不清仓，共用现金。' : '一旦选出个股并建仓，ETF 卖出换股。'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{etfEnabled ? '空仓期持有 ETF' : '空仓期纯现金'}</span><Switch checked={etfEnabled} onCheckedChange={(checked) => void toggleEtfBeta(checked)} disabled={savingEtf} /></div>}>
               {etfEnabled && (
                 <SwitchRow className="mb-2" label="与个股并存（不互斥）" description="选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} />
+              )}
+              {etfEnabled && (
+                <SwitchRow className="mb-2" label="入场须同时站上出场均线" description="开启（默认）：除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转，但 V 型反弹入场更晚。关闭：只看入场均线（仍受不追高/冷却约束）" checked={account?.config?.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => void toggleEtfRequireExitMa(checked)} disabled={savingEtf || !etfEnabled} />
               )}
               <FormGrid>
                 <Field label="ETF 代码" hint={`当前 ${etfSymbol}`}><SelectField value={etfSymbolInput || etfSymbol} onValueChange={setEtfSymbolInput} disabled={savingEtf || !etfEnabled} options={[{ value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' }, { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' }, { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' }]} ariaLabel="ETF 代码" /></Field>
