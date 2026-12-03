@@ -4,7 +4,7 @@ import pytest
 
 from app.broker import BrokerAccount
 from app.domain import Bar, Fill, OrderRequest, StrategyConfig
-from app.strategy import LayeredTStrategy
+from app.strategy import ADD_SIGNAL_A3, LayeredTStrategy, a3_label
 
 
 def daily(day: int, close: float, low: float | None = None, volume: float = 1_000) -> Bar:
@@ -59,7 +59,7 @@ def test_oversold_a3_is_t_plus_one_without_lookahead():
     history.append(daily(6, 9.5, low=9.1, volume=100))
     requests = strategy.on_daily(history, [], account, 6, False)
     assert len(requests) == 1
-    assert requests[0].reason == "浮亏超跌A3"
+    assert requests[0].reason.startswith(ADD_SIGNAL_A3)
     assert requests[0].execution_mode == "NEXT_OPEN"
     expected_quantity = int(200_000 / 9.5 / 100) * 100
     assert requests[0].quantity == expected_quantity
@@ -315,7 +315,7 @@ def test_a3_relaxed_volume_and_no_new_low():
         volume = 1000 if i < 6 else 700  # 最后一根缩量（< 5日均量×0.8）
         history.append(daily(i, close, low=close * 0.99, volume=volume))
     # 放宽后应触发 A3
-    assert strategy._add_signal(history, account) == "浮亏超跌A3"
+    assert strategy._add_signal(history, account).startswith(ADD_SIGNAL_A3)
 
     # 严格配置（旧默认 0.5 + 要求破新低）：同样数据不应触发
     strict = LayeredTStrategy(StrategyConfig(
@@ -394,7 +394,7 @@ def test_tiered_a3_add_strict_levels():
     strat1 = LayeredTStrategy(StrategyConfig(slippage_bps=0, volume_participation=1.0))
     strat1.last_add_price = 10.0
     strat1.last_add_session = 0
-    assert strat1._add_signal(history, acct1) == "浮亏超跌A3"
+    assert strat1._add_signal(history, acct1).startswith(ADD_SIGNAL_A3)
 
     # 档4（sequence_index=12）：缩量 900 ≥ 均量×0.8=800 → 不触发
     acct4 = funded_account()
@@ -536,9 +536,9 @@ def test_tiered_a3_spec_progression():
         strat.had_new_low = had_new_low
         return strat._add_signal(history, acct)
 
-    # 场景A（默认）：档1/2/3 触发，档4 被缩量比例线挡住
-    for sequence_index, expected in ((0, "浮亏超跌A3"), (4, "浮亏超跌A3"),
-                                     (8, "浮亏超跌A3"), (12, "")):
+    # 场景A（默认）：档1/2/3 触发，档4 被缩量比例线挡住；reason 带档位后缀
+    for sequence_index, expected in ((0, a3_label(0)), (4, a3_label(1)),
+                                     (8, a3_label(2)), (12, "")):
         assert signal_for(sequence_index, require_new_low=False,
                          had_new_low=False) == expected, (
             f"默认配置 sequence_index={sequence_index} 应为 {expected!r}"
@@ -546,7 +546,7 @@ def test_tiered_a3_spec_progression():
 
     # 场景B：要求破新低时，档3 无新低记录不触发；显式置位后触发；档4 仍被比例线挡住
     assert signal_for(8, require_new_low=True, had_new_low=False) == ""
-    assert signal_for(8, require_new_low=True, had_new_low=True) == "浮亏超跌A3"
+    assert signal_for(8, require_new_low=True, had_new_low=True) == a3_label(2)
     assert signal_for(12, require_new_low=True, had_new_low=True) == ""
 
 

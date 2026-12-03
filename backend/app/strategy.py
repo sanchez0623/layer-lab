@@ -180,6 +180,23 @@ def _coerce(kind: str, raw: object, default: object) -> object:
     return default
 
 
+# 加仓信号 reason 的单一真相源。既作 _add_signal 返回值，也作下单 reason / 落库 /
+# 前端与飞书展示文案。控制流不得用这些字符串做 == 比对（如需区分信号类型，扩成
+# 枚举/常量身份再映射 label，见 docs/agents/domain-trading.md「加仓」）。
+ADD_SIGNAL_RIGHT_DRAWDOWN = "浮盈右侧回撤5%"
+ADD_SIGNAL_A3 = "浮亏超跌A3"
+
+
+def a3_label(tier: int) -> str:
+    """A3 浮亏加仓的展示 reason，带档位（tier 0-based → 档1~档4）。
+
+    档位「先松后紧」是 A3 的核心可观测信息，拼进 reason 让成交明细 / 飞书 / 回测
+    报告能直接看出是哪一档触发（档1 最松 → 档4 最严）。浮盈右侧回撤不受档位约束，
+    故不带档位后缀。tier 越界时收敛到档4，不抛错。
+    """
+    return f"{ADD_SIGNAL_A3}_档{min(max(tier, 0), 3) + 1}"
+
+
 def ensure_round_state(
     strategy: "LayeredTStrategy", account: "BrokerAccount", daily_history: list[Bar] | None,
 ) -> str:
@@ -875,7 +892,7 @@ class LayeredTStrategy(Strategy):
                 bar.close <= recent_high * (1 - self.config.right_drawdown)
                 and bar.low >= prior_three_low
             ):
-                return "浮盈右侧回撤5%"
+                return ADD_SIGNAL_RIGHT_DRAWDOWN
         elif price_return < 0 and len(history) >= 6:
             had_low_before = self.had_new_low
             previous_three_low = min(item.low for item in history[-4:-1])
@@ -907,7 +924,7 @@ class LayeredTStrategy(Strategy):
             if bar.low < self.last_add_price and bar.low < previous_three_low:
                 self.had_new_low = True
             if a3:
-                return "浮亏超跌A3"
+                return a3_label(tier)
         return ""
 
     @staticmethod
