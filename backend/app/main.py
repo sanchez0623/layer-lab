@@ -22,7 +22,8 @@ from .backtest import (
     decompose_round_pnl, monthly_breakdown,
     performance_metrics, repo_rate_for_date, run_funnel_backtest,
 )
-from .backtest_jobs import BacktestBusyError, BacktestJobManager, Execution
+from .backtest_jobs import BacktestBusyError, BacktestJobManager, Execution, multi_states
+from .backtest_process import build_funnel_engine, process_workers
 from .beta_sleeve import entry_allowed, exit_reason, reentry_cooldown_ready, target_quantity
 from .broker import BrokerAccount
 from .calendar_api import FuyaoCalendar
@@ -766,7 +767,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.9.1",
+        version="3.10.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -819,18 +820,36 @@ def create_app() -> FastAPI:
         accounts = params.get("accounts") or [
             {"name": name, "initial_cash": params["initial_cash"], "pick_index": 1}
         ]
-        # 多账户共享按日选股缓存：同一交易日 L0→L4 只算一次，各账户仅按名次取票。
+        # 各账户统一注入作业级日期区间；多账户共享按日选股缓存（同交易日 L0→L4 只算一次）。
+        account_specs = [
+            {**account, "start_date": params.get("start_date"), "end_date": params.get("end_date")}
+            for account in accounts
+        ]
+        # 进程级并行开关：默认关闭（服务器无资源，走线程路径）。仅当数据源为 quan
+        # parquet 只读源时启用——UniverseStore 是 sqlite + WAL，多子进程同时初始化会
+        # 在 Windows 上锁死（DDL 跨进程争锁），而 quan 主链路是 parquet 只读，无此问题。
+        process_specs: list[dict] = []
+        if process_workers(len(account_specs)) > 0 and getattr(service.store, "provider", "") == "quan_parquet":
+            resume_slots = multi_states(resume_state)
+            process_specs = [
+                {
+                    "data_dir": str(application.state.data_dir),
+                    "config": config, "screener": screener,
+                    "account": spec,
+                    "resume_slot": (
+                        resume_slots[index]
+                        if resume_slots and index < len(resume_slots) else None
+                    ),
+                }
+                for index, spec in enumerate(account_specs)
+            ]
         screen_cache = ScreenCache()
         engines = [
-            FunnelRotationBacktest(
-                store=service.store, market=application.state.market_service,
-                screener_config=screener, initial_cash=account["initial_cash"],
-                config=config, start_date=params.get("start_date"), end_date=params.get("end_date"),
-                name=account["name"], quan=getattr(application.state, "quan_store", None),
-                pick_index=int(account.get("pick_index") or 1),
-                screen_cache=screen_cache,
+            build_funnel_engine(
+                service.store, application.state.market_service, screener, config,
+                spec, getattr(application.state, "quan_store", None), screen_cache,
             )
-            for account in accounts
+            for spec in account_specs
         ]
 
         def _store_report(report, index, account):
@@ -872,7 +891,7 @@ def create_app() -> FastAPI:
                 ],
             }
 
-        return Execution(engines, on_complete)
+        return Execution(engines, on_complete, process_specs=process_specs)
 
     backtest_jobs = BacktestJobManager(storage, build_backtest_execution)
     application.state.backtest_jobs = backtest_jobs
