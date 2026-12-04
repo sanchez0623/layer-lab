@@ -35,15 +35,26 @@ class Execution:
     """
 
     def __init__(self, engines: list[Any] | Any,
-                 on_complete: Callable[[list[dict[str, Any]]], Any]) -> None:
+                 on_complete: Callable[[list[dict[str, Any]]], Any],
+                 process_specs: list[dict[str, Any]] | None = None,
+                 runner: Callable[..., None] | None = None) -> None:
         # 兼容旧调用点（传单引擎实例）：统一成列表。
         self.engines: list[Any] = list(engines) if isinstance(engines, list) else [engines]
         self.on_complete = on_complete
+        # 进程级并行规格：非空时每个元素 = 一个账户的子进程 spec（引擎在子进程内重建）。
+        self.process_specs: list[dict[str, Any]] = list(process_specs or [])
+        # 子进程入口；None → 默认 run_engine_child（测试可注入替身，脱离真实引擎）。
+        self.runner = runner
 
     @property
     def engine(self) -> Any:
         """首个引擎：单账户路径与旧调用点的兼容入口。"""
         return self.engines[0] if self.engines else None
+
+    @property
+    def is_process(self) -> bool:
+        """是否走进程级并行（账户数 > 1 且开关开启）。"""
+        return bool(self.process_specs)
 
 
 def is_multi_state(state: dict[str, Any] | None) -> bool:
@@ -224,16 +235,24 @@ class BacktestJobManager:
         holder: dict[str, Any] = {"engines": [], "states": {}, "progress": {}, "cursors": {}}
 
         def on_progress(engine_index: int, done: int, total: int,
-                       cursor_date: str, engine_state: dict[str, Any]) -> None:
+                        cursor_date: str, engine_state: dict[str, Any],
+                        account_state: dict[str, Any] | None = None,
+                        strategy_state: dict[str, Any] | None = None) -> None:
             # 引擎交易日边界同步回调；读取账户/策略快照一并落检查点 + 更新进度。
+            # 线程路径：引擎在 holder["engines"]，快照由引擎读；进程路径：子进程经 Pipe
+            # 直接把 account/strategy 快照随进度传回（引擎不在本进程，读不到）。
             with self._lock:
                 job = self._storage.get_job(job_id)
                 if not job or job["status"] != "RUNNING":
                     return
                 engines = holder["engines"]
                 engine = engines[engine_index] if 0 <= engine_index < len(engines) else None
-                account_state = engine.account.snapshot_state() if engine is not None else {}
-                strategy_state = engine.strategy.state_dict() if engine is not None else {}
+                if account_state is None and engine is not None:
+                    account_state = engine.account.snapshot_state()
+                if strategy_state is None and engine is not None:
+                    strategy_state = engine.strategy.state_dict()
+                account_state = account_state or {}
+                strategy_state = strategy_state or {}
                 holder["states"][engine_index] = {
                     "account_state": account_state,
                     "strategy_state": strategy_state,
@@ -241,6 +260,7 @@ class BacktestJobManager:
                 }
                 holder["progress"][engine_index] = (done, total)
                 holder["cursors"][engine_index] = cursor_date
+                count = int(holder.get("count") or len(engines))
                 progress = self._aggregate_progress(holder, done, total)
                 self._storage.update_job(job_id, progress=progress,
                                          cursor_date=self._aggregate_cursor_date(holder, cursor_date),
@@ -248,9 +268,9 @@ class BacktestJobManager:
                                          total_days=total)
                 # 多账户：所有引擎都至少报过一次进度才落检查点，否则缺槽位无法续跑
                 # （作业刚起就被打断时宁可整作业重跑，也不写半份状态）。
-                if len(engines) > 1 and len(holder["states"]) < len(engines):
+                if count > 1 and len(holder["states"]) < count:
                     return
-                if len(engines) > 1:
+                if count > 1:
                     # 多账户：逐引擎状态打包进 engine_state 列，行级 account/strategy/cursor
                     # 一律留空，续跑按槽位恢复——否则会被读成「某一个账户」的局部状态。
                     row_account_state, row_strategy_state, row_cursor_index = {}, {}, None
@@ -260,7 +280,7 @@ class BacktestJobManager:
                 self._storage.save_checkpoint(
                     job_id, self._aggregate_cursor_date(holder, cursor_date),
                     row_cursor_index, row_account_state, row_strategy_state,
-                    self._checkpoint_engine_state(holder, len(engines)),
+                    self._checkpoint_engine_state(holder, count),
                 )
 
         def should_cancel() -> bool:
@@ -273,32 +293,42 @@ class BacktestJobManager:
                     {"on_progress": on_progress, "should_cancel": should_cancel},
                     resume_state, checkpoint,
                 )
-                engines = list(execution.engines)
-                holder["engines"] = engines
-                # 引擎侧钩子在这里统一接线（引擎自身的钩子契约仍是 4 参）：
-                # 多账户时给每个引擎包上 engine_index，作业层据此分槽落检查点。
-                for index, engine in enumerate(engines):
-                    engine.hooks = {
-                        "on_progress": _engine_on_progress(index, on_progress),
-                        "should_cancel": should_cancel,
-                    }
-                resume_slots = multi_states(resume_state)
-                if len(engines) > 1:
-                    # 多账户作业：逐引擎还原账户/策略状态，然后并发跑 N 个引擎。
-                    # 报告不共用 job_id（job_id 不是报告 id），逐份打标后由 on_complete 落库。
-                    self._restore_multi_from_checkpoint(engines, resume_slots)
-                    reports = self._run_engines(engines, resume_slots)
+                if execution.is_process:
+                    # 进程级并行：引擎在子进程内重建，父进程只做调度/进度/汇总。
+                    account_count = len(execution.process_specs)
+                    holder["count"] = account_count
+                    reports = self._run_engines_process(
+                        execution.process_specs, on_progress, execution.runner,
+                    )
                 else:
-                    engine = engines[0] if engines else None
-                    self._restore_from_checkpoint(engine, checkpoint)
-                    reports = [engine.run(resume_state=resume_state)] if engine else []
+                    engines = list(execution.engines)
+                    holder["engines"] = engines
+                    holder["count"] = len(engines)
+                    # 引擎侧钩子在这里统一接线（引擎自身的钩子契约仍是 4 参）：
+                    # 多账户时给每个引擎包上 engine_index，作业层据此分槽落检查点。
+                    for index, engine in enumerate(engines):
+                        engine.hooks = {
+                            "on_progress": _engine_on_progress(index, on_progress),
+                            "should_cancel": should_cancel,
+                        }
+                    resume_slots = multi_states(resume_state)
+                    if len(engines) > 1:
+                        # 多账户作业：逐引擎还原账户/策略状态，然后并发跑 N 个引擎。
+                        # 报告不共用 job_id（job_id 不是报告 id），逐份打标后由 on_complete 落库。
+                        self._restore_multi_from_checkpoint(engines, resume_slots)
+                        reports = self._run_engines(engines, resume_slots)
+                    else:
+                        engine = engines[0] if engines else None
+                        self._restore_from_checkpoint(engine, checkpoint)
+                        reports = [engine.run(resume_state=resume_state)] if engine else []
+                account_count = int(holder.get("count") or len(reports))
                 if any(report.get("status") == "CANCELLED" for report in reports):
                     self._storage.update_job(job_id, status="CANCELLED",
                                              error="已按请求在交易日边界停止，可从检查点续传。")
                 else:
                     # 单账户：job_id 即报告 id，前端完成后据 job_id 取完整报告
                     # （GET /api/backtests/{id}）。多账户：逐份打标保存，批次摘要落作业行。
-                    if len(engines) <= 1 and reports:
+                    if account_count <= 1 and reports:
                         reports[0]["id"] = job_id
                     summary = execution.on_complete(reports)
                     self._storage.update_job(
@@ -375,6 +405,71 @@ class BacktestJobManager:
         if errors:
             raise errors[0]
         return [report or {} for report in reports]
+
+    def _run_engines_process(self, specs: list[dict[str, Any]],
+                             on_progress: Callable[..., None],
+                             runner: Callable[..., None] | None = None,
+                             ) -> list[dict[str, Any]]:
+        """进程级并行跑 N 个账户引擎（每个一个子进程），经 Pipe 收进度/结果。
+
+        子进程在各自进程内重建引擎并跑一个账户，突破 GIL 对 CPU 密集模拟的串行化。
+        取消：共享 ``multiprocessing.Event`` 置位 → 各子进程在交易日边界停止并返回
+        CANCELLED 报告。某子进程抛错 → 该错误经 Pipe 回传，worker 兜底置 FAILED。
+        ``runner`` 默认 ``run_engine_child``（真实子进程入口）；测试可注入替身以脱离
+        真实引擎/数据源（Windows spawn 下替身需为可导入模块的顶层函数）。
+        """
+        import multiprocessing
+        import time
+
+        if runner is None:
+            from .backtest_process import run_engine_child
+
+            runner = run_engine_child
+
+        cancel_event = multiprocessing.Event()
+        children: list[Any] = []
+        pipes: list[Any] = []
+        try:
+            for spec in specs:
+                parent_conn, child_conn = multiprocessing.Pipe(duplex=False)
+                proc = multiprocessing.Process(
+                    target=runner, args=(spec, child_conn, cancel_event),
+                    name=f"backtest-account-{len(children)}", daemon=True,
+                )
+                proc.start()
+                child_conn.close()  # 父进程持有的是 parent 端
+                children.append(proc)
+                pipes.append(parent_conn)
+
+            reports: list[dict[str, Any] | None] = [None] * len(specs)
+            remaining = len(specs)
+            while remaining:
+                for index, conn in enumerate(pipes):
+                    if conn.poll():
+                        msg = conn.recv()
+                        kind = msg[0]
+                        if kind == "progress":
+                            (_, done, total, cursor_date, engine_state,
+                             account_state, strategy_state) = msg
+                            on_progress(index, done, total, cursor_date, engine_state,
+                                        account_state, strategy_state)
+                        elif kind == "done":
+                            reports[index] = msg[1]
+                            remaining -= 1
+                        elif kind == "error":
+                            raise RuntimeError(f"回测子进程失败：\n{msg[1]}")
+                # 用户取消：置共享事件让子进程在交易日边界停下。
+                if self._cancel_event.is_set():
+                    cancel_event.set()
+                time.sleep(0.01)
+            return [report or {} for report in reports]
+        finally:
+            for proc in children:
+                if proc.is_alive():
+                    proc.terminate()
+                proc.join()
+            for conn in pipes:
+                conn.close()
 
     @staticmethod
     def _restore_from_checkpoint(engine: Any, checkpoint: dict[str, Any] | None) -> None:
