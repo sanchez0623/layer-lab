@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import threading
 import uuid
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -872,6 +873,35 @@ def decompose_round_pnl(
     return rows
 
 
+class ScreenCache:
+    """作业级按日选股结果共享缓存（多账户并行回测用）。
+
+    同一作业里 N 个引擎共享同一份行情/筛选配置，``run_screener`` 的结果对每个账户
+    完全一致（只有 pick_index/资金不同）。缓存让「某交易日」的 L0→L4 全量筛选只算一次，
+    其余引擎直接复用 ``eligible`` 切各自名次，把选股成本从 N× 降到 1×。
+
+    线程安全：``get`` 全程持锁（计算也在锁内），保证同一天只有一个引擎真正计算，
+    其余引擎等待后直接命中缓存——这正是目标（选股是重复成本，理应串行只算一次）。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, Any] = {}
+
+    def get(self, as_of: str, compute: Callable[[], Any]) -> Any:
+        with self._lock:
+            cached = self._items.get(as_of)
+            if cached is not None:
+                return cached
+            result = compute()
+            self._items[as_of] = result
+            return result
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
 class FunnelRotationBacktest:
     """选股漏斗轮动回测：每次清仓后重新跑 L0→L4，取当时第一名换票。
 
@@ -887,9 +917,12 @@ class FunnelRotationBacktest:
         name: str = "选股漏斗轮动回测",
         quan: Any = None, hooks: dict[str, Callable[..., Any]] | None = None,
         pick_index: int = 1,
+        screen_cache: "ScreenCache | None" = None,
     ) -> None:
         self.store = store
         self.market = market
+        # 作业级按日选股共享缓存（多账户并行时传入，单账户/同步调用为 None = 原行为）。
+        self.screen_cache = screen_cache
         # 可选 QuanStore：提供 5 分钟数据源（做 T 用）。缺省 None → 降级日线口径。
         self.quan = quan
         # 选股名次：每次重筛时选 eligible（L0→L4 通过者，按 Chg20D 升序）里的第几个。
@@ -1619,14 +1652,17 @@ class FunnelRotationBacktest:
 
     def _screen(self, as_of: str) -> dict[str, Any]:
         """在 as_of 时点跑一次 L0→L4（不联网），返回轻量快照。"""
-        result = run_screener(
-            self.store, self.market, self.screener_config,
-            as_of=as_of, include_realtime=False,
-            index_history=self.index_history,
-            daily_panel=getattr(self, "_daily_panel", None),
-        )
         # 选股名次：eligible 是 L0→L4 通过者按 (Chg20D, code) 升序的列表，
         # 取第 pick_index 名；eligible 不足该名次时回退第一名（记录实际名次 pick_rank）。
+        def _compute() -> Any:
+            return run_screener(
+                self.store, self.market, self.screener_config,
+                as_of=as_of, include_realtime=False,
+                index_history=self.index_history,
+                daily_panel=getattr(self, "_daily_panel", None),
+            )
+        # 多账户共享缓存：同一交易日的筛选只算一次，其余账户直接复用 eligible 切片。
+        result = self.screen_cache.get(as_of, _compute) if self.screen_cache is not None else _compute()
         eligible = list(result.eligible or [])
         picked_rank: int | None = None
         if eligible:
