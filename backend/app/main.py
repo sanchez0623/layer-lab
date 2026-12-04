@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import auth
 from .backtest import (
-    FunnelRotationBacktest, apply_repo_income, cashflow_adjusted_series,
+    FunnelRotationBacktest, ScreenCache, apply_repo_income, cashflow_adjusted_series,
     decompose_round_pnl, monthly_breakdown,
     performance_metrics, repo_rate_for_date, run_funnel_backtest,
 )
@@ -766,7 +766,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.9.0",
+        version="3.9.1",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -819,6 +819,8 @@ def create_app() -> FastAPI:
         accounts = params.get("accounts") or [
             {"name": name, "initial_cash": params["initial_cash"], "pick_index": 1}
         ]
+        # 多账户共享按日选股缓存：同一交易日 L0→L4 只算一次，各账户仅按名次取票。
+        screen_cache = ScreenCache()
         engines = [
             FunnelRotationBacktest(
                 store=service.store, market=application.state.market_service,
@@ -826,6 +828,7 @@ def create_app() -> FastAPI:
                 config=config, start_date=params.get("start_date"), end_date=params.get("end_date"),
                 name=account["name"], quan=getattr(application.state, "quan_store", None),
                 pick_index=int(account.get("pick_index") or 1),
+                screen_cache=screen_cache,
             )
             for account in accounts
         ]

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 
-from app.backtest import FunnelRotationBacktest
+from app.backtest import FunnelRotationBacktest, ScreenCache
 from app.backtest_jobs import BacktestJobManager, Execution
 from app.domain import StrategyConfig
 from app.screener import ScreenerConfig
@@ -220,3 +220,41 @@ def test_backtest_job_api_rejects_bad_account_rank():
     assert BacktestAccountRequest().initial_cash == 4_000_000.0
     with pytest.raises(ValueError):
         BacktestAccountRequest(pick_index=0)
+
+
+def test_screen_cache_deduplicates_per_day_across_engines(tmp_path, monkeypatch):
+    """同一作业里多个引擎共享 ScreenCache：每个交易日 run_screener 只真正算一次。
+
+    直接跑两个真实漏斗引擎（共享 store + cache），统计 run_screener 的 as_of 调用序列：
+    全局无重复 → 选股成本从 N× 降到 1×（多账户并行的核心优化）。
+    """
+    import app.backtest as backtest_mod
+
+    store = _build_store(tmp_path / "u.db")
+    called: list[str] = []
+    real_run_screener = backtest_mod.run_screener
+
+    def counted(*args, **kwargs):
+        called.append(kwargs.get("as_of"))
+        return real_run_screener(*args, **kwargs)
+
+    monkeypatch.setattr(backtest_mod, "run_screener", counted)
+
+    cache = ScreenCache()
+    engines = [
+        FunnelRotationBacktest(
+            store=store, market=_DummyMarket(), screener_config=_screener_config(),
+            initial_cash=account["initial_cash"], config=StrategyConfig(),
+            start_date="2025-08-20", end_date="2025-12-31",
+            name=account["name"], pick_index=account["pick_index"],
+            screen_cache=cache,
+        )
+        for account in ACCOUNTS
+    ]
+    for engine in engines:
+        engine.hooks = {"on_progress": lambda *args: None, "should_cancel": lambda: False}
+        engine.run()
+
+    assert len(called) > 0, "两个引擎都应跑过选股"
+    assert len(set(called)) == len(called), "同一交易日选股只算一次（共享缓存生效）"
+    assert len(cache) == len(set(called))
