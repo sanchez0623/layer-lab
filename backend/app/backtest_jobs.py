@@ -431,12 +431,20 @@ class BacktestJobManager:
                     # （GET /api/backtests/{id}）。多账户：逐份打标保存，批次摘要落作业行。
                     if account_count <= 1 and reports:
                         reports[0]["id"] = job_id
-                    summary = execution.on_complete(reports)
-                    self._storage.update_job(
-                        job_id, status="COMPLETED", progress=100.0,
-                        result=summary if isinstance(summary, dict) else None,
-                    )
-                    self._storage.delete_checkpoint(job_id)
+                    # 「落报告 → 置 COMPLETED → 删检查点」必须在一把锁内原子完成：
+                    # on_progress 在锁内「检查 status==RUNNING → 写检查点」，若这里分两次
+                    # 持锁，多账户并发下一个滞留的 on_progress 可能在「已置 COMPLETED、
+                    # 还没删检查点」的间隙把检查点又写回去，留下孤儿检查点（CI 偶发复现
+                    # test_multi_account_job_produces_one_report_per_account）。用 manager 的
+                    # self._lock（与 storage 自己的锁是两把，不会死锁）把三步原子化后，
+                    # 滞留回调要么在置终态前完整写完、要么看到非 RUNNING 直接 return。
+                    with self._lock:
+                        summary = execution.on_complete(reports)
+                        self._storage.update_job(
+                            job_id, status="COMPLETED", progress=100.0,
+                            result=summary if isinstance(summary, dict) else None,
+                        )
+                        self._storage.delete_checkpoint(job_id)
             except Exception as cause:  # noqa: BLE001 任务线程兜底，错误落库供前端展示
                 self._storage.update_job(job_id, status="FAILED", error=str(cause))
             finally:
