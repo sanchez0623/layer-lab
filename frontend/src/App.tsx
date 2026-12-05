@@ -15,13 +15,24 @@ const StrategyPage = lazy(() => import('./pages/StrategyPage'));
 
 const validPages: PageKey[] = ['backtest', 'paper', 'data', 'strategy', 'screener'];
 
-/** hash 路由解析：#/backtest = 列表；#/backtest/<reportId> = 该报告详情；其余页面键不带子资源。 */
-const parseHash = (): { page: PageKey; reportId?: string } => {
+/** hash 路由解析：
+ *  #/backtest = 列表；#/backtest/<reportId> = 该报告详情；
+ *  #/backtest/batch/<jobId> = 多账户批次结果横评；#/backtest/batch/<jobId>/report/<reportId> = 批次内单报告。
+ *  其余页面键不带子资源。 */
+const parseHash = (): { page: PageKey; reportId?: string; batchJobId?: string } => {
   const segments = window.location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   const key = (segments[0] ?? '') as PageKey;
   const page = validPages.includes(key) ? key : 'backtest';
-  // 仅 backtest 页支持子资源段（报告 id），其它页面忽略多余段以不破坏既有解析。
-  const reportId = page === 'backtest' && segments[1] ? decodeURIComponent(segments[1]) : undefined;
+  if (page !== 'backtest') return { page };
+  // 批次子路由：#/backtest/batch/<jobId>[/report/<reportId>]
+  if (segments[1] === 'batch') {
+    const batchJobId = segments[2] ? decodeURIComponent(segments[2]) : undefined;
+    const reportId = segments[3] === 'report' && segments[4]
+      ? decodeURIComponent(segments[4]) : undefined;
+    return { page, batchJobId, reportId };
+  }
+  // 单报告详情：#/backtest/<reportId>
+  const reportId = segments[1] ? decodeURIComponent(segments[1]) : undefined;
   return { page, reportId };
 };
 
@@ -34,10 +45,10 @@ export default function App() {
 }
 
 /** 登录门禁：initializing 显示 Loading；未登录只渲染登录页；已登录才渲染工作台。
- *  路由解析（含 t2 的 backtest reportId 子资源）保持不变。 */
+ *  路由解析（含 t2 的 backtest reportId 子资源 / batch 批次子路由）保持不变。 */
 function AuthGate() {
   const { user, initializing } = useAuth();
-  const [{ page, reportId }, setRoute] = useState(parseHash);
+  const [{ page, reportId, batchJobId }, setRoute] = useState(parseHash);
 
   useEffect(() => {
     const onHashChange = () => setRoute(parseHash());
@@ -73,7 +84,7 @@ function AuthGate() {
       <Layout page={page} onNavigate={navigate}>
         <Suspense fallback={<Loading label="正在载入工作空间" />}>
           {page === 'screener' && <ScreenerPage />}
-          {page === 'backtest' && <BacktestPage initialReportId={reportId} />}
+          {page === 'backtest' && <BacktestPage initialReportId={reportId} initialBatchJobId={batchJobId} />}
           {page === 'paper' && <PaperPage />}
           {page === 'data' && <DataPage />}
           {page === 'strategy' && <StrategyPage />}
