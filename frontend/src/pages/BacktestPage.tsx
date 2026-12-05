@@ -293,6 +293,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState('');
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
+  // 批次删除确认态：记录待删批次的作业 id / 名称 / 账户数，供 ConfirmDialog 文案与提交用。
+  const [pendingBatchDelete, setPendingBatchDelete] = useState<{ jobId: string; name: string; count: number } | null>(null);
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
+  // 当前打开（横评中）的批次作业 id：删的是当前打开批次时，确认后要关掉横评回列表。
+  const [openBatchJobId, setOpenBatchJobId] = useState<string | null>(null);
   // 后台回测作业：submitting=提交中，jobView=轮询到的最新进度，jobBusy=取消/续跑请求在途。
   // 轮询只由 jobView 驱动（jobId 存进 ref 避免闭包过期），卸载时清 interval，导航离开后服务端仍继续跑。
   const [submitting, setSubmitting] = useState(false);
@@ -349,6 +354,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [batchList, setBatchList] = useState<BacktestJobView[]>([]);
   const [batchListLoading, setBatchListLoading] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  // 报告批量删除：当前页选中集合（跨页/搜索/刷新时清空，避免误删）+ 批量删除确认态。
+  const [reportSelection, setReportSelection] = useState<Set<string>>(new Set());
+  const [confirmReportBatchDelete, setConfirmReportBatchDelete] = useState(false);
+  const [batchDeletingReports, setBatchDeletingReports] = useState(false);
   // 报告重命名：内联编辑态（编辑中标志 + 草稿值 + 提交中标志）。
   const [renamingReport, setRenamingReport] = useState(false);
   const [renameValue, setRenameValue] = useState('');
@@ -813,6 +822,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       if (view.result?.batch) {
         loadedBatchRef.current = jobId;
         setBatchResult(view.result);
+        setOpenBatchJobId(jobId);
         setWorkspaceTab('batches');
       } else if (JOB_ACTIVE_STATUSES.includes(view.status) || JOB_RESUMABLE_STATUSES.includes(view.status)) {
         // 批次作业仍在跑/可续跑：重挂作业面板（同 loadInitial 逻辑），不清 hash。
@@ -855,7 +865,93 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const openBatch = (jobId: string) => {
     setBatchLoading(true);
     setWorkspaceTab('batches');
+    setOpenBatchJobId(jobId);
     setBatchHash(jobId);
+  };
+
+  /** 批次列表「删除」：弹二次确认，记录待删批次的作业 id / 名称 / 账户数。 */
+  const requestDeleteBatch = (jobId: string) => {
+    const job = batchList.find((item) => item.id === jobId);
+    setPendingBatchDelete({
+      jobId,
+      name: job?.name || '多账户批次',
+      count: job?.result?.accounts?.length ?? 0,
+    });
+  };
+
+  /** 确认删除批次：连带删掉该批次的全部逐账户报告、后台任务与断点。 */
+  const performDeleteBatch = async () => {
+    const target = pendingBatchDelete;
+    if (!target) return;
+    setDeletingBatchId(target.jobId);
+    setError('');
+    try {
+      const result = await api.deleteBatchBacktest(target.jobId);
+      // 从批次列表移除该行。
+      setBatchList((current) => current.filter((job) => job.id !== target.jobId));
+      // 若删的是当前打开（横评中）的批次，关掉横评回列表。
+      if (openBatchJobId === target.jobId || loadedBatchRef.current === target.jobId) {
+        setOpenBatchJobId(null);
+        loadedBatchRef.current = null;
+        setBatchResult(null);
+        setBatchHash();
+      }
+      settledJobIdsRef.current.add(target.jobId);
+      if (jobIdRef.current === target.jobId) jobIdRef.current = null;
+      toast.success(`批次已删除，连同 ${result.deleted_reports} 份账户报告一并清理。`);
+      setPendingBatchDelete(null);
+      setReportListVersion((current) => current + 1);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '删除批次失败。');
+      toast.error(cause instanceof Error ? cause.message : '删除批次失败。');
+    } finally {
+      setDeletingBatchId(null);
+    }
+  };
+
+  /** 报告批量删除：确认后一次性删掉选中的报告（运行中 / 不存在的由后端计入 skipped）。 */
+  const performBatchDeleteReports = async () => {
+    const ids = [...reportSelection];
+    if (!ids.length) return;
+    setBatchDeletingReports(true);
+    setError('');
+    try {
+      const result = await api.deleteBacktests(ids);
+      toast.success(
+        result.skipped > 0
+          ? `已删除 ${result.deleted} 份报告，跳过 ${result.skipped} 份（运行中或不存在）。`
+          : `已删除 ${result.deleted} 份报告。`,
+      );
+      setConfirmReportBatchDelete(false);
+      setReportSelection(new Set());
+      setReportListVersion((current) => current + 1);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '批量删除报告失败。';
+      setError(message);
+      toast.error(message);
+    } finally {
+      setBatchDeletingReports(false);
+    }
+  };
+
+  /** 切换某行选中态。 */
+  const toggleReportSelection = (id: string) => {
+    setReportSelection((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  /** 全选 / 全不选当前页。 */
+  const toggleSelectAllReports = () => {
+    const items = reportList?.items ?? [];
+    const allSelected = items.length > 0 && items.every((item) => reportSelection.has(item.id));
+    setReportSelection(() => {
+      if (allSelected) return new Set();
+      return new Set(items.map((item) => item.id));
+    });
   };
 
   /** 删除报告：二次确认后调用 DELETE，成功则清理当前详情 / 作业展示并刷新列表。 */
@@ -1160,6 +1256,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       .finally(() => { if (!cancelled) setReportListLoading(false); });
     return () => { cancelled = true; };
   }, [reportQuery, reportPage, reportPageSize, reportListVersion]);
+
+  // 搜索 / 翻页 / 刷新 / 改每页条数时清空选中，避免跨页误删看不见的报告。
+  useEffect(() => {
+    setReportSelection(new Set());
+  }, [reportSearch, reportQuery, reportPage, reportPageSize, reportListVersion]);
 
   // 批次结果列表：挂载即加载（供 tab 角标），批次完成（reportListVersion 递增）后重取；
   // 过滤已完成的多账户作业，按完成时间倒序。与 tab 无关，tab 切换不重复拉取。
@@ -2215,13 +2316,22 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
             <Panel title="回测报告" description={reportQuery ? `搜索「${reportQuery}」 · 共 ${reportList?.total ?? 0} 份` : `共 ${reportList?.total ?? 0} 份报告 · 可按 Report ID 或名称搜索`} action={<Button variant="outline" size="sm" type="button" onClick={() => setReportListVersion((current) => current + 1)} disabled={reportListLoading}><RefreshCw className={reportListLoading ? 'animate-spin' : ''} />刷新</Button>} flush>
               <div className="flex flex-wrap items-center gap-2 px-4 pb-2 pt-1">
                 <SearchInput value={reportSearch} onChange={setReportSearch} onEnter={() => setReportQuery(reportSearch.trim())} placeholder="搜索 Report ID 或名称" ariaLabel="搜索回测报告" className="w-full max-w-sm" />
+                {reportSelection.size > 0 && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] text-muted-foreground">已选 {reportSelection.size} 项</span>
+                    <Button variant="destructive" size="sm" type="button" onClick={() => setConfirmReportBatchDelete(true)}>
+                      <Trash2 />批量删除
+                    </Button>
+                  </div>
+                )}
               </div>
               {reportListLoading && !reportList ? <div className="px-4 pb-4"><Loading label="正在载入回测报告" /></div> : (
                 <Table>
-                  <TableHeader><TableRow><TableHead>Report ID</TableHead><TableHead>名称</TableHead><TableHead>状态</TableHead><TableHead>创建时间</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
+                  <TableHeader><TableRow><TableHead className="w-8"><input type="checkbox" aria-label="全选当前页报告" className="size-3.5 accent-primary align-middle" checked={(reportList?.items.length ?? 0) > 0 && (reportList?.items ?? []).every((item) => reportSelection.has(item.id))} onChange={toggleSelectAllReports} disabled={reportListLoading} /></TableHead><TableHead>Report ID</TableHead><TableHead>名称</TableHead><TableHead>状态</TableHead><TableHead>创建时间</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
                   <TableBody>
-                    {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={5} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
+                    {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={6} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
                       <TableRow key={item.id}>
+                        <TableCell><input type="checkbox" aria-label={`选择报告 ${item.name}`} className="size-3.5 accent-primary align-middle" checked={reportSelection.has(item.id)} onChange={() => toggleReportSelection(item.id)} /></TableCell>
                         <TableCell><code className="font-mono text-[10px] text-muted-foreground" title={item.id}>{item.id}</code></TableCell>
                         <TableCell><strong className="text-[12px]">{item.name}</strong></TableCell>
                         <TableCell><Badge tone={lower(item.status) === 'completed' ? 'green' : 'neutral'}>{statusLabel(item.status)}</Badge></TableCell>
@@ -2252,9 +2362,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
             loading={batchLoading}
             listLoading={batchListLoading}
             onOpenBatch={openBatch}
-            onCloseBatch={() => { setBatchResult(null); setBatchHash(); }}
+            onCloseBatch={() => { setOpenBatchJobId(null); setBatchResult(null); setBatchHash(); }}
             onViewReport={(reportId) => void loadReport(reportId)}
             onRunBacktest={() => setWorkspaceTab('run')}
+            onDeleteBatch={requestDeleteBatch}
           />
         )}
       </Tabs>
@@ -2268,6 +2379,28 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         destructive
         busy={deletingId !== null}
         onConfirm={performDeleteReport}
+      />
+
+      <ConfirmDialog
+        open={pendingBatchDelete !== null}
+        onOpenChange={(open) => { if (!open) setPendingBatchDelete(null); }}
+        title="删除批次结果"
+        description={pendingBatchDelete ? <>确定删除批次「{pendingBatchDelete.name}」吗？<br />该批次的 {pendingBatchDelete.count} 个账户报告、后台任务与断点将永久删除，无法恢复。</> : ''}
+        confirmLabel="删除"
+        destructive
+        busy={deletingBatchId !== null}
+        onConfirm={performDeleteBatch}
+      />
+
+      <ConfirmDialog
+        open={confirmReportBatchDelete}
+        onOpenChange={setConfirmReportBatchDelete}
+        title={`批量删除 ${reportSelection.size} 份报告`}
+        description={<>已选 {reportSelection.size} 份报告及其后台任务/断点将永久删除，无法恢复。</>}
+        confirmLabel="删除"
+        destructive
+        busy={batchDeletingReports}
+        onConfirm={performBatchDeleteReports}
       />
     </div>
   );

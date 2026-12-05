@@ -254,6 +254,30 @@ class SQLiteStorage:
             connection.execute("DELETE FROM backtest_jobs WHERE id=?", (backtest_id,))
         return cursor.rowcount > 0
 
+    def delete_backtests(self, ids: list[str]) -> int:
+        """批量删除回测报告，并级联清理同 ID 的后台任务与断点。返回实际删除的报告数。
+
+        批次作业逐账户报告没有自己的 job_id 关联，删除批次时靠 result.accounts 里
+        的报告 id 一次性清掉。单事务内先删报告行（记 rowcount），再按同 id 清
+        checkpoints 与 jobs，全程持锁，避免与并发写入交错。空 ids 直接返回 0。
+        """
+        ids = [str(i) for i in (ids or []) if i]
+        if not ids:
+            return 0
+        placeholders = ", ".join("?" for _ in ids)
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                f"DELETE FROM backtests WHERE id IN ({placeholders})", ids,
+            )
+            deleted = cursor.rowcount
+            connection.execute(
+                f"DELETE FROM backtest_checkpoints WHERE job_id IN ({placeholders})", ids,
+            )
+            connection.execute(
+                f"DELETE FROM backtest_jobs WHERE id IN ({placeholders})", ids,
+            )
+        return deleted
+
     def rename_backtest(self, backtest_id: str, new_name: str) -> bool:
         """重命名回测报告：同步更新 name 摘要列与 payload 里的 name 字段。
 

@@ -769,7 +769,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.11.5",
+        version="3.11.6",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2230,6 +2230,50 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="任务不存在")
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+
+    @application.delete("/api/backtests/jobs/{job_id}/batch")
+    def delete_backtest_batch(job_id: str):
+        """删除一个已完成的多账户批次作业及其全部逐账户报告。
+
+        批次作业逐账户报告 id 存在 result.accounts 里，删批次连带清掉这 N 份报告
+        （含各自的后台任务行 / 断点）。运行中 409；非批次作业 400（应走单报告删除）；
+        不存在 404。
+        """
+        try:
+            return backtest_jobs.delete_batch(job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        except ValueError as exc:
+            message = str(exc)
+            status = 400 if "不是多账户批次" in message else 409
+            raise HTTPException(status_code=status, detail=message)
+
+    @application.post("/api/backtests/batch-delete")
+    def batch_delete_backtests(body: dict):
+        """批量删除回测报告，并级联清理同 ID 的后台任务与断点。
+
+        逐个校验：报告不存在、或其同 id 后台任务正在运行（RUNNING/CANCELLING）的
+        计入 skipped 跳过；其余一次性删掉。空 / 全无效 ids 容错返回 {deleted:0, skipped:0}。
+        """
+        ids = body.get("ids")
+        if not isinstance(ids, list):
+            raise HTTPException(status_code=400, detail="ids 必须是报告 id 数组。")
+        ids = [str(i) for i in ids if i]
+        if not ids:
+            return {"deleted": 0, "skipped": 0}
+        deletable: list[str] = []
+        skipped = 0
+        for report_id in ids:
+            job = storage.get_job(report_id)
+            if job is not None and job["status"] in {"RUNNING", "CANCELLING"}:
+                skipped += 1
+                continue
+            if storage.get_backtest(report_id) is None:
+                skipped += 1
+                continue
+            deletable.append(report_id)
+        deleted = storage.delete_backtests(deletable) if deletable else 0
+        return {"deleted": deleted, "skipped": skipped}
 
     @application.post("/api/backtests/jobs/{job_id}/resume", status_code=202)
     def resume_backtest_job(job_id: str):

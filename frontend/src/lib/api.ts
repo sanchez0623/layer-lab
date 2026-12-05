@@ -237,6 +237,11 @@ export const api = {
   // 删除报告并级联清理同 ID 的后台任务 / 检查点；运行中任务后端返回 409。
   deleteBacktest: (id: string) =>
     request<{ deleted: boolean; id: string }>(`/backtests/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // 批量删除报告并级联清理同 ID 的后台任务 / 检查点；运行中 / 不存在的计入 skipped。
+  deleteBacktests: (ids: string[]) =>
+    request<{ deleted: number; skipped: number }>('/backtests/batch-delete', {
+      method: 'POST', body: JSON.stringify({ ids }),
+    }),
   // 重命名报告：只改展示名称，不影响报告数据；后端返回 {id, name}。
   renameBacktest: (id: string, name: string) =>
     request<{ id: string; name: string }>(`/backtests/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
@@ -253,6 +258,10 @@ export const api = {
   /** 放弃并彻底删除一个已到终态的作业（作业行 + 检查点）；刷新后不再弹「可续传」横幅。 */
   deleteBacktestJob: (jobId: string) =>
     request<{ job_id: string; status: string; deleted: boolean }>(`/backtests/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
+  /** 删除一个已完成的多账户批次作业及其全部逐账户报告（含各自后台任务 / 断点）。 */
+  deleteBatchBacktest: (jobId: string) =>
+    request<{ job_id: string; deleted_reports: number; deleted: boolean }>(
+      `/backtests/jobs/${encodeURIComponent(jobId)}/batch`, { method: 'DELETE' }),
   resumeBacktestJob: (jobId: string) =>
     request<{ job_id: string; status: string; resumed: boolean }>(`/backtests/jobs/${encodeURIComponent(jobId)}/resume`, { method: 'POST' }),
   // 换票轨迹后台分页：主报告已瘦身不含全量 trail，列表按页拉取。

@@ -211,6 +211,43 @@ class BacktestJobManager:
             self._storage.delete_job(job_id)
             return {"job_id": job_id, "status": job["status"], "deleted": True}
 
+    def delete_batch(self, job_id: str) -> dict[str, Any]:
+        """删除一个已完成的多账户批次作业及其全部逐账户报告。
+
+        背景：批次作业（accounts 非空）完成后每账户落一份独立报告，逐账户报告 id
+        存在 job["result"]["accounts"][*]["id"]，报告本身不存 job_id，这是唯一关联线索。
+        因此删批次必须连带删掉这 N 份报告，否则会留下孤儿报告。
+
+        安全边界：
+        - RUNNING / CANCELLING 一律拒绝（同 delete：RUNNING 可能真有 worker 在跑）。
+        - 只有 result.batch 为真的多账户作业才走这里；单账户作业没有逐账户报告，
+          应走单报告删除 / delete()。
+        - 先按 accounts 里的报告 id 批量删报告（连带清同 id 的 checkpoints / jobs），
+          再清批次作业自身的 checkpoint 与作业行。
+        """
+        with self._lock:
+            if self._current_job_id == job_id:
+                raise ValueError("该批次正在运行，请先取消再删除。")
+            job = self._storage.get_job(job_id)
+            if not job:
+                raise KeyError(job_id)
+            if job["status"] in {"RUNNING", "CANCELLING"}:
+                raise ValueError(
+                    f"批次状态为 {job['status']}，不可删除；请先取消并等它落到终态。"
+                )
+            result = job.get("result")
+            if not (isinstance(result, dict) and result.get("batch")):
+                raise ValueError("该作业不是多账户批次，请走单报告删除。")
+            ids = [str(a["id"]) for a in result.get("accounts", []) if a.get("id")]
+            deleted_reports = self._storage.delete_backtests(ids)
+            self._storage.delete_checkpoint(job_id)
+            self._storage.delete_job(job_id)
+            return {
+                "job_id": job_id,
+                "deleted_reports": deleted_reports,
+                "deleted": True,
+            }
+
     def recover_interrupted(self) -> int:
         """进程启动时清理遗留任务（worker 线程与取消事件都在内存里，重启后不会再跑）：
         - RUNNING → INTERRUPTED：容器重启=被打断，可从检查点续传。
