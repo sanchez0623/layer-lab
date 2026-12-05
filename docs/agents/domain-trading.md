@@ -22,7 +22,6 @@
   - 资金硬截止：**截止日 `t_exit_cutoff_day`（默认 `T+1`，下拉可选 `T+0`）到 `t_exit_cutoff`（默认 14:50）仍未止盈则无条件强平**（reason「T+1尾盘截止平T」/「T日尾盘截止平T」）。
   - 用 `position.t_qty > today_t_buy_qty` 区分隔夜仓（T1）与当日仓（T0）——**`T+1` 口径下 T0 当日不强平**可留到 T1，保证做 T 资金最迟 T+1 收盘前了结；`T+0` 口径不看隔夜与否、当日到点必平。
   - 三个参数（`t_target_net_spread` / `t_exit_cutoff_day` / `t_exit_cutoff`）都在模拟盘做 T 面板与回测页可视化编辑。
-  - ⚠️ 旧的 `t_target_spread`（毛价差）**已废弃**，不再驱动平 T，仅保留字段兼容老账户快照，别再读它。
 - **做T每日次数可配置（`t_daily_count`，默认 1，3.6.1 起）**
   - 一个交易日内最多允许的做T完整回合数（一次 T 建仓→平仓 = 1 回合）；默认 1 = 旧行为（每日一次），可配置放大到每天多次（1~20）。
   - 计数走 `strategy.t_traded_today_count`（T BUY 成交时 +1，`start_day` 清零；取代旧 bool `t_traded_today`，`load_state` 自动迁移旧 bool）。

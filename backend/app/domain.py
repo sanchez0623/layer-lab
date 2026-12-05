@@ -195,9 +195,6 @@ class StrategyConfig:
     t_min_turnover: float = 0.03
     t_max_turnover: float = 0.12
     t_min_expected_net_spread: float = 0.03
-    # 已废弃：做T平仓改用 t_target_net_spread（扣成本后净利止盈）。本字段不再驱动平仓判定，
-    # 仅为兼容老账户已快照的 config 保留，避免 from_dict 因「未知字段」报错。
-    t_target_spread: float = 0.015
     # 做T净利止盈阈值：扣掉双边佣金/经手费/证管费/过户费/印花税/滑点后净赚该比例即平T（0~1 小数）。
     # 目标价 = T仓均价 ×(1 + t_target_net_spread + 往返成本估算)，成本估算见 strategy._t_roundtrip_cost。
     # B3 调优：0.03 → 0.012（1.2%），更现实的目标净价差，避免目标过高长期挂不住、T 腿拖累组合。

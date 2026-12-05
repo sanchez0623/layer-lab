@@ -51,8 +51,6 @@ export interface StrategyConfig {
   slippage_model?: 'fixed' | 'impact';
   /** 冲击成本系数 k（>=0，默认 1.0）：impact 模式下 rate = k × √(本笔量/当日成交量) */
   impact_coefficient?: number;
-  /** 已废弃：做T平仓改用 t_target_net_spread（扣成本后净利止盈），本字段不再参与做T计算，仅为兼容后端 config 保留 */
-  t_target_spread?: number;
   /** 做T净利止盈阈值（小数，0.03 = 扣完成本后净赚 3% 平T）；可在模拟盘账户配置里改，下一根K线起生效 */
   t_target_net_spread?: number;
   /** 做T的尾盘硬截止时间（HH:MM，默认 14:50），到点仍未止盈则无条件强平；截止日见 t_exit_cutoff_day */

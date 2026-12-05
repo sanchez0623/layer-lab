@@ -414,9 +414,6 @@ def test_paper_account_config_update_applies_to_new_operations(tmp_path, monkeyp
                        json={"t_exit_cutoff": "25:00"}).status_code == 400
     assert client.post(f"/api/paper/accounts/{account['id']}/config",
                        json={"t_exit_cutoff": "not-a-time"}).status_code == 422
-    # 已废弃字段被 extra="forbid" 拒绝
-    assert client.post(f"/api/paper/accounts/{account['id']}/config",
-                       json={"t_target_spread": 0.02}).status_code == 422
     assert base is not None
 
 
