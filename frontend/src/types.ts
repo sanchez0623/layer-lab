@@ -267,6 +267,8 @@ export interface BacktestJobView {
   updated_at: string;
   /** 多账户作业的批次摘要；单账户作业为 null（前端据 job_id 取报告）。 */
   result?: BacktestBatchSummary | null;
+  /** 账户数（>=2 即并行回测，1 = 单个回测），用于进度面板标注并行/单个。 */
+  num_accounts?: number;
 }
 
 /** 选股日 L4 候选前三（仅新报告写入；旧报告为 undefined）。 */
