@@ -1793,16 +1793,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   if (rb == null && u == null) return null;
                   const tiles: { label: string; value: string; note?: string; tone?: string }[] = [];
                   if (rb != null) {
-                    tiles.push({ label: '稳健版净利润', value: signedMoney(rb.net_profit), note: `剔最佳月 ${signedMoney(rb.excluded_best_month_pnl)} + 最大3笔 ${signedMoney(rb.excluded_top3_win_pnl)}`, tone: rb.net_profit >= 0 ? 'text-destructive' : 'text-success' });
+                    tiles.push({ label: '稳健版净利润', value: signedMoney(rb.net_profit), note: `剔最大3笔盈利 ${signedMoney(rb.excluded_top3_win_pnl)} + 最大3笔亏损 ${signedMoney(rb.excluded_top3_loss_pnl)}`, tone: rb.net_profit >= 0 ? 'text-destructive' : 'text-success' });
                     tiles.push({ label: '稳健版总收益', value: signedPercent(rb.total_return), note: `vs 完整 ${signedPercent(metrics.total_return)}` });
                     tiles.push({ label: '稳健版年化', value: signedPercent(rb.annualized_return), note: `vs 完整 ${signedPercent(metrics.annualized_return)}` });
-                    // 亏损端对称口径：剔最大 3 笔亏损后重算（旧报告缺 loss_adjusted 块则隐藏）。
-                    const la = rb.loss_adjusted;
-                    if (la != null) {
-                      tiles.push({ label: '剔亏损版净利润', value: signedMoney(la.net_profit), note: `剔最大3笔亏损 ${signedMoney(la.excluded_top3_loss_pnl)}`, tone: la.net_profit >= 0 ? 'text-destructive' : 'text-success' });
-                      tiles.push({ label: '剔亏损版总收益', value: signedPercent(la.total_return), note: `vs 完整 ${signedPercent(metrics.total_return)}` });
-                      tiles.push({ label: '剔亏损版年化', value: signedPercent(la.annualized_return), note: `vs 完整 ${signedPercent(metrics.annualized_return)}` });
-                    }
                   }
                   if (u != null) {
                     tiles.push({ label: '最长水下时长', value: `${integer(u.longest_underwater_days)} 交易日`, note: `${shortDate(u.longest_underwater_start)} ~ ${shortDate(u.longest_underwater_end)} · ${integer(u.longest_underwater_calendar_days)} 自然日` });
