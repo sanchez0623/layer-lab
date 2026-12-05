@@ -561,13 +561,21 @@ export interface ReportMetrics {
   xirr_annualized?: number | null;
   /** 闲置资金逆回购总收益（元，Σ equity_curve.repo_income）；仅开启逆回购的新报告有值，旧报告为 undefined。 */
   repo_income_total?: number;
-  /** 稳健性版本：剔除最佳自然月 + 最大 3 笔盈利轮次后重算，判断收益是否靠少数极端项撑起。 */
+  /** 稳健性版本：剔除最佳自然月 + 最大 3 笔盈利轮次后重算，判断收益是否靠少数极端项撑起。
+   *  另含并列的亏损端口径 ``loss_adjusted``：剔除最大 3 笔亏损轮次后重算，双向看收益成色。 */
   robustness?: {
     excluded_best_month_pnl: number;
     excluded_top3_win_pnl: number;
     net_profit: number;
     total_return: number;
     annualized_return: number;
+    /** 亏损端对称口径：剔除最大 3 笔亏损轮次后重算（旧报告缺此块时前端隐藏）。 */
+    loss_adjusted?: {
+      excluded_top3_loss_pnl: number;
+      net_profit: number;
+      total_return: number;
+      annualized_return: number;
+    } | null;
   } | null;
   /** 净值曲线水下时长：最长连续低于此前峰值的区间 + 水下交易日占比 + 当前是否仍处水下。 */
   underwater?: {
