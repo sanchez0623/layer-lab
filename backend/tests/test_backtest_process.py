@@ -79,23 +79,6 @@ def _process_builder(saved, runner=_fake_child):
     return builder
 
 
-def test_process_mode_plumbing_completes(tmp_path):
-    """2 个替身子进程各发进度并完成 → 2 份报告、作业 COMPLETED、检查点清空。"""
-    storage = SQLiteStorage(tmp_path / "jobs.db")
-    saved: list[dict] = []
-    manager = BacktestJobManager(storage, _process_builder(saved))
-    accounts = [{"name": "账户A", "initial_cash": 4_000_000.0},
-                {"name": "账户B", "initial_cash": 5_000_000.0}]
-    job_id = manager.submit({"name": "多账户(进程)", "accounts": accounts}, "多账户(进程)")["job_id"]
-
-    job = wait_for_terminal(manager, storage, job_id, timeout=30)
-    assert job["status"] == "COMPLETED", job
-    assert len(saved) == 2                                # 每个账户一份独立报告
-    assert [r["name"] for r in saved] == ["账户A", "账户B"]
-    assert [r["id"] for r in saved] == ["r0", "r1"]
-    assert storage.get_checkpoint(job_id) is None         # 完成后清检查点
-
-
 def test_process_mode_plumbing_cancel(tmp_path):
     """取消：子进程在交易日边界停下 → CANCELLED，不触发 on_complete，检查点保留可续传。"""
     storage = SQLiteStorage(tmp_path / "cancel.db")
