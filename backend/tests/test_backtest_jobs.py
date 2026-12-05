@@ -48,6 +48,21 @@ def wait_for_checkpoint(storage: SQLiteStorage, job_id: str,
     raise AssertionError(f"任务 {job_id} 在 {timeout}s 内未写入检查点")
 
 
+def wait_for_idle(manager: BacktestJobManager, timeout: float = 5.0) -> None:
+    """等待 manager 的空闲槽释放（worker 的 finally 在终态落库后才清 _current_job_id）。
+
+    终态行与槽释放之间存在窗口：status 已是 COMPLETED 但 _current_job_id 尚未清空，
+    此时 submit/resume 会被串行守护拒绝。轮询 DB 状态不足以对齐，需额外等槽位空闲。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with manager._lock:
+            if manager._current_job_id is None:
+                return
+        time.sleep(0.02)
+    raise AssertionError(f"manager 在 {timeout}s 内未释放空闲槽（_current_job_id 未清）")
+
+
 # --------------------------------------------------------------------------
 # 测试用假引擎（仅用于驱动 BacktestJobManager 的调度逻辑，不依赖真实撮合）
 # --------------------------------------------------------------------------
@@ -227,8 +242,10 @@ def test_job_view_num_accounts(tmp_path):
         # num_accounts 在提交时即写入作业行（params 落库），运行中/终态都可读。
         job_id = manager.submit(params, name)["job_id"]
         assert manager.get_progress(job_id)["num_accounts"] == expected
-        # 收尾：等到终态，避免下一个 submit 撞上「运行中串行拒绝」。
+        # 收尾：等到终态，且 manager 空闲槽释放（finally 清 _current_job_id 在终态落库之后），
+        # 避免下一个 submit 撞上「运行中串行拒绝」的竞态窗口。
         assert wait_for_terminal(manager, storage, job_id, timeout=5.0)["status"] == "COMPLETED"
+        wait_for_idle(manager, timeout=5.0)
 
     # 多账户（并行回测）：accounts 两个 → num_accounts=2
     submit_and_check(

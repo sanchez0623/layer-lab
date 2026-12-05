@@ -166,6 +166,13 @@ const normalizeAccounts = (raw?: BacktestAccountConfig[] | null): BacktestAccoun
   return accounts.length > 0 ? accounts : DEFAULT_ACCOUNTS.map((account) => ({ ...account }));
 };
 
+/** 新增账户的默认名称：沿用第一个账户名称作为前缀 + 序号（如第一个为 xxx，则第二个 xxx2、第三个 xxx3）。
+ *  默认「账户1」这类带尾号的名称先剥掉尾部数字再拼序号，避免加出「账户12」；首个名称为空时兜底「账户」。 */
+const nextAccountName = (accounts: BacktestAccountConfig[]): string => {
+  const base = ((accounts[0]?.name ?? '').trim().replace(/\d+$/, '')) || '账户';
+  return `${base}${accounts.length + 1}`;
+};
+
 /** 「放弃」过的作业 id 落 sessionStorage：刷新后不再重新弹面板（内存 ref 刷新即丢）。 */
 const DISMISSED_JOBS_KEY = 'layerlab.dismissedBacktestJobs';
 
@@ -1514,7 +1521,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     </span>
                     <Button variant="outline" size="sm" className="h-7" type="button"
                       disabled={accounts.length >= MAX_ACCOUNTS}
-                      onClick={() => setAccounts([...accounts, { name: `账户${accounts.length + 1}`, initial_cash: initialCash > 0 ? initialCash : 4_000_000, pick_index: 1 }])}>
+                      onClick={() => setAccounts([...accounts, { name: nextAccountName(accounts), initial_cash: initialCash > 0 ? initialCash : 4_000_000, pick_index: 1 }])}>
                       <Plus className="size-3.5" />添加账户
                     </Button>
                   </div>
