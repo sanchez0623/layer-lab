@@ -1134,9 +1134,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     return () => window.clearTimeout(timer);
   }, [reportSearch]);
 
-  // 回测报告列表：仅在「回测报告」tab 的列表视图下按需加载；翻页 / 搜索 / 删除后刷新走同一入口。
+  // 回测报告列表：挂载即加载（供「回测报告」tab 角标显示总数），并在翻页 / 搜索 / 删除后刷新。
+  // 列表端点只返回轻量摘要（id/name/status/created_at），不解析全量 payload，挂载加载开销可忽略；
+  // 不再只在切到「回测报告」tab 才拉取——否则角标计数每次都要点进去才出现（与批次结果不一致）。
   useEffect(() => {
-    if (workspaceTab !== 'reports' || viewingReport) return;
     let cancelled = false;
     setReportListLoading(true);
     api.backtests({ q: reportQuery || undefined, page: reportPage, pageSize: reportPageSize })
@@ -1151,7 +1152,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       })
       .finally(() => { if (!cancelled) setReportListLoading(false); });
     return () => { cancelled = true; };
-  }, [workspaceTab, viewingReport, reportQuery, reportPage, reportPageSize, reportListVersion]);
+  }, [reportQuery, reportPage, reportPageSize, reportListVersion]);
 
   // 批次结果列表：挂载即加载（供 tab 角标），批次完成（reportListVersion 递增）后重取；
   // 过滤已完成的多账户作业，按完成时间倒序。与 tab 无关，tab 切换不重复拉取。
@@ -1604,7 +1605,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
               {jobView && (
                 <div className="mt-3 rounded-xl border bg-muted/30 p-3" role="status">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[12px] font-semibold">{jobView.status === 'RUNNING' ? '回测进行中' : `回测${statusLabel(jobView.status)}`} · {jobView.name || '后台回测'}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] font-semibold">{jobView.status === 'RUNNING' ? '回测进行中' : `回测${statusLabel(jobView.status)}`} · {jobView.name || '后台回测'}</span>
+                      {(jobView.num_accounts ?? 1) > 1
+                        ? <Badge tone="indigo"><Layers3 className="size-3" />并行回测 · {jobView.num_accounts} 账户</Badge>
+                        : <Badge><Layers3 className="size-3" />单个回测</Badge>}
+                    </div>
                     <div className="flex items-center gap-1.5">
                       {jobView.status === 'RUNNING' && <Button variant="outline" size="sm" onClick={() => void cancelJob()} disabled={jobBusy}><Square className="size-3.5" />停止</Button>}
                       {JOB_RESUMABLE_STATUSES.includes(jobView.status) && <><Button variant="outline" size="sm" onClick={() => void resumeJob()} disabled={jobBusy}><Play />继续</Button><Button variant="ghost" size="sm" onClick={() => void dismissJob()} disabled={jobBusy}>放弃</Button></>}

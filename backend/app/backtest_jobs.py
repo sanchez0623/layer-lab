@@ -115,10 +115,15 @@ class BacktestJobManager:
 
     @staticmethod
     def _job_view(job: dict[str, Any]) -> dict[str, Any]:
+        # 账户数：并行回测（多账户）>=2，单个回测=1。提交时 params["accounts"] 为空
+        # 表示旧单账户口径，同样按 1 计；供前端在进度面板标注「并行回测 / 单个回测」。
+        accounts = (job.get("params") or {}).get("accounts") or []
         return {
             "id": job["id"], "name": job["name"], "status": job["status"],
             "progress": job["progress"], "cursor_date": job["cursor_date"],
             "total_days": job.get("total_days"), "error": job["error"],
+            # 账户数（>=2 即并行回测），用于进度面板区分并行/单个。
+            "num_accounts": max(1, len(accounts)),
             # 批次结果摘要（多账户作业的逐账户报告 id + 指标）；单账户作业为 None。
             "result": job.get("result"),
             "created_at": job["created_at"], "updated_at": job["updated_at"],

@@ -211,6 +211,34 @@ def test_job_lifecycle_via_manager_completes_with_callback(tmp_path):
     assert storage.get_checkpoint(submitted["job_id"]) is None         # 完成后清检查点
 
 
+def test_job_view_num_accounts(tmp_path):
+    """进度面板区分并行/单个回测：accounts 非空 → num_accounts 为其长度；空 → 按 1 计。"""
+    storage = SQLiteStorage(tmp_path / "num_accounts.db")
+    reports: list[dict] = []
+
+    def builder(params, hooks, resume_state, checkpoint):
+        engine = _PacedEngine(total_days=1, pace=None)
+        engine.hooks = hooks
+        return Execution(engine, lambda batch: reports.extend(batch))
+
+    manager = BacktestJobManager(storage, builder)
+
+    def submit_and_check(params: dict, name: str, expected: int) -> None:
+        # num_accounts 在提交时即写入作业行（params 落库），运行中/终态都可读。
+        job_id = manager.submit(params, name)["job_id"]
+        assert manager.get_progress(job_id)["num_accounts"] == expected
+        # 收尾：等到终态，避免下一个 submit 撞上「运行中串行拒绝」。
+        assert wait_for_terminal(manager, storage, job_id, timeout=5.0)["status"] == "COMPLETED"
+
+    # 多账户（并行回测）：accounts 两个 → num_accounts=2
+    submit_and_check(
+        {"name": "并行", "accounts": [{"name": "A"}, {"name": "B"}]}, "并行回测", 2)
+    # 单账户（单个回测）：显式 1 个账户 → num_accounts=1
+    submit_and_check({"name": "单个", "accounts": [{"name": "A"}]}, "单个回测", 1)
+    # 旧单账户口径：accounts 为空 → 后端按单账户跑，num_accounts 兜底为 1
+    submit_and_check({"name": "旧口径"}, "旧口径回测", 1)
+
+
 # --------------------------------------------------------------------------
 # 4. 通过 manager 取消，再续传到完成
 # --------------------------------------------------------------------------
