@@ -411,8 +411,15 @@ def test_funnel_no_same_day_reentry_after_close(tmp_path):
     store = _build_store(tmp_path / "u.db")
     dates = [(START + timedelta(days=index)).date().isoformat() for index in range(260)]
     codes = ["sz.300101", "sz.300102", "sz.300103"]
-    quan = _FakeQuan({code: dates for code in codes})
-    report = _run(store, quan=quan)
+    # 5 分钟基准价对齐各票日线价位：300101 在 ~20~26，300102 在 ~35~40，300103 在 ~45~50。
+    # 否则合成 5 分钟价（默认 20）与日线 open 背离 >20%，会被跨基准闸门拦下买入，
+    # 导致换票后建仓失败、只剩 1 轮（真实数据日线与 5 分钟本就同基准，不会触发）。
+    _FakeQuan.base_by_code = {"sz.300101": 20.0, "sz.300102": 40.0, "sz.300103": 50.0}
+    try:
+        quan = _FakeQuan({code: dates for code in codes})
+        report = _run(store, quan=quan)
+    finally:
+        _FakeQuan.base_by_code = {}
 
     rounds = report["rounds"]
     assert len(rounds) >= 2, f"应出现至少两轮，实际 {len(rounds)}"
@@ -423,7 +430,7 @@ def test_funnel_no_same_day_reentry_after_close(tmp_path):
             f"{following['id']} 开始在 {following['start_date']}"
         )
     # 若确实发生「清仓当日」场景，引擎应记下延后建仓事件（次日重筛）
-    assert all(item["type"] in {"ROUND_START", "ROUND_CLOSED", "FILL", "SIGNAL", "SCREEN", "SELECT", "WAIT", "ENTRY_DEFERRED", "ENTRY_ABANDON", "INVESTED_2_4M", "FLOAT_LOSS_OVER_6_23PCT", "BETA_HOLD"} for item in report["events"])
+    assert all(item["type"] in {"ROUND_START", "ROUND_CLOSED", "FILL", "SIGNAL", "SCREEN", "SELECT", "WAIT", "ENTRY_DEFERRED", "ENTRY_ABANDON", "INVESTED_2_4M", "FLOAT_LOSS_OVER_6_23PCT", "BETA_HOLD", "DATA_ANOMALY"} for item in report["events"])
 
 
 def test_funnel_pick_index_selects_ranked_candidate(tmp_path):
@@ -842,7 +849,14 @@ class _FakeQuan:
     振荡设计：日内 48 根 5 分钟 bar 在 [low, high] 来回摆动，振幅 >4% 满足
     t_min_amplitude；换手率固定 6%（落在 [3%,12%]）；bid/ask 用 close±0.2% 代理
     （净价差 >3% 由振荡幅度保证）。on_intraday 会在满足准入时下 T 单。
+
+    base_by_code：各标的 5 分钟基准价（默认 20）。真实市场里日线开盘价与 5 分钟
+    开盘价同基准（都是当天真实价），跨基准一致性闸门会拦下二者背离 >20% 的成交。
+    因此当日线价位远离 20 时（如 300102/300103 在 35~50），测试需把 base 设成该票
+    的日线价位，避免合成数据被闸门误判为跨基准异常。
     """
+
+    base_by_code: dict[str, float] = {}
 
     def __init__(self, codes_dates: dict[str, list[str]]) -> None:
         # {standard_code: {date: [Bar x48]}}
@@ -855,7 +869,7 @@ class _FakeQuan:
 
     @staticmethod
     def _oscillate(code: str, date: str) -> list[Bar]:
-        base = 20.0
+        base = _FakeQuan.base_by_code.get(code, 20.0)
         bars: list[Bar] = []
         # 09:35 起 48 根（9:30 开盘后每 5 分钟），收盘价在 20±0.3 温和振荡（日内振幅 ~3%）。
         # 幅度刻意压小：太大（±1.2）会让策略建仓首日就触发 15% 止盈清仓，底仓建不满 4 笔，

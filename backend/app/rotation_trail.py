@@ -64,24 +64,20 @@ def _trading_index(trading_dates: list[str]) -> dict[str, int]:
 
 
 def _round_return_rate(round_row: dict[str, Any]) -> float | None:
-    """轮次收益率 = 净盈亏 / 峰值投入（资金效率口径）；峰值投入缺失时回退期初权益。"""
-    pnl = round_row.get("pnl")
-    if pnl is None:
-        return None
-    try:
-        pnl = float(pnl)
-    except (TypeError, ValueError):
-        return None
-    base = round_row.get("max_invested")
-    if base in (None, 0, 0.0):
-        base = round_row.get("start_equity")
-    try:
-        base = float(base)
-    except (TypeError, ValueError):
-        return None
-    if base <= 0:
-        return None
-    return pnl / base
+    """轮次收益率 = 净盈亏 / **两腿峰值投入合计**（资金效率口径）。
+
+    分母 = 个股腿峰值投入（``max_invested``）+ ETF beta 腿峰值占用资金
+    （``max_beta_invested``），口径统一走 :func:`backtest.round_return_rate`（单一真相源）。
+    ETF 腿利润不再被「个股腿-only」的分母放大；ETF 关闭 / 旧报告缺 ``max_beta_invested``
+    时按 0 计，退化为原「pnl / max_invested」口径（向后兼容）。两腿峰值投入缺失时回退
+    期初权益（``start_equity``）。延迟导入 backtest，保持本模块轻量、避免导入环。
+    """
+    from .backtest import round_return_rate
+
+    return round_return_rate(
+        round_row.get("pnl"), round_row.get("max_invested"),
+        round_row.get("max_beta_invested"), round_row.get("start_equity"),
+    )
 
 
 def _trading_span(index: dict[str, int], start: str | None, end: str | None, *, inclusive: bool) -> int | None:

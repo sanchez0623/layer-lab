@@ -31,7 +31,8 @@ from app.strategy import STRATEGY_STATE_FIELDS, LayeredTStrategy
 
 PAPER_ROUND_KEYS = {
     "id", "symbol", "name", "start_date", "end_date", "entry_date", "exit_date",
-    "status", "installment_count", "invested", "max_invested", "t_net_profit",
+    "status", "installment_count", "invested", "max_invested", "max_beta_invested",
+    "t_net_profit",
     "pnl", "approx", "stock_pnl", "beta_pnl", "withdraw_in_round", "repo_in_round",
     "round_return", "holding_days", "close_reason", "close_reason_label",
     "close_diagnostic", "close_signal_trigger", "close_signal_trigger_label",
@@ -190,7 +191,9 @@ def test_round_pnl_decomposition_identity():
     assert first["beta_pnl"] == pytest.approx(100.0)
     assert first["withdraw_in_round"] == pytest.approx(500.0)
     assert first["stock_pnl"] == pytest.approx(3_100.0)
-    assert first["round_return"] == pytest.approx(2_700.0 / 15_000.0)
+    # 轮次收益率分母含两腿：个股腿峰值 15,000 + ETF 腿峰值占用 2,500（买 1000@2.5）。
+    # 旧口径只除个股腿 15,000（ETF 腿利润被放大），已修正为两腿合计 17,500。
+    assert first["round_return"] == pytest.approx(2_700.0 / 17_500.0)
     assert first["t_net_profit"] == pytest.approx(100.0)
 
 
@@ -326,7 +329,8 @@ def test_close_diagnostic_reads_signal_from_strategy_state():
     assert first["close_signal_time"] == "2025-01-10T14:55:00"
     assert first["close_fill_price"] == pytest.approx(12.0)
     assert first["close_execution_gap"] == pytest.approx(0.0)
-    assert first["close_round_return"] == pytest.approx(2_700.0 / 15_000.0)
+    # 同 round_return 口径：分母含两腿 17,500（个股 15,000 + ETF 峰值占用 2,500）。
+    assert first["close_round_return"] == pytest.approx(2_700.0 / 17_500.0)
     diagnostic = first["close_diagnostic"]
     assert diagnostic["trigger"] == "价格轨止盈"
     assert diagnostic["trigger_label"] == "止盈（价格轨/账户轨）"

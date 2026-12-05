@@ -497,13 +497,16 @@ class BrokerAccount:
                 return True
         return False
 
-    def cancel_open_orders(self, message: str = "日终取消", modes: Iterable[str] | None = None) -> None:
+    def cancel_open_orders(self, message: str = "日终取消", modes: Iterable[str] | None = None,
+                           sides: Iterable[str] | None = None) -> int:
         allowed = set(modes) if modes is not None else None
+        allowed_sides = set(sides) if sides is not None else None
         # 只遍历未结索引（_open_orders 保持创建顺序、且成员状态恒为 PENDING/PARTIALLY_
         # FILLED），与旧实现遍历 self.orders 全表再过滤未结完全等价，但不再扫数千笔历史。
         cancelled = [
             order for order in self._open_orders
-            if allowed is None or order.execution_mode in allowed
+            if (allowed is None or order.execution_mode in allowed)
+            and (allowed_sides is None or order.side in allowed_sides)
         ]
         for order in cancelled:
             order.status = "CANCELLED"
@@ -511,6 +514,7 @@ class BrokerAccount:
         # 遍历 _open_orders 时不能边遍历边改索引，撤完统一从索引摘除。
         for order in cancelled:
             self._index_remove(order)
+        return len(cancelled)
 
     def _fees(self, side: str, amount: float, symbol: str = "") -> FeeBreakdown:
         """五项费用分项计算后相加；最低佣金只兜底佣金项。
@@ -582,17 +586,20 @@ class BrokerAccount:
             return max(1, order.quantity)
         return max(1, rules.step)
 
-    def process_bar(self, bar: Bar, modes: Iterable[str] | None = None) -> list[Fill]:
+    def process_bar(self, bar: Bar, modes: Iterable[str] | None = None,
+                    sides: Iterable[str] | None = None) -> list[Fill]:
         position = self.position(bar.symbol)
         previous_close = bar.prev_close or position.last_price
         position.last_price = bar.close
         allowed = set(modes) if modes is not None else None
+        allowed_sides = set(sides) if sides is not None else None
         # 只取该标的的未结委托桶（桶内保持创建顺序，与旧实现遍历 self.orders 全表
         # 过滤出的顺序一致），再套 execution_mode 过滤。先快照成 list：下面的成交
         # 循环会把成交完的委托从索引摘除（改动 bucket），不能边遍历 bucket 边删。
         pending = [
             order for order in self._open_by_symbol.get(bar.symbol, ())
-            if allowed is None or order.execution_mode in allowed
+            if (allowed is None or order.execution_mode in allowed)
+            and (allowed_sides is None or order.side in allowed_sides)
         ]
         if not pending:
             return []

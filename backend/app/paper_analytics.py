@@ -457,7 +457,7 @@ def paper_rounds(
     """
     # 延迟导入：paper_analytics 保持轻量（不把回测引擎的 universe/screener 依赖
     # 在指标读时全部拉起），同时分腿口径与回测共用同一份实现（单一真相源）。
-    from .backtest import _round_withdraw_total, decompose_round_pnl
+    from .backtest import _round_withdraw_total, beta_peak_capital, decompose_round_pnl, round_return_rate
 
     curve = sorted(
         [dict(point) for point in (equity_curve or []) if str(point.get("date") or "")],
@@ -508,6 +508,13 @@ def paper_rounds(
         end_date = str(window["end_date"]) if closed else None
         as_of = end_date or (dates[-1] if dates else _fill_date(stock_fills[-1]))
         max_invested, invested = _replay_permanent_ledger(stock_fills)
+        # ETF beta 腿峰值占用资金：轮次收益率分母要含这一腿（round_return_rate），
+        # 否则 ETF 腿利润被个股腿-only 的 max_invested 放大。previous_day 取建仓日前
+        # 一个净值点，兼容「建仓日开盘卖出 ETF 换仓」的互斥口径（占用发生在窗口前）。
+        previous_day = max((day for day in dates if day < start_date), default=None)
+        max_beta_invested = beta_peak_capital(
+            beta_fills, start_date, as_of, previous_day=previous_day,
+        )
         installment_count = sum(
             1 for fill in stock_fills if fill.side == "BUY" and fill.purpose == "PERMANENT"
         )
@@ -542,9 +549,9 @@ def paper_rounds(
             if decomposed.get("withdraw_in_round") is not None:
                 withdraw_in_round = decomposed["withdraw_in_round"]
 
-        round_return = (
-            pnl / max_invested if pnl is not None and max_invested > 0 else None
-        )
+        # 轮次收益率：分母含两腿（个股腿 max_invested + ETF 腿 max_beta_invested），
+        # 与回测轮次 return_rate / close_diagnostic.round_return 同口径（round_return_rate）。
+        round_return = round_return_rate(pnl, max_invested, max_beta_invested)
         close_fill = None
         if closed:
             close_fill = next(
@@ -574,6 +581,7 @@ def paper_rounds(
             "installment_count": installment_count,
             "invested": invested,
             "max_invested": max_invested,
+            "max_beta_invested": max_beta_invested,
             "t_net_profit": t_net_profit,
             "pnl": pnl,
             "approx": approx,

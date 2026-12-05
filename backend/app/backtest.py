@@ -13,14 +13,36 @@ from statistics import mean, stdev
 from typing import Any, Callable
 
 from .beta_sleeve import entry_allowed, exit_reason, reentry_cooldown_ready, target_quantity
-from .broker import BrokerAccount
-from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, utc_now
+from .broker import BrokerAccount, add_position_buy_cost, allocate_ledger_on_sell
+from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, price, utc_now
 from .etf_data import cache_path as etf_cache_path
 from .etf_data import ensure_etf_bars
 from .screener import ScreenerConfig, run_screener
 from .strategy import LayeredTStrategy
 from .trading_rules import rules_for
 from .universe import BOARD_INDEX, UniverseStore
+
+
+# 跨基准一致性闸门：日线开盘价 vs 当日首个 5 分钟 bar 开盘价的相对偏差上限。
+# 二者本应同复权基准（都≈真实市价）；偏差超阈说明某一套数据的复权/尺度坏了
+# （如 adj_factor 倒挂导致日线偏低数倍），若照单成交会跨基准撮合、凭空造出假盈亏。
+# 命中即拒绝该日「日线开盘」成交（改为纯现金、不建仓），并把标的+日期记进数据异常清单。
+CROSS_BASIS_MAX_DEV = 0.20
+
+
+def detect_cross_basis_mismatch(daily_bar: "Bar", m5_bars: list["Bar"]) -> float | None:
+    """日线开盘价 vs 当日首个 5 分钟开盘价的相对偏差；无法判定返回 None。
+
+    只用开盘价对开盘价（同为当日最早的可成交价），避免用日线 open 比 5 分钟 close
+    引入正常日内波动。偏差 = |daily_open - m5_open| / m5_open。
+    """
+    if daily_bar is None or not m5_bars:
+        return None
+    daily_open = float(daily_bar.open or 0.0)
+    m5_open = float(m5_bars[0].open or 0.0)
+    if daily_open <= 0 or m5_open <= 0:
+        return None
+    return abs(daily_open - m5_open) / m5_open
 
 
 def _normalize_fill_timestamp(fill: Fill, bar: Bar) -> None:
@@ -770,6 +792,99 @@ def _beta_fill_cash_flows(
     return money(buy_total), money(sell_total)
 
 
+def beta_peak_capital(
+    beta_fills: list[Any] | None, start_date: str, end_date: str,
+    previous_day: str | None = None,
+) -> float:
+    """轮次区间内 ETF beta 腿的**峰值占用资金**（成本口径，与个股腿 ``permanent_cost`` 对齐）。
+
+    轮次收益率分母必须含 ETF 腿自己的资金：否则 ETF 腿利润会被「个股腿-only」的分母
+    放大（R006：ETF 赚 77 万 / 个股腿峰值 20 万 → 虚高到 401%）。这里从头回放 beta 成交
+    维护成本账本（复用 ``add_position_buy_cost`` / ``allocate_ledger_on_sell``，与撮合是
+    同一份实现，不复制第二套口径），峰值取 ``[previous_day or start_date, end_date]`` 窗口
+    内的最大持仓成本。
+
+    窗口起点向前一天（``previous_day``）：互斥模式下「选到个股换仓」的 ETF 在建仓日开盘
+    卖出，其占用成本发生在窗口之前，须并入峰值；并存模式下 ETF 与个股同持、建仓成交落在
+    窗口内。ETF 关闭 / 区间内无 beta 成交时返回 0.0（向后兼容，退化为个股腿-only 口径）。
+
+    ``beta_fills`` 兼容两种形态：引擎的紧凑 dict（``_beta_fills``，已是 BETA 腿）与
+    ``Fill`` 对象（``account.trades``，按 ``purpose == "BETA"`` 过滤）。
+    """
+    window_start = previous_day or start_date
+    peak = 0.0
+    cost = 0.0
+    qty = 0
+    for fill in beta_fills or []:
+        if isinstance(fill, dict):
+            day = str(fill.get("date") or "")
+            side = fill.get("side")
+            quantity = int(fill.get("quantity") or 0)
+            amount = fill.get("amount")
+            if amount is None:
+                amount = float(quantity) * float(fill.get("price") or 0.0)
+            fee = float(fill.get("total_fee", fill.get("fee", 0.0)) or 0.0)
+        else:
+            if getattr(fill, "purpose", None) != "BETA":
+                continue
+            day = str(getattr(fill, "timestamp", "") or "")[:10]
+            side = getattr(fill, "side", None)
+            quantity = int(getattr(fill, "quantity", 0) or 0)
+            amount = float(getattr(fill, "amount", 0.0) or 0.0)
+            fee = float(getattr(fill, "total_fee", 0.0) or 0.0)
+        in_window = bool(window_start) and bool(day) and (window_start <= day <= end_date)
+        if in_window:
+            # 本笔成交**前**已占用的成本也计入峰值：互斥模式下建仓日开盘的卖出，其占用
+            # 成本是窗口之前建仓时投入的，若只看卖出后的残值会把峰值漏成 0。
+            peak = max(peak, cost)
+        if side == "BUY":
+            cost, _ = add_position_buy_cost(cost, 0.0, float(amount or 0.0), fee)
+            qty += quantity
+        elif side == "SELL":
+            if qty <= 0:
+                cost, qty = 0.0, 0
+            else:
+                sold = min(quantity, qty)
+                allocated, _ = allocate_ledger_on_sell(cost, 0.0, sold, qty)
+                cost = money(max(0.0, cost - allocated))
+                qty -= sold
+                if qty == 0:
+                    cost = 0.0
+        if in_window:
+            peak = max(peak, cost)
+    return money(peak)
+
+
+def round_return_rate(
+    pnl: float | None, max_invested: float | None,
+    max_beta_invested: float | None = 0.0, start_equity: float | None = None,
+) -> float | None:
+    """轮次收益率 = 净盈亏 / **两腿峰值投入合计**（单一真相源：回测 / 换票轨迹 / 模拟盘共用）。
+
+    分母 = 个股腿峰值投入（``max_invested``）+ ETF beta 腿峰值占用资金
+    （``max_beta_invested``，见 :func:`beta_peak_capital`）。两腿分开计，ETF 腿利润不再被
+    「个股腿-only」的分母放大。ETF 关闭 / 无 ETF 腿时 ``max_beta_invested=0``，退化为原
+    「pnl / max_invested」口径（向后兼容，既有单腿行为与测试不变）。两腿峰值投入合计
+    缺失 / 为 0 时回退期初权益（``start_equity``）；仍无有效分母则返回 None。
+    """
+    if pnl is None:
+        return None
+    try:
+        pnl_value = float(pnl)
+    except (TypeError, ValueError):
+        return None
+    denominator = float(max_invested or 0.0) + float(max_beta_invested or 0.0)
+    if denominator <= 0:
+        denominator = float(start_equity or 0.0)
+    try:
+        denominator = float(denominator)
+    except (TypeError, ValueError):
+        return None
+    if denominator <= 0:
+        return None
+    return pnl_value / denominator
+
+
 def _round_withdraw_total(
     withdrawals: list[Any] | None, start_date: str, end_date: str,
 ) -> float:
@@ -836,11 +951,6 @@ def decompose_round_pnl(
         return beta_by_date[dates[before]] if before >= 0 else 0.0
 
     for row in rows:
-        # 幂等：新引擎已同时写好 stock_pnl 与 repo_in_round 的轮次直接跳过。
-        # 旧引擎只写 stock_pnl（未剔逆回购利息）、没有 repo_in_round → 重算修正，
-        # 让存量报告读时即得到「个股腿不含逆回购利息」的正确口径。
-        if row.get("stock_pnl") is not None and row.get("repo_in_round") is not None:
-            continue
         start = str(row.get("start_date") or "")
         end = str(row.get("end_date") or "")
         # 是否带 end_date：CLOSED 轮次有明确平仓日；OPEN 轮次无，后续用末日收尾。
@@ -856,6 +966,17 @@ def decompose_round_pnl(
             continue
         position = index.get(start)
         previous = dates[position - 1] if position is not None and position > 0 else None
+        # ETF 腿峰值占用资金：无论该轮是否需要重算分腿，都（重新）写入，保证存量报告
+        # 读时也能拿到正确的轮次收益率分母（幂等，见 round_return_rate）。
+        row["max_beta_invested"] = beta_peak_capital(
+            beta_fills, start, end, previous_day=previous,
+        )
+        # 幂等：新引擎已同时写好 stock_pnl 与 repo_in_round 的轮次跳过后续分腿重算。
+        # （max_beta_invested 仍已在上方刷新。）
+        if row.get("stock_pnl") is not None and row.get("repo_in_round") is not None:
+            continue
+        # 旧引擎只写 stock_pnl（未剔逆回购利息）、没有 repo_in_round → 重算修正，
+        # 让存量报告读时即得到「个股腿不含逆回购利息」的正确口径。
         beta_start = money(beta_by_date.get(previous, 0.0)) if previous else 0.0
         beta_end = money(beta_value_on(end))
         buy, sell = _beta_fill_cash_flows(beta_fills, start, end)
@@ -944,6 +1065,9 @@ class FunnelRotationBacktest:
         self.name = name
         self.events: list[dict[str, Any]] = []
         self.warnings: list[str] = []
+        # 数据异常清单（独立于 warnings）：跨基准一致性闸门命中的 (标的, 日期, 偏差)，
+        # 供报告顶部单独展示「哪些票哪天日线与 5 分钟价对不上、被拒绝成交」。
+        self.data_anomalies: list[dict[str, Any]] = []
         self.rounds: list[dict[str, Any]] = []
         self.current_round: dict[str, Any] | None = None
         self.max_invested = 0.0
@@ -1481,6 +1605,9 @@ class FunnelRotationBacktest:
             "start_date": fill.timestamp[:10], "end_date": None, "status": "OPEN",
             "start_equity": money(self.account.equity + fill.total_fee),
             "installment_count": 0, "invested": 0.0, "max_invested": 0.0,
+            # ETF beta 腿峰值占用资金：轮次收益率分母的第二腿（_decompose_round 闭合时写入，
+            # round_return_rate 用）。ETF 关闭 / 无 ETF 腿时保持 0.0（向后兼容单腿口径）。
+            "max_beta_invested": 0.0,
             "max_float_loss": 0.0, "float_loss_at_2_4m": None,
             "float_loss_pct_at_2_4m": None, "float_loss_over_6_23pct": False,
             "deep_loss_start_date": None, "deep_loss_recovery_days": None,
@@ -1554,6 +1681,11 @@ class FunnelRotationBacktest:
         if not start or not end or item.get("pnl") is None:
             return
         previous = self._previous_trading_day(start)
+        # ETF beta 腿峰值占用资金：轮次收益率分母要含这一腿（round_return_rate），
+        # 否则 ETF 腿利润被个股腿-only 的 max_invested 放大（R006 虚高到 401%）。
+        item["max_beta_invested"] = beta_peak_capital(
+            self._beta_fills, start, end, previous_day=previous,
+        )
         beta_start = money(self._beta_value_by_date.get(previous, 0.0)) if previous else 0.0
         if end in self._beta_value_by_date:
             beta_end = money(self._beta_value_by_date[end])
@@ -1598,7 +1730,12 @@ class FunnelRotationBacktest:
                 diagnostic["execution_gap"] = close_fill.price / signal["signal_price"] - 1
         item = self.current_round
         if item:
-            round_return = item["pnl"] / item["max_invested"] if item.get("max_invested") else None
+            # 轮次收益率分母含两腿（个股腿 max_invested + ETF 腿 max_beta_invested，
+            # 由 _decompose_round 先行写入），与轮次行 return_rate / 模拟盘同口径。
+            round_return = round_return_rate(
+                item.get("pnl"), item.get("max_invested"),
+                item.get("max_beta_invested"),
+            )
             diagnostic["round_return"] = round_return
             if signal and signal.get("price_return") is not None and round_return is not None:
                 diagnostic["return_gap"] = round_return - signal["price_return"]
@@ -1633,8 +1770,10 @@ class FunnelRotationBacktest:
             item["pnl"] = money(self.account.equity - item["start_equity"])
             item["close_reason"] = self.strategy.close_reason or "整体止盈/事件熔断"
             item["t_net_profit"] = money(self.account.t_net_profit - item["t_net_profit_start"])
-            item["close_diagnostic"] = self._build_close_diagnostic(close_fill, bar)
+            # 先分腿（写入 max_beta_invested / beta_pnl / stock_pnl 等），再构建止盈执行
+            # 诊断——诊断里的 round_return 分母要含 ETF 腿峰值占用资金（round_return_rate）。
             self._decompose_round(item, bar.date)
+            item["close_diagnostic"] = self._build_close_diagnostic(close_fill, bar)
             item.pop("_deep_loss_start_session", None)
             self.events.append({
                 "date": bar.date, "type": "ROUND_CLOSED", "round_id": item["id"],
@@ -1795,11 +1934,42 @@ class FunnelRotationBacktest:
                 # O(1) 取当日日线（_bars_for 已建 {date: bar}），替代逐元素线性查找。
                 bar = self._held_bar_by_date.get(date_str)
                 if bar is not None:
-                    # 日线 bar 只负责隔夜 NEXT_OPEN 撮合（漏斗建仓/加仓/清仓信号次开执行，
-                    # 保留漏斗原有建仓语义）；随后 5 分钟 bar 走 NEXT_BAR 做日内 T。
-                    fills = self.account.process_bar(bar, modes={"NEXT_OPEN"})
-                    self._handle_fills(fills, session_index, bar)
-                    self.account.cancel_open_orders("T+1开盘未成交取消", modes={"NEXT_OPEN"})
+                    # 跨基准一致性闸门：日线开盘价须与当日首个 5 分钟开盘价同基准。
+                    # 偏差超阈说明某套数据复权/尺度坏了（如 adj_factor 倒挂），若照单
+                    # 成交会跨基准撮合、凭空造出假盈亏。命中则拒单记异常，不建仓/不清仓。
+                    m5_today = intraday_by_date.get(date_str) or []
+                    dev = detect_cross_basis_mismatch(bar, m5_today)
+                    if dev is not None and dev > CROSS_BASIS_MAX_DEV:
+                        # 跨基准数据异常：放行卖出（让持仓能退出，不困住资金），
+                        # 撤销买入（不让新资金建仓/加仓进幻影仓）。5 分钟做 T 仍照常，
+                        # 但因买入被撤、无持仓时 on_intraday 的 T 买入也不会成交。
+                        buys = self.account.cancel_open_orders(
+                            "跨基准数据异常拒买", modes={"NEXT_OPEN"}, sides={"BUY"})
+                        sells = self.account.process_bar(bar, modes={"NEXT_OPEN"}, sides={"SELL"})
+                        self._handle_fills(sells, session_index, bar)
+                        entry = {
+                            "date": date_str, "symbol": current_symbol,
+                            "name": self.name_by_code.get(current_symbol, ""),
+                            "daily_open": price(bar.open),
+                            "m5_open": price(m5_today[0].open),
+                            "deviation": round(dev, 4),
+                            "rejected_buys": buys,
+                            "action": "日线开盘价与5分钟价跨基准异常：拒买（放行卖出）",
+                        }
+                        self.data_anomalies.append(entry)
+                        self.events.append({
+                            "date": date_str, "type": "DATA_ANOMALY",
+                            "symbol": current_symbol, "deviation": round(dev, 4),
+                            "daily_open": price(bar.open),
+                            "m5_open": price(m5_today[0].open),
+                            "rejected_buys": buys,
+                        })
+                    else:
+                        # 日线 bar 只负责隔夜 NEXT_OPEN 撮合（漏斗建仓/加仓/清仓信号次开执行，
+                        # 保留漏斗原有建仓语义）；随后 5 分钟 bar 走 NEXT_BAR 做日内 T。
+                        fills = self.account.process_bar(bar, modes={"NEXT_OPEN"})
+                        self._handle_fills(fills, session_index, bar)
+                        self.account.cancel_open_orders("T+1开盘未成交取消", modes={"NEXT_OPEN"})
                     # 「截至当日」的日线历史：bars 升序，用 bisect 一次切到当日（含），
                     # 替代每根 5 分钟 bar 都对全量 bars 的线性重过滤。切片含当日日线，
                     # 与旧 `item.date <= date_str` 完全一致（on_daily 用 history[-1]=当日）。
@@ -1812,7 +1982,6 @@ class FunnelRotationBacktest:
                     index_bars = self.index_history.get(board, [])
                     index_history = index_bars[: bisect_right(index_dates, date_str)]
                     # 5 分钟做 T：逐根喂 on_intraday（信号下一 5 分钟 bar 开盘撮合）。
-                    m5_today = intraday_by_date.get(date_str, [])
                     if m5_today:
                         # 做 T 准入的振幅/换手：用「当日至今累计」而非当日全天值，避免未来函数。
                         # 盘中逐根决策时点只能看到已收盘 5 分钟 bar，全天振幅/全天换手在盘中
@@ -2042,6 +2211,22 @@ class FunnelRotationBacktest:
             "beta_last_exit_reason": self._beta_last_exit_reason,
         }
 
+    def _summarize_data_anomalies(self) -> None:
+        """把 data_anomalies 汇总成 warnings 顶部一条总提示（去重、就地修改 warnings）。
+
+        独立成方法便于单测：无需构造完整引擎/净值曲线，只看「异常列表 → warnings 汇总」。
+        """
+        if not self.data_anomalies:
+            return
+        n_codes = len({a["symbol"] for a in self.data_anomalies})
+        summary = (
+            f"数据异常：{len(self.data_anomalies)} 笔成交因「日线价与 5 分钟价跨基准偏差>"
+            f"{CROSS_BASIS_MAX_DEV:.0%}」被拒绝（涉及 {n_codes} 只标的），"
+            f"详见 data_anomalies 列表——建议核查这些标的的复权/日线数据"
+        )
+        if summary not in self.warnings:
+            self.warnings.insert(0, summary)
+
     def _finalize(self, equity_curve: list[dict[str, Any]], used_dates: list[str],
                   status: str) -> dict[str, Any]:
         """收尾并生成报告。CANCELLED 保留未闭合轮次为 OPEN、不强行结束，用于断点续传。"""
@@ -2107,6 +2292,8 @@ class FunnelRotationBacktest:
         )
         screening_count = len(self._trail)
         beta = self._beta_summary()
+        # 数据异常汇总：有跨基准异常时在 warnings 顶部加一条总提示（去重）。
+        self._summarize_data_anomalies()
         if beta["enabled"]:
             metrics["beta_pnl"] = beta["pnl"]
             metrics["beta_trade_count"] = beta["trade_count"]
@@ -2146,6 +2333,9 @@ class FunnelRotationBacktest:
             "withdrawals": [item.to_dict() for item in self.account.withdrawals],
             "rounds": self.rounds, "events": self.events,
             "warnings": list(dict.fromkeys(self.warnings)), "data_info": data_info,
+            # 数据异常清单（独立告警）：跨基准一致性闸门命中的标的/日期/偏差，
+            # 供前端单独面板展示「哪些成交因数据异常被拒」，与普通 warnings 分列。
+            "data_anomalies": self.data_anomalies,
         }
 
 

@@ -8,6 +8,20 @@ export const money = (value?: number | null, digits = 2): string => {
   }).format(value);
 };
 
+/** ETF / 场内基金代码判断：15x/16x（深市基金）、51x/56x/58x（沪市基金）。
+ *  ETF 单价低（如 1.73 元），两位小数会把 0.4 分的真实价差抹平（显示买卖同价却有盈亏），
+ *  故价格展示需 4 位小数。个股单价高，两位足够。 */
+export const isFundSymbol = (symbol?: string | null): boolean => {
+  const code = (symbol ?? '').replace(/^(?:SH|SZ|BJ)\.?/i, '');
+  return /^(15|16|51|56|58)/.test(code);
+};
+
+/** 成交/委托价格展示精度：ETF（场内基金）4 位，个股 2 位。 */
+export const priceDigits = (symbol?: string | null, purpose?: string | null): number => {
+  if (purpose && purpose.toLowerCase() === 'beta') return 4;
+  return isFundSymbol(symbol) ? 4 : 2;
+};
+
 export const number = (value?: number | null, digits = 2): string => {
   if (value === undefined || value === null || !Number.isFinite(value)) return '—';
   return new Intl.NumberFormat('zh-CN', {
