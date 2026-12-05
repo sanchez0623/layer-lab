@@ -431,20 +431,22 @@ class BacktestJobManager:
                     # （GET /api/backtests/{id}）。多账户：逐份打标保存，批次摘要落作业行。
                     if account_count <= 1 and reports:
                         reports[0]["id"] = job_id
-                    # 「落报告 → 置 COMPLETED → 删检查点」必须在一把锁内原子完成：
-                    # on_progress 在锁内「检查 status==RUNNING → 写检查点」，若这里分两次
-                    # 持锁，多账户并发下一个滞留的 on_progress 可能在「已置 COMPLETED、
-                    # 还没删检查点」的间隙把检查点又写回去，留下孤儿检查点（CI 偶发复现
-                    # test_multi_account_job_produces_one_report_per_account）。用 manager 的
-                    # self._lock（与 storage 自己的锁是两把，不会死锁）把三步原子化后，
-                    # 滞留回调要么在置终态前完整写完、要么看到非 RUNNING 直接 return。
+                    # 「落报告 → 删检查点 → 置 COMPLETED」必须在一把锁内原子完成，且
+                    # **顺序不能反**：终态必须最后落库。原因——wait_for_terminal 等外部
+                    # 观察者轮询 get_job **不持本锁**，一旦看到 COMPLETED 就立刻断言/操作
+                    # （如「完成后清检查点」）。若先置 COMPLETED 再删检查点，存在「状态已
+                    # 可见、检查点还没删」的窗口，观察者会读到残留检查点（CI 偶发复现
+                    # test_*_completes_with_callback）。把删检查点放在置终态之前，终态一
+                    # 可见检查点必然已清。用 self._lock（manager 锁，与 storage 锁是两把，
+                    # 不会死锁）原子化，滞留的 on_progress 要么在块前完整写完（随即被删）、
+                    # 要么在块后看到非 RUNNING 直接 return，不会再插入写检查点。
                     with self._lock:
                         summary = execution.on_complete(reports)
+                        self._storage.delete_checkpoint(job_id)
                         self._storage.update_job(
                             job_id, status="COMPLETED", progress=100.0,
                             result=summary if isinstance(summary, dict) else None,
                         )
-                        self._storage.delete_checkpoint(job_id)
             except Exception as cause:  # noqa: BLE001 任务线程兜底，错误落库供前端展示
                 self._storage.update_job(job_id, status="FAILED", error=str(cause))
             finally:
