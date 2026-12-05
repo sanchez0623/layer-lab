@@ -1453,3 +1453,27 @@ export interface AuthLoginResponse {
 export interface AuthMeResponse {
   username: string;
 }
+
+/* ---------- 回测耗时日志（perf-logs，独立界面 #/backtest/<id>/perf） ---------- */
+
+/** 单次慢样本明细：seconds 为该次调用耗时（秒），detail 为埋点附带的上下文（日期 / 标的等，结构不固定）。 */
+export interface PerfSlowSample {
+  seconds: number;
+  detail?: unknown;
+}
+
+/** 单个 operation 的耗时聚合行。聚合累计（count/total/max）无条件记录，slow_samples 仅存 ≥ 阈值的单次样本。 */
+export interface PerfLog {
+  operation: string;
+  count: number;
+  total_ms: number;
+  max_ms: number;
+  /** 后端落库为 JSON 串、查询端点可能已解析为数组，前端统一在页面内归一化。 */
+  slow_samples?: PerfSlowSample[] | string | null;
+}
+
+/** GET /api/backtests/{id}/perf-logs 响应：按 total_ms 降序的各 operation 聚合 + 全部累计总耗时。 */
+export interface PerfLogsResponse {
+  logs: PerfLog[];
+  total_ms: number;
+}

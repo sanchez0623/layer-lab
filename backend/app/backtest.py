@@ -17,6 +17,7 @@ from .broker import BrokerAccount, add_position_buy_cost, allocate_ledger_on_sel
 from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, price, utc_now
 from .etf_data import cache_path as etf_cache_path
 from .etf_data import ensure_etf_bars
+from .perf_timing import PerfTimingsCollector
 from .screener import ScreenerConfig, run_screener
 from .strategy import LayeredTStrategy
 from .trading_rules import rules_for
@@ -1088,6 +1089,10 @@ class FunnelRotationBacktest:
         self._beta_entry_date: str | None = None
         self._beta_last_exit_reason: str | None = None
         self._beta_source = ""
+        # 回测耗时计时器：各阶段（prepare_data / screen_daily / finalize_metrics…）
+        # 低开销计时，收尾在 _finalize 里 drain() 成可 JSON 化结构随报告回父进程落库。
+        # 必须在 _prepare_data() 之前创建，才能覆盖数据准备阶段的耗时。
+        self.perf = PerfTimingsCollector()
         self._prepare_data()
         # 交易日 → 序号：beta 冷却按「平仓后第 N 个交易日」计，避免逐日扫 timeline。
         self._timeline_index: dict[str, int] = {
@@ -1105,6 +1110,11 @@ class FunnelRotationBacktest:
         return Path(os.environ.get("WB_DATA_DIR", str(default)))
 
     def _prepare_etf(self) -> None:
+        """装入 ETF 日线（计时外壳）：优先本地缓存，缺失时联网补采一次并落盘。"""
+        with self.perf.record("prepare_etf", detail={"symbol": self.etf_symbol}):
+            self._prepare_etf_impl()
+
+    def _prepare_etf_impl(self) -> None:
         """装入 ETF 日线：优先本地缓存，缺失时联网补采一次并落盘。"""
         start = self.timeline[0] if self.timeline else None
         end = self.timeline[-1] if self.timeline else None
@@ -1393,6 +1403,11 @@ class FunnelRotationBacktest:
     # -- 数据准备 ---------------------------------------------------------
 
     def _prepare_data(self) -> None:
+        """数据准备（计时外壳）：读入候选清单、板块指数与交易日时间线。"""
+        with self.perf.record("prepare_data"):
+            self._prepare_data_impl()
+
+    def _prepare_data_impl(self) -> None:
         """读入候选清单、板块指数与交易日时间线（不联网、不打 baostock）。
 
         内存关键：不再一次性把全池候选的日线读进 self.history（2G ECS 上全池
@@ -1427,15 +1442,15 @@ class FunnelRotationBacktest:
         # 才显式设 LAYERLAB_DAILY_PANEL=1 启用预加载。
         _daily_loader = getattr(self.store, "load_daily_panel", None)
         _daily_panel_enabled = os.getenv("LAYERLAB_DAILY_PANEL", "").strip() in ("1", "true", "True")
-        self._daily_panel = (
-            _daily_loader(
-                codes,
-                start=self.start_date.isoformat() if self.start_date else None,
-                end=self.end_date.isoformat() if self.end_date else None,
-            )
-            if _daily_loader is not None and _daily_panel_enabled
-            else None
-        )
+        self._daily_panel = None
+        if _daily_loader is not None and _daily_panel_enabled:
+            # 日线面板一次性预加载（内存护栏开启时才走），单独计时供耗时日志展示。
+            with self.perf.record("load_daily_panel"):
+                self._daily_panel = _daily_loader(
+                    codes,
+                    start=self.start_date.isoformat() if self.start_date else None,
+                    end=self.end_date.isoformat() if self.end_date else None,
+                )
         # 有日线的候选数（供报告展示；仅计数，不驻留 Bar）。
         self.codes_with_daily = self.store.count_codes_with_daily(codes)
         if not self.codes_with_daily or not self.timeline:
@@ -1449,12 +1464,14 @@ class FunnelRotationBacktest:
         ).isoformat()
         index_end = self.timeline[-1]
         self.index_history: dict[str, list[Bar]] = {}
-        for board in self.screener_config.boards:
-            index_code = BOARD_INDEX[board]
-            self.index_history[board] = self.store.load_index(
-                index_code, max_rows=4000,
-                start=index_start, end=index_end,
-            )
+        # 板块指数日线预加载（L0 门 + 大盘门），整段计时（覆盖所有板块）。
+        with self.perf.record("prepare_index_history"):
+            for board in self.screener_config.boards:
+                index_code = BOARD_INDEX[board]
+                self.index_history[board] = self.store.load_index(
+                    index_code, max_rows=4000,
+                    start=index_start, end=index_end,
+                )
         # 年化收益率「买入持有」三基准指数日线：000300/000905 不一定在 universe.db，
         # 缺失时回退 market.fetch_index_daily_by_code（内部先试 quan 缓存→baostock→tencent）。
         # 窗口与板块指数一致（start 前推 _INDEX_LOOKBACK_BUFFER_DAYS，end=timeline[-1]）。
@@ -1485,14 +1502,15 @@ class FunnelRotationBacktest:
         ``fetch_index_daily_by_code``（内部先试 quan 缓存→baostock→tencent），
         用其兜底；任何异常都降级为空列表（三基准缺数据时占位 0.0，不抛错）。
         """
-        bars = self.store.load_index(code, max_rows=4000, start=index_start, end=index_end)
-        if not bars and self.market is not None and hasattr(self.market, "fetch_index_daily_by_code"):
-            try:
-                fetched, _ = self.market.fetch_index_daily_by_code(code, index_start, index_end)
-                bars = list(fetched or [])
-            except Exception:
-                bars = []
-        return bars
+        with self.perf.record("load_index_series", detail={"code": code}):
+            bars = self.store.load_index(code, max_rows=4000, start=index_start, end=index_end)
+            if not bars and self.market is not None and hasattr(self.market, "fetch_index_daily_by_code"):
+                try:
+                    fetched, _ = self.market.fetch_index_daily_by_code(code, index_start, index_end)
+                    bars = list(fetched or [])
+                except Exception:
+                    bars = []
+            return bars
 
     def _compute_buy_hold_benchmarks(self) -> list[dict[str, Any]]:
         """三基准买入持有收益（供年化收益率对比）；空时间线返回空列表。"""
@@ -1511,22 +1529,23 @@ class FunnelRotationBacktest:
         这里从 turnover_daily.parquet（BaoStock 日线 turn，见 gen_turnover_parquet.py）
         按日期填充——与模拟盘实时快照换手同口径（架构原则 1）。
         """
-        start = end = None
-        if self.timeline:
-            start = (
-                datetime.fromisoformat(self.timeline[0]).date()
-                - timedelta(days=_DAILY_LOOKBACK_BUFFER_DAYS)
-            ).isoformat()
-            end = self.timeline[-1]
-        bars = self.store.load_history(
-            [code], max_rows=_DAILY_WINDOW_MAX_ROWS, start=start, end=end,
-        ).get(code, [])
-        turn_map = self._daily_turnover(code)
-        if turn_map:
-            for bar in bars:
-                if bar.turnover_rate is None:
-                    bar.turnover_rate = turn_map.get(bar.date)
-        return bars
+        with self.perf.record("load_bars", detail={"code": code}):
+            start = end = None
+            if self.timeline:
+                start = (
+                    datetime.fromisoformat(self.timeline[0]).date()
+                    - timedelta(days=_DAILY_LOOKBACK_BUFFER_DAYS)
+                ).isoformat()
+                end = self.timeline[-1]
+            bars = self.store.load_history(
+                [code], max_rows=_DAILY_WINDOW_MAX_ROWS, start=start, end=end,
+            ).get(code, [])
+            turn_map = self._daily_turnover(code)
+            if turn_map:
+                for bar in bars:
+                    if bar.turnover_rate is None:
+                        bar.turnover_rate = turn_map.get(bar.date)
+            return bars
 
     def _daily_turnover(self, code: str) -> dict[str, float]:
         """某标的的 {date: 当日日线换手率}，来自同目录 turnover_daily.parquet（懒加载）。"""
@@ -1574,12 +1593,14 @@ class FunnelRotationBacktest:
             return []
         if self._held_m5_code == code:
             return self._held_m5_bars
-        start = self.start_date.isoformat() if self.start_date else None
-        end = self.end_date.isoformat() if self.end_date else None
-        bars = self.quan.load_minute5(code, max_rows=None, start=start, end=end)
-        self._held_m5_code = code
-        self._held_m5_bars = bars
-        return bars
+        # 只对 cache-miss（真去读 5 分钟数据）计时，命中单条目缓存不计。
+        with self.perf.record("load_intraday_m5", detail={"code": code}):
+            start = self.start_date.isoformat() if self.start_date else None
+            end = self.end_date.isoformat() if self.end_date else None
+            bars = self.quan.load_minute5(code, max_rows=None, start=start, end=end)
+            self._held_m5_code = code
+            self._held_m5_bars = bars
+            return bars
 
     def _intraday_by_date(self, code: str) -> dict[str, list[Bar]]:
         """某标的的 {date: [5分钟bar]}，供 run() 按日取当日分钟序列。"""
@@ -1795,12 +1816,16 @@ class FunnelRotationBacktest:
         # 选股名次：eligible 是 L0→L4 通过者按 (Chg20D, code) 升序的列表，
         # 取第 pick_index 名；eligible 不足该名次时回退第一名（记录实际名次 pick_rank）。
         def _compute() -> Any:
-            return run_screener(
-                self.store, self.market, self.screener_config,
-                as_of=as_of, include_realtime=False,
-                index_history=self.index_history,
-                daily_panel=getattr(self, "_daily_panel", None),
-            )
+            # 计时只包真正的筛选计算：多账户共享缓存命中时 _compute 不会被调用，
+            # 因此 screen_daily 只累计 cache-miss（真算），hit 不计入（口径见 perf_timing）。
+            # screen_daily 是高频操作，慢样本阈值单独降到 1s。
+            with self.perf.record("screen_daily", threshold=1.0, detail={"as_of": as_of}):
+                return run_screener(
+                    self.store, self.market, self.screener_config,
+                    as_of=as_of, include_realtime=False,
+                    index_history=self.index_history,
+                    daily_panel=getattr(self, "_daily_panel", None),
+                )
         # 多账户共享缓存：同一交易日的筛选只算一次，其余账户直接复用 eligible 切片。
         result = self.screen_cache.get(as_of, _compute) if self.screen_cache is not None else _compute()
         eligible = list(result.eligible or [])
@@ -1999,35 +2024,40 @@ class FunnelRotationBacktest:
                         running_high = running_low = None
                         cum_volume = 0.0
                         recent: list[Bar] = []
-                        for m5_index, m5 in enumerate(m5_today):
-                            m5_fills = self.account.process_bar(m5, modes={"NEXT_BAR"})
-                            self._handle_fills(m5_fills, session_index, m5)
-                            if self._round_just_closed:
-                                # 清仓当日不再建仓：轮动语义是「清仓→次日收盘重筛」，
-                                # 否则同日剩余 5 分钟 bar 会让策略立刻重新建仓，
-                                # 与次日清空 current_symbol 的换票逻辑冲突（持仓失去管理）。
-                                self.events.append({
-                                    "date": m5.date, "type": "ENTRY_DEFERRED",
-                                    "symbol": current_symbol,
-                                    "reason": "清仓当日不再建仓，次日收盘重新选股",
-                                })
-                                break
-                            self.account.mark(current_symbol, m5.close)
-                            recent.append(m5)
-                            # 随已收盘 m5 累积当日至今的 running_high/low 与累计成交量。
-                            running_high = m5.high if running_high is None else max(running_high, m5.high)
-                            running_low = m5.low if running_low is None else min(running_low, m5.low)
-                            cum_volume += m5.volume
-                            cum_amp = ((running_high - running_low) / prev_close) if prev_close else None
-                            # 流通股本可反推时用「累计量/流通股本」；否则降级为 None，
-                            # 让 _t_eligible 走「turnover is None → 不做T」路径（绝不退回全天值）。
-                            cum_turnover = (cum_volume / shares_out) if shares_out else None
-                            m5_requests = self.strategy.on_intraday(
-                                history[:-1], recent, m5, self.account,
-                                index_history=index_history, session_index=session_index,
-                                daily_amplitude=cum_amp, daily_turnover_rate=cum_turnover,
-                            )
-                            self._submit(m5_requests, m5.timestamp)
+                        # 逐日包块计时（不是逐 bar）：一天的所有 5 分钟撮合/做 T 决策
+                        # 记一次 run_intraday_loop，避免在内层 bar 循环里 record 拖慢热路径。
+                        with self.perf.record("run_intraday_loop", detail={
+                            "date": date_str, "symbol": current_symbol, "bars": len(m5_today),
+                        }):
+                            for m5_index, m5 in enumerate(m5_today):
+                                m5_fills = self.account.process_bar(m5, modes={"NEXT_BAR"})
+                                self._handle_fills(m5_fills, session_index, m5)
+                                if self._round_just_closed:
+                                    # 清仓当日不再建仓：轮动语义是「清仓→次日收盘重筛」，
+                                    # 否则同日剩余 5 分钟 bar 会让策略立刻重新建仓，
+                                    # 与次日清空 current_symbol 的换票逻辑冲突（持仓失去管理）。
+                                    self.events.append({
+                                        "date": m5.date, "type": "ENTRY_DEFERRED",
+                                        "symbol": current_symbol,
+                                        "reason": "清仓当日不再建仓，次日收盘重新选股",
+                                    })
+                                    break
+                                self.account.mark(current_symbol, m5.close)
+                                recent.append(m5)
+                                # 随已收盘 m5 累积当日至今的 running_high/low 与累计成交量。
+                                running_high = m5.high if running_high is None else max(running_high, m5.high)
+                                running_low = m5.low if running_low is None else min(running_low, m5.low)
+                                cum_volume += m5.volume
+                                cum_amp = ((running_high - running_low) / prev_close) if prev_close else None
+                                # 流通股本可反推时用「累计量/流通股本」；否则降级为 None，
+                                # 让 _t_eligible 走「turnover is None → 不做T」路径（绝不退回全天值）。
+                                cum_turnover = (cum_volume / shares_out) if shares_out else None
+                                m5_requests = self.strategy.on_intraday(
+                                    history[:-1], recent, m5, self.account,
+                                    index_history=index_history, session_index=session_index,
+                                    daily_amplitude=cum_amp, daily_turnover_rate=cum_turnover,
+                                )
+                                self._submit(m5_requests, m5.timestamp)
                         # 日终撤未成交的日内单（下一 5 分钟 bar 开盘模式），与 BacktestEngine 一致。
                         self.account.cancel_open_orders("日内订单日终取消", modes={"NEXT_BAR"})
                         t_trade_count += len(recent)
@@ -2280,16 +2310,18 @@ class FunnelRotationBacktest:
             if len(index_bars) >= 2 and index_bars[0].close > 0:
                 reference_symbol = self.index_history and BOARD_INDEX.get(board)
                 buy_hold_return = index_bars[-1].close / index_bars[0].close - 1
-        metrics = performance_metrics(
-            equity_curve, self.account.initial_cash, self.rounds,
-            [item.to_dict() for item in self.account.trades], self.account.total_fees,
-            self.account.t_net_profit, self.max_invested, self.max_float_loss,
-            buy_hold_return,
-            total_withdrawn=self.account.total_withdrawn,
-            withdrawn_count=len(self.account.withdrawals),
-            withdrawals=[item.to_dict() for item in self.account.withdrawals],
-            buy_hold_benchmarks=self._compute_buy_hold_benchmarks(),
-        )
+        # 业绩指标计算单独计时（finalize_metrics），含 buy_hold 基准重算。
+        with self.perf.record("finalize_metrics"):
+            metrics = performance_metrics(
+                equity_curve, self.account.initial_cash, self.rounds,
+                [item.to_dict() for item in self.account.trades], self.account.total_fees,
+                self.account.t_net_profit, self.max_invested, self.max_float_loss,
+                buy_hold_return,
+                total_withdrawn=self.account.total_withdrawn,
+                withdrawn_count=len(self.account.withdrawals),
+                withdrawals=[item.to_dict() for item in self.account.withdrawals],
+                buy_hold_benchmarks=self._compute_buy_hold_benchmarks(),
+            )
         screening_count = len(self._trail)
         beta = self._beta_summary()
         # 数据异常汇总：有跨基准异常时在 warnings 顶部加一条总提示（去重）。
@@ -2318,6 +2350,9 @@ class FunnelRotationBacktest:
             "reference_symbol": reference_symbol,
             "rotation_trail": self._trail,
             "beta": beta,
+            # 回测耗时日志：收尾一次性跨线程合并各阶段计时，随报告回父进程落库
+            # （引擎从不直接写主进程 sqlite）。作业层会把 save_checkpoint 计时并入此结构。
+            "perf_timings": self.perf.drain(),
         }
         return {
             "id": str(uuid.uuid4()), "name": self.name, "status": status,

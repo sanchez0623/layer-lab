@@ -19,8 +19,43 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from .domain import utc_now
+from .perf_timing import PerfTimingsCollector
 
 RESUMABLE_STATUSES = {"CANCELLED", "INTERRUPTED", "FAILED"}
+
+
+def merge_perf_timings(base: Any, extra: Any) -> dict[str, Any]:
+    """把作业层计时（如 save_checkpoint）并入引擎报告的 perf_timings 结构。
+
+    两边都是 :meth:`PerfTimingsCollector.drain` 的产物
+    （``{op: {count,total_seconds,max_seconds,mean_seconds,slow_samples}}``）。
+    作业层的 ``save_checkpoint`` 与引擎各阶段是不同 operation 键，正常互不重叠；
+    若同名（极端情况）则按 count/total 累加、max 取大、慢样本合并后取最慢 N 条，
+    保证不丢数据。
+    """
+    from .perf_timing import MAX_SLOW_SAMPLES
+
+    merged: dict[str, Any] = dict(base or {})
+    for op, stats in (extra or {}).items():
+        cur = merged.get(op)
+        if not cur:
+            merged[op] = stats
+            continue
+        count = int(cur.get("count", 0)) + int(stats.get("count", 0))
+        total = float(cur.get("total_seconds", 0.0)) + float(stats.get("total_seconds", 0.0))
+        merged[op] = {
+            "count": count,
+            "total_seconds": total,
+            "max_seconds": max(float(cur.get("max_seconds", 0.0)),
+                               float(stats.get("max_seconds", 0.0))),
+            "mean_seconds": (total / count) if count else 0.0,
+            "slow_samples": sorted(
+                list(cur.get("slow_samples") or []) + list(stats.get("slow_samples") or []),
+                key=lambda s: s.get("seconds", 0.0), reverse=True,
+            )[:MAX_SLOW_SAMPLES],
+        }
+    # 按累计耗时降序重排，保持展示端直接可用的顺序。
+    return dict(sorted(merged.items(), key=lambda kv: kv[1]["total_seconds"], reverse=True))
 
 
 class BacktestBusyError(RuntimeError):
@@ -275,6 +310,10 @@ class BacktestJobManager:
         # 这里用 holder 让闭包在触发时读到已构造好的引擎，避免引用未赋值的局部变量。
         # 多账户：states / progress / cursors 按 engine_index 分槽，各账户引擎并发回调互不覆盖。
         holder: dict[str, Any] = {"engines": [], "states": {}, "progress": {}, "cursors": {}}
+        # 作业层计时器：save_checkpoint 在作业层（不在引擎内）调用，单独用一个
+        # collector 记录；作业完成时把它的 drain() 并入各报告的 perf_timings。
+        # 每个作业新建一个，避免跨作业累加（manager 是长生命周期单例）。
+        checkpoint_perf = PerfTimingsCollector()
 
         def on_progress(engine_index: int, done: int, total: int,
                         cursor_date: str, engine_state: dict[str, Any],
@@ -319,11 +358,16 @@ class BacktestJobManager:
                 else:
                     row_account_state, row_strategy_state = account_state, strategy_state
                     row_cursor_index = engine_state.get("cursor_index")
-                self._storage.save_checkpoint(
-                    job_id, self._aggregate_cursor_date(holder, cursor_date),
-                    row_cursor_index, row_account_state, row_strategy_state,
-                    self._checkpoint_engine_state(holder, count),
-                )
+                # save_checkpoint 落盘计时（作业层操作，与引擎各阶段分属不同 operation 键）。
+                with checkpoint_perf.record("save_checkpoint", detail={
+                    "cursor_date": self._aggregate_cursor_date(holder, cursor_date),
+                    "engines": count,
+                }):
+                    self._storage.save_checkpoint(
+                        job_id, self._aggregate_cursor_date(holder, cursor_date),
+                        row_cursor_index, row_account_state, row_strategy_state,
+                        self._checkpoint_engine_state(holder, count),
+                    )
 
         def should_cancel() -> bool:
             return self._cancel_event.is_set()
@@ -363,6 +407,21 @@ class BacktestJobManager:
                         engine = engines[0] if engines else None
                         self._restore_from_checkpoint(engine, checkpoint)
                         reports = [engine.run(resume_state=resume_state)] if engine else []
+                # 把作业层 save_checkpoint 计时并入各报告的 perf_timings：引擎各阶段
+                # 计时已随报告回传（线程路径直接来自 engine.run，进程路径经 Pipe 回传），
+                # 这里再叠加作业层记录的 save_checkpoint（作为其中一个 operation 键）。
+                # 线程/进程模式 on_progress 都在父进程执行，故两种模式都能并入。
+                checkpoint_timings = checkpoint_perf.drain()
+                if checkpoint_timings:
+                    for report in reports:
+                        if not isinstance(report, dict):
+                            continue
+                        data_info = report.get("data_info")
+                        if not isinstance(data_info, dict):
+                            data_info = report["data_info"] = {}
+                        data_info["perf_timings"] = merge_perf_timings(
+                            data_info.get("perf_timings"), checkpoint_timings,
+                        )
                 account_count = int(holder.get("count") or len(reports))
                 if any(report.get("status") == "CANCELLED" for report in reports):
                     self._storage.update_job(job_id, status="CANCELLED",
@@ -372,12 +431,22 @@ class BacktestJobManager:
                     # （GET /api/backtests/{id}）。多账户：逐份打标保存，批次摘要落作业行。
                     if account_count <= 1 and reports:
                         reports[0]["id"] = job_id
-                    summary = execution.on_complete(reports)
-                    self._storage.update_job(
-                        job_id, status="COMPLETED", progress=100.0,
-                        result=summary if isinstance(summary, dict) else None,
-                    )
-                    self._storage.delete_checkpoint(job_id)
+                    # 「落报告 → 删检查点 → 置 COMPLETED」必须在一把锁内原子完成，且
+                    # **顺序不能反**：终态必须最后落库。原因——wait_for_terminal 等外部
+                    # 观察者轮询 get_job **不持本锁**，一旦看到 COMPLETED 就立刻断言/操作
+                    # （如「完成后清检查点」）。若先置 COMPLETED 再删检查点，存在「状态已
+                    # 可见、检查点还没删」的窗口，观察者会读到残留检查点（CI 偶发复现
+                    # test_*_completes_with_callback）。把删检查点放在置终态之前，终态一
+                    # 可见检查点必然已清。用 self._lock（manager 锁，与 storage 锁是两把，
+                    # 不会死锁）原子化，滞留的 on_progress 要么在块前完整写完（随即被删）、
+                    # 要么在块后看到非 RUNNING 直接 return，不会再插入写检查点。
+                    with self._lock:
+                        summary = execution.on_complete(reports)
+                        self._storage.delete_checkpoint(job_id)
+                        self._storage.update_job(
+                            job_id, status="COMPLETED", progress=100.0,
+                            result=summary if isinstance(summary, dict) else None,
+                        )
             except Exception as cause:  # noqa: BLE001 任务线程兜底，错误落库供前端展示
                 self._storage.update_job(job_id, status="FAILED", error=str(cause))
             finally:

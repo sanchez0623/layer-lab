@@ -1787,6 +1787,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <Button variant="outline" size="sm" onClick={applyReportToForm}><FlaskConical />带入回测</Button>
                     <Button variant="outline" size="sm" onClick={() => void exportCsv('trades')} disabled={exporting !== null}><ArrowDownToLine />{exporting === 'trades' ? '导出中' : '导出成交'}</Button>
                     <Button variant="outline" size="sm" onClick={() => void exportCsv('orders')} disabled={exporting !== null}><ArrowDownToLine />{exporting === 'orders' ? '导出中' : '导出委托'}</Button>
+                    <Button variant="outline" size="sm" onClick={() => { window.location.hash = `#/backtest/${encodeURIComponent(report.id)}/perf`; }}><Gauge />耗时分析</Button>
                     <Button variant="destructive" size="sm" onClick={() => setPendingDelete({ id: report.id, name: report.name })} disabled={deletingId === report.id}><Trash2 />{deletingId === report.id ? '删除中' : '删除报告'}</Button>
                   </div>
                 </div>
