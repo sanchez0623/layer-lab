@@ -646,7 +646,7 @@ export default function PaperPage() {
   const etfStop = account?.config?.etf_hard_stop_pct ?? 0.06;
   const etfDev = account?.config?.etf_entry_max_deviation ?? 0;
   const etfCooldown = account?.config?.etf_reentry_cooldown_days ?? 0;
-  // 加仓按档位「先松后紧」：A3 浮亏信号严格度随 16 笔序列档位逐级叠加（档4 = 原始 A3）。
+  // 加仓按档位「先松后紧」：A3 浮亏信号严格度随 16 笔序列档位逐级叠加（档4 最严，缩量收紧）。
   const [savingTier, setSavingTier] = useState(false);
   const tierStrict = account?.config?.add_tier_strict ?? true;
   const toggleTierStrict = async (checked: boolean) => {
@@ -655,7 +655,7 @@ export default function PaperPage() {
     try {
       const next = await api.updateAccountConfig(account.id, { add_tier_strict: checked });
       setAccount(next);
-      toast.success(checked ? '加仓档位分级已开启：A3 由松到紧逐档加严。' : '加仓档位分级已关闭：全档统一原始 A3。');
+      toast.success(checked ? '加仓档位分级已开启：A3 由松到紧逐档加严。' : '加仓档位分级已关闭：全档统一为完整 A3（含此前破新低前置）。');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '加仓档位分级更新失败。');
     } finally {
@@ -1661,12 +1661,12 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="加仓按档位 · 先松后紧" description="A3 浮亏加仓信号随 16 笔序列档位逐级加严：早期小仓易加让资金打满，后段高门槛封顶暴露。浮盈右侧回撤 5% 的加仓在所有档位保持不变；关闭则全档统一原始 A3。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{tierStrict ? '逐档加严' : '全档统一'}</span><Switch checked={tierStrict} onCheckedChange={(checked) => void toggleTierStrict(checked)} disabled={savingTier} /></div>}>
+            <Panel className="mb-3" title="加仓按档位 · 先松后紧" description="A3 浮亏加仓信号随 16 笔序列档位逐级加严：早期小仓易加让资金打满，后段高门槛封顶暴露。浮盈右侧回撤 5% 的加仓在所有档位保持不变；关闭则全档统一为完整 A3（含此前破新低前置）。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{tierStrict ? '逐档加严' : '全档统一'}</span><Switch checked={tierStrict} onCheckedChange={(checked) => void toggleTierStrict(checked)} disabled={savingTier} /></div>}>
               <div className="grid gap-1.5 text-[11px] sm:grid-cols-2">
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1 · 10万</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档2 · 20万</strong> · + 收盘站回前3日低点</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3 · 30万</strong> · + 此前破过新低</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档4 · 40万</strong> · 最严：+ 缩量 &lt; 5日均量 × 0.5（原始 A3）</div>
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3 · 30万</strong> · + 此前破过新低（关闭 a3_require_new_low 时不要求，此时与档2 相同）</div>
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档4 · 40万</strong> · 最严：+ 缩量 &lt; 5日均量 × {number(account.config.oversold_volume_ratio ?? 0.8, 2)}</div>
               </div>
               <p className="mt-2 text-[10px] leading-4 text-muted-foreground">开关保存后下一根 K 线起生效；仅影响浮亏 A3 分支。对应配置字段 add_tier_strict（回测页同步可调，可先回测验证）。</p>
               <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
@@ -1954,7 +1954,7 @@ export default function PaperPage() {
                 <span>平均单轮 <b className={cn('font-mono', strategyMetrics.avg_round_return == null ? 'text-foreground' : strategyMetrics.avg_round_return >= 0 ? 'text-destructive' : 'text-success')}>{strategyMetrics.avg_round_return != null ? signedPercent(strategyMetrics.avg_round_return) : '—'}</b></span>
                 <span>平均持有 <b className="font-mono text-foreground">{strategyMetrics.avg_holding_days != null ? `${number(strategyMetrics.avg_holding_days, 1)} 日` : '—'}</b></span>
                 <span>做 T 净贡献 <b className="font-mono text-foreground">{signedMoney(strategyMetrics.t_net_profit)}</b></span>
-                <span>平均加仓 <b className="font-mono text-foreground">{strategyMetrics.installment_avg != null ? `${number(strategyMetrics.installment_avg, 1)} 笔` : '—'}</b></span>
+                <span>平均建仓 <b className="font-mono text-foreground">{strategyMetrics.installment_avg != null ? `${number(strategyMetrics.installment_avg, 1)} 笔` : '—'}</b></span>
                 <span>退出原因 <b className="font-mono text-foreground">{Object.entries(strategyMetrics.close_reason_distribution).map(([reason, count]) => `${reason}×${count}`).join(' / ') || '—'}</b></span>
               </div>
             )}
@@ -2019,7 +2019,7 @@ export default function PaperPage() {
                             <div className="grid gap-2 py-1 lg:grid-cols-2">
                               <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
                                 <span>峰值投入 <b className="font-mono text-foreground">{money(round.max_invested)}</b></span>
-                                <span>加仓 <b className="font-mono text-foreground">{integer(round.installment_count)} 笔</b></span>
+                                <span>建仓 <b className="font-mono text-foreground">{integer(round.installment_count)} 笔</b></span>
                                 <span>做 T 净贡献 <b className="font-mono text-foreground">{signedMoney(round.t_net_profit)}</b></span>
                                 {round.pnl == null && <span className="text-warning">无逐日净值快照，净盈亏与三腿未计算</span>}
                               </div>
