@@ -255,7 +255,11 @@ def test_old_report_backfills_extended_metrics_on_read(api):
 
 
 def test_new_report_keeps_persisted_extended_metrics(api):
-    """新报告 payload 已含三键：读取端点不覆盖（setdefault 语义）。"""
+    """新报告 payload 已含三键：读取端点不覆盖（setdefault 语义）。
+
+    robustness 这里带上完整的含 ``loss_adjusted`` 结构（3.11.0 起新报告的真实形态），
+    读取端点应原样保留、不重算覆盖。
+    """
     application, client = api
     report = {
         "id": "bt-new", "name": "新报告", "status": "COMPLETED",
@@ -263,7 +267,15 @@ def test_new_report_keeps_persisted_extended_metrics(api):
         "metrics": {
             "initial_cash": 1_000_000.0, "total_fees": 0.0, "t_net_profit": 0.0,
             "max_invested": 1_000_000.0, "max_float_loss": 0.0, "buy_hold_return": 0.0,
-            "xirr_annualized": 0.42, "robustness": {"net_profit": 1.0},
+            "xirr_annualized": 0.42,
+            "robustness": {
+                "excluded_best_month_pnl": 0.0, "excluded_top3_win_pnl": 0.0,
+                "net_profit": 1.0, "total_return": 0.2, "annualized_return": 0.2,
+                "loss_adjusted": {
+                    "excluded_top3_loss_pnl": 0.0, "net_profit": 1.0,
+                    "total_return": 0.2, "annualized_return": 0.2,
+                },
+            },
             "underwater": {"longest_underwater_days": 7},
         },
         "equity_curve": [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_200_000.0)],
@@ -274,5 +286,41 @@ def test_new_report_keeps_persisted_extended_metrics(api):
 
     body = client.get("/api/backtests/bt-new").json()
     assert body["metrics"]["xirr_annualized"] == 0.42  # 未被重算覆盖
-    assert body["metrics"]["robustness"] == {"net_profit": 1.0}
+    assert body["metrics"]["robustness"]["net_profit"] == 1.0  # 未被重算覆盖
+    assert body["metrics"]["robustness"]["loss_adjusted"]["net_profit"] == 1.0
     assert body["metrics"]["underwater"] == {"longest_underwater_days": 7}
+
+
+def test_old_report_backfills_loss_adjusted_on_read(api):
+    """3.11.0 前的旧报告：robustness 存在但缺 loss_adjusted → 读取时重算补上。"""
+    application, client = api
+    curve = [
+        _point("2025-01-02", 1_000_000.0),
+        _point("2025-12-31", 1_120_000.0),
+    ]
+    report = {
+        "id": "bt-pre-311", "name": "旧报告", "status": "COMPLETED",
+        "created_at": "2026-01-01T00:00:00", "config": {"initial_cash": 1_000_000.0},
+        "metrics": {
+            "initial_cash": 1_000_000.0, "total_fees": 0.0, "t_net_profit": 0.0,
+            "max_invested": 1_000_000.0, "max_float_loss": 0.0, "buy_hold_return": 0.0,
+            # 旧 robustness：只有剔盈利口径，没有 loss_adjusted 块。
+            "robustness": {
+                "excluded_best_month_pnl": 0.0, "excluded_top3_win_pnl": 0.0,
+                "net_profit": 1.0, "total_return": 0.2, "annualized_return": 0.2,
+            },
+        },
+        "equity_curve": curve, "trades": [], "orders": [],
+        # 一个盈利轮 + 一个亏损轮，让重算能算出非零的剔亏损口径。
+        "rounds": [_round("R001", 150_000.0), _round("R002", -30_000.0)],
+        "events": [], "warnings": [], "withdrawals": [],
+        "data_info": {"mode": "funnel_rotation"},
+    }
+    application.state.storage.save_backtest(report)
+
+    body = client.get("/api/backtests/bt-pre-311").json()
+    la = body["metrics"]["robustness"]["loss_adjusted"]
+    assert la is not None
+    assert la["excluded_top3_loss_pnl"] == pytest.approx(-30_000.0)
+    # 剔亏损版净利 = 完整净利 12 万 - (-3 万) = 15 万。
+    assert la["net_profit"] == pytest.approx(150_000.0)
