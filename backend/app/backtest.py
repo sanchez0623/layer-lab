@@ -659,29 +659,19 @@ def performance_metrics(
     underwater = cashflow_adjusted["underwater"]
     # 注意区分：逐行写回 equity_curve 的 item["drawdown"]（上方 L~491）保持**原始口径**，
     # 供前端画原始净值曲线的回撤着色，不受提现调整影响；只有 underwater 块换成了调整口径。
-    # 稳健性版本：剔除最佳自然月 + 最大 3 笔盈利轮次后重算，看收益是否靠少数极端项撑起。
+    # 稳健性版本：同时剔除「最大 3 笔盈利」与「最大 3 笔亏损」轮次后重算，看收益
+    # 是否靠少数极端项（无论是暴赚还是巨亏）撑起/拖累——双向剔比单向剔盈利更完整。
     monthly_list = monthly_breakdown(equity_curve, initial_cash, withdrawals)
     # 闲置资金逆回购总收益（Σ equity_curve.repo_income）：仅开启逆回购时有值，
     # 自然已含在权益里，这里单独给出供「总收益」块展示构成。
     repo_income_total = money(sum(float(item.get("repo_income") or 0.0) for item in equity_curve))
-    best_month_pnl = max((float(row["pnl"]) for row in monthly_list), default=0.0)
     top3_win_pnl = sum(item["pnl"] for item in sorted(wins, key=lambda row: row["pnl"], reverse=True)[:3])
-    robust_net_profit = net_profit - best_month_pnl - top3_win_pnl
+    top3_loss_pnl = sum(item["pnl"] for item in sorted(losses, key=lambda row: row["pnl"])[:3])
+    robust_net_profit = net_profit - top3_win_pnl - top3_loss_pnl  # top3_loss 为负，减负＝加回最伤亏损
     robust_total_return = (initial_cash + robust_net_profit) / initial_cash - 1 if initial_cash > 0 else 0.0
     robust_annualized = (
         (initial_cash + robust_net_profit) / initial_cash
     ) ** (365 / elapsed_days) - 1 if initial_cash > 0 and initial_cash + robust_net_profit > 0 else -1.0
-    # 亏损端对称口径：剔除「最大 3 笔亏损轮次」后重算。上面的稳健版只剔盈利极端项，
-    # 只回答「收益是否靠少数盈利撑起」；这里补上亏损端，回答「去掉最伤的几笔亏损后，
-    # 收益底子如何」——单向剔盈利会低估成色，双向并列看才完整。
-    top3_loss_pnl = sum(item["pnl"] for item in sorted(losses, key=lambda row: row["pnl"])[:3])
-    loss_adj_net_profit = net_profit - top3_loss_pnl  # 减负数 = 加回被剔的亏损
-    loss_adj_total_return = (
-        (initial_cash + loss_adj_net_profit) / initial_cash - 1 if initial_cash > 0 else 0.0
-    )
-    loss_adj_annualized = (
-        (initial_cash + loss_adj_net_profit) / initial_cash
-    ) ** (365 / elapsed_days) - 1 if initial_cash > 0 and initial_cash + loss_adj_net_profit > 0 else -1.0
     return {
         "initial_cash": money(initial_cash), "final_equity": money(final_equity),
         "net_profit": net_profit, "total_return": total_return,
@@ -708,22 +698,14 @@ def performance_metrics(
         # 资金加权年化（XIRR）：出金当成回流现金流，与时间加权 annualized 互补；
         # 无符号变化的现金流（从未出金且亏损）返回 None，前端降级隐藏。
         "xirr_annualized": xirr,
-        # 稳健性版本：剔除最佳自然月 + 最大 3 笔盈利轮次后的净利/收益/年化，
-        # 用于判断收益是否靠少数极端项撑起（``*_excluded`` 记被剔除的金额）。
+        # 稳健性版本：同时剔除「最大 3 笔盈利」+「最大 3 笔亏损」轮次后的净利/收益/年化，
+        # 用于判断收益是否靠少数极端项撑起/拖累（``*_excluded`` 记被剔除的金额）。
         "robustness": {
-            "excluded_best_month_pnl": money(best_month_pnl),
             "excluded_top3_win_pnl": money(top3_win_pnl),
+            "excluded_top3_loss_pnl": money(top3_loss_pnl),
             "net_profit": money(robust_net_profit),
             "total_return": robust_total_return,
             "annualized_return": robust_annualized,
-            # 亏损端对称口径：剔除最大 3 笔亏损轮次后重算（``loss_adjusted`` 块）。
-            # 与上面的「剔盈利」口径并列，双向看收益成色。
-            "loss_adjusted": {
-                "excluded_top3_loss_pnl": money(top3_loss_pnl),
-                "net_profit": money(loss_adj_net_profit),
-                "total_return": loss_adj_total_return,
-                "annualized_return": loss_adj_annualized,
-            },
         },
         # 净值曲线水下时长：最长连续水下区间 + 水下交易日占比 + 当前是否仍处水下。
         "underwater": underwater,

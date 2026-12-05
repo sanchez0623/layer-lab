@@ -528,12 +528,12 @@ def _ensure_monthly(report: dict) -> dict:
 
 
 def _ensure_extended_metrics(report: dict) -> dict:
-    """旧报告没有 XIRR / 稳健性 / 水下时长：读取时按权益曲线补算，历史报告同样可见。
+    """旧报告没有 XIRR / 水下时长 / 选股胜率：读取时按权益曲线补算，历史报告同样可见。
 
-    新报告在 ``performance_metrics`` 里已算好；这里只兜底旧 payload。三项彼此独立补，
-    任一已有就不重算，避免覆盖。缺 equity_curve / initial_cash 时跳过（无法派生）。
-    robustness 例外：3.11.0 前的旧报告有 robustness 但缺 ``loss_adjusted``（剔亏损口径），
-    会触发重算并用新结果整体替换，让历史报告也能看到双向口径。
+    新报告在 ``performance_metrics`` 里已算好；这里只兜底旧 payload。缺 equity_curve /
+    initial_cash 时跳过（无法派生）。
+    robustness 一律重算并整体替换：口径随版本演进（现为「剔 top3 盈利 + top3 亏损」），
+    旧报告按当前口径刷新，保证全库一致、不残留旧口径数值。其余键仍 setdefault 不覆盖。
     """
     metrics = report.get("metrics")
     if not isinstance(metrics, dict):
@@ -547,32 +547,22 @@ def _ensure_extended_metrics(report: dict) -> dict:
     withdrawals = report.get("withdrawals") if isinstance(report.get("withdrawals"), list) else None
     rounds = report.get("rounds") if isinstance(report.get("rounds"), list) else []
     trades = report.get("trades") if isinstance(report.get("trades"), list) else []
-    # robustness 块可能存在但缺 loss_adjusted（3.11.0 前的旧报告）：也要触发重算，
-    # 否则历史报告永远看不到「剔最大3笔亏损」口径。
-    robustness = metrics.get("robustness")
-    robustness_needs_backfill = not isinstance(robustness, dict) or "loss_adjusted" not in robustness
-    if (
-        "xirr_annualized" not in metrics or robustness_needs_backfill
-        or "underwater" not in metrics or "stock_win_rate" not in metrics
-    ):
-        full = performance_metrics(
-            [dict(point) for point in equity_curve], float(base), rounds, trades,
-            float(metrics.get("total_fees") or 0.0), float(metrics.get("t_net_profit") or 0.0),
-            float(metrics.get("max_invested") or 0.0), float(metrics.get("max_float_loss") or 0.0),
-            float(metrics.get("buy_hold_return") or 0.0),
-            total_withdrawn=float(metrics.get("total_withdrawn") or 0.0),
-            withdrawn_count=int(metrics.get("withdrawn_count") or 0),
-            withdrawals=withdrawals,
-        )
-        # stock_win_rate 依赖 rounds 已补好 stock_pnl（_decompose_report_rounds 先跑）。
-        for key in ("xirr_annualized", "underwater", "stock_win_rate"):
-            metrics.setdefault(key, full.get(key))
-        # robustness：旧报告缺 loss_adjusted 时用重算结果**整体替换**，确保「剔盈利」与
-        # 「剔亏损」两个口径同源一致（performance_metrics 由同一 equity_curve+rounds 派生）。
-        # 注意必须直接赋值、不能用 setdefault——旧报告 robustness 键已存在（只是缺
-        # loss_adjusted），setdefault 见键存在会跳过、永远替换不掉。
-        if robustness_needs_backfill:
-            metrics["robustness"] = full.get("robustness")
+    full = performance_metrics(
+        [dict(point) for point in equity_curve], float(base), rounds, trades,
+        float(metrics.get("total_fees") or 0.0), float(metrics.get("t_net_profit") or 0.0),
+        float(metrics.get("max_invested") or 0.0), float(metrics.get("max_float_loss") or 0.0),
+        float(metrics.get("buy_hold_return") or 0.0),
+        total_withdrawn=float(metrics.get("total_withdrawn") or 0.0),
+        withdrawn_count=int(metrics.get("withdrawn_count") or 0),
+        withdrawals=withdrawals,
+    )
+    # stock_win_rate 依赖 rounds 已补好 stock_pnl（_decompose_report_rounds 先跑）。
+    for key in ("xirr_annualized", "underwater", "stock_win_rate"):
+        metrics.setdefault(key, full.get(key))
+    # robustness：一律用重算结果整体替换（直接赋值，不能用 setdefault——旧报告
+    # robustness 键已存在，setdefault 见键存在会跳过、永远刷不成新口径）。
+    # performance_metrics 由同一 equity_curve+rounds 派生，口径与全库一致。
+    metrics["robustness"] = full.get("robustness")
     return report
 
 
@@ -779,7 +769,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.11.0",
+        version="3.11.1",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

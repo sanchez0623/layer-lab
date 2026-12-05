@@ -6,9 +6,8 @@
 - ``underwater_stats``：峰→谷→收复的最长水下区间（交易日 + 自然日）、全程水下、
   从未水下、期末仍处水下、空曲线兜底；
 - ``performance_metrics`` 三个新键一并返回：``xirr_annualized`` / ``robustness`` /
-  ``underwater``，稳健性版本剔除最佳自然月 + 最大 3 笔盈利轮次后重算；
-  另含并列的亏损端口径 ``robustness.loss_adjusted``：剔除最大 3 笔亏损轮次后重算；
-- 旧报告（metrics 缺三键）GET 详情时按权益曲线补算。
+  ``underwater``，稳健性版本同时剔除「最大 3 笔盈利」+「最大 3 笔亏损」轮次后重算；
+- 旧报告（metrics 缺三键）GET 详情时按权益曲线补算；robustness 一律按当前口径重算刷新。
 """
 
 from __future__ import annotations
@@ -151,44 +150,51 @@ def test_performance_metrics_returns_extended_keys():
     assert "robustness" in metrics and "underwater" in metrics
     robustness = metrics["robustness"]
     assert robustness["excluded_top3_win_pnl"] == pytest.approx(100_000.0)  # 60k + 40k
-    # 净利 20 万 - 最佳月(≤6 万) - 最大 3 笔(10 万) → 稳健版净利被显著削减。
+    assert robustness["excluded_top3_loss_pnl"] == pytest.approx(-10_000.0)
+    # 净利 20 万 - 最大3笔盈利(10 万) - 最大3笔亏损(-1 万) = 11 万 → 稳健版净利被削减。
+    assert robustness["net_profit"] == pytest.approx(110_000.0)
     assert robustness["net_profit"] < metrics["net_profit"]
 
 
-def test_robustness_excludes_best_month_and_top3_wins():
-    """稳健性口径：把最佳月与最大 3 笔盈利全剔掉，收益成色显著下降。"""
-    # 全年只有两个盈利轮次 + 一个亏损轮次；净利全靠这几笔。
+def test_robustness_excludes_top3_wins_and_top3_losses():
+    """稳健性口径：同时剔最大 3 笔盈利与最大 3 笔亏损，双向看收益成色。
+
+    净利 = 8 万 + 3 万 - 2 万 = 9 万；
+    最大 3 笔盈利 = 8 万 + 3 万 = 11 万；最大 3 笔亏损 = -2 万（只有一笔）；
+    稳健版净利 = 9 万 - 11 万 - (-2 万) = 0 → 收益完全靠少数极端项撑起。
+    """
     curve = [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_090_000.0)]
     rounds = [_round("R001", 80_000.0), _round("R002", 30_000.0), _round("R003", -20_000.0)]
     metrics = _metrics(curve, rounds)
 
     assert metrics["net_profit"] == pytest.approx(90_000.0)
     robustness = metrics["robustness"]
-    # 最佳月 pnl = 9 万（12 月），最大 3 笔盈利 = 8 万 + 3 万 = 11 万 → 合计剔 20 万。
-    assert robustness["excluded_best_month_pnl"] == pytest.approx(90_000.0)
     assert robustness["excluded_top3_win_pnl"] == pytest.approx(110_000.0)
-    assert robustness["net_profit"] == pytest.approx(90_000.0 - 90_000.0 - 110_000.0)
-    assert robustness["total_return"] < 0  # 剔完转负 → 收益靠少数极端项撑起
+    assert robustness["excluded_top3_loss_pnl"] == pytest.approx(-20_000.0)
+    assert robustness["net_profit"] == pytest.approx(0.0)
+    assert robustness["total_return"] == pytest.approx(0.0)  # 剔完归零 → 靠极端项撑起
 
 
-def test_robustness_with_no_wins_excludes_only_best_month():
+def test_robustness_with_no_wins_only_excludes_losses():
+    """无盈利轮次：只有亏损端参与剔除，剔完等于完整口径（亏损全被加回）。"""
     curve = [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 950_000.0)]
     rounds = [_round("R001", -30_000.0), _round("R002", -20_000.0)]
     metrics = _metrics(curve, rounds)
 
+    assert metrics["net_profit"] == pytest.approx(-50_000.0)
     robustness = metrics["robustness"]
     assert robustness["excluded_top3_win_pnl"] == 0.0
-    # 亏损月不参与「最佳月」剔除（best_month_pnl 取 max，亏损月为负，max 默认 0）。
-    assert robustness["excluded_best_month_pnl"] == 0.0
-    assert robustness["net_profit"] == pytest.approx(metrics["net_profit"])
+    assert robustness["excluded_top3_loss_pnl"] == pytest.approx(-50_000.0)
+    # 净利 -5 万 - 0 - (-5 万) = 0。
+    assert robustness["net_profit"] == pytest.approx(0.0)
 
 
-def test_loss_adjusted_excludes_top3_losses():
-    """亏损端对称口径：剔最大 3 笔亏损后重算，净利被加回，收益成色回升。
+def test_robustness_combines_top3_wins_and_losses():
+    """双向剔除合并在同一口径里：净利同时减 top3 盈利、减（负的）top3 亏损。
 
     净利 = 8 万 + 6 万 - 5 万 - 3 万 - 1 万 - 0.5 万 = 4.5 万；
-    最大 3 笔亏损 = -5 万 + -3 万 + -1 万 = -9 万；
-    剔亏损版净利 = 4.5 万 - (-9 万) = 13.5 万（把最伤的三笔亏损加回去）。
+    最大 3 笔盈利 = 8 万 + 6 万 = 14 万；最大 3 笔亏损 = -5 万 + -3 万 + -1 万 = -9 万；
+    稳健版净利 = 4.5 万 - 14 万 - (-9 万) = -0.5 万 → 剔掉极端盈利后转负。
     """
     curve = [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_045_000.0)]
     rounds = [
@@ -199,23 +205,22 @@ def test_loss_adjusted_excludes_top3_losses():
     metrics = _metrics(curve, rounds)
 
     assert metrics["net_profit"] == pytest.approx(45_000.0)
-    la = metrics["robustness"]["loss_adjusted"]
-    assert la["excluded_top3_loss_pnl"] == pytest.approx(-90_000.0)  # -5 万 + -3 万 + -1 万
-    assert la["net_profit"] == pytest.approx(135_000.0)  # 4.5 万 - (-9 万)
-    assert la["net_profit"] > metrics["net_profit"]  # 剔亏损后成色回升
-    assert la["total_return"] == pytest.approx(0.135)
+    robustness = metrics["robustness"]
+    assert robustness["excluded_top3_win_pnl"] == pytest.approx(140_000.0)  # 8 万 + 6 万
+    assert robustness["excluded_top3_loss_pnl"] == pytest.approx(-90_000.0)  # -5 万 + -3 万 + -1 万
+    assert robustness["net_profit"] == pytest.approx(-5_000.0)  # 4.5 万 - 14 万 + 9 万
 
 
-def test_loss_adjusted_with_no_losses_is_zero_excluded():
-    """无亏损轮次：剔亏损版等于完整口径。"""
+def test_robustness_with_no_losses_equals_full():
+    """无亏损轮次：剔亏损项为 0，稳健版只减 top3 盈利。"""
     curve = [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_120_000.0)]
     rounds = [_round("R001", 80_000.0), _round("R002", 40_000.0)]
     metrics = _metrics(curve, rounds)
 
-    la = metrics["robustness"]["loss_adjusted"]
-    assert la["excluded_top3_loss_pnl"] == 0.0
-    assert la["net_profit"] == pytest.approx(metrics["net_profit"])
-    assert la["total_return"] == pytest.approx(metrics["total_return"])
+    robustness = metrics["robustness"]
+    assert robustness["excluded_top3_loss_pnl"] == 0.0
+    assert robustness["excluded_top3_win_pnl"] == pytest.approx(120_000.0)
+    assert robustness["net_profit"] == pytest.approx(metrics["net_profit"] - 120_000.0)
 
 
 # ------------------------------------------------- read-time backfill ----
@@ -255,11 +260,7 @@ def test_old_report_backfills_extended_metrics_on_read(api):
 
 
 def test_new_report_keeps_persisted_extended_metrics(api):
-    """新报告 payload 已含三键：读取端点不覆盖（setdefault 语义）。
-
-    robustness 这里带上完整的含 ``loss_adjusted`` 结构（3.11.0 起新报告的真实形态），
-    读取端点应原样保留、不重算覆盖。
-    """
+    """读取端点对 xirr/underwater 等用 setdefault 不覆盖；robustness 一律按当前口径重算。"""
     application, client = api
     report = {
         "id": "bt-new", "name": "新报告", "status": "COMPLETED",
@@ -268,14 +269,9 @@ def test_new_report_keeps_persisted_extended_metrics(api):
             "initial_cash": 1_000_000.0, "total_fees": 0.0, "t_net_profit": 0.0,
             "max_invested": 1_000_000.0, "max_float_loss": 0.0, "buy_hold_return": 0.0,
             "xirr_annualized": 0.42,
-            "robustness": {
-                "excluded_best_month_pnl": 0.0, "excluded_top3_win_pnl": 0.0,
-                "net_profit": 1.0, "total_return": 0.2, "annualized_return": 0.2,
-                "loss_adjusted": {
-                    "excluded_top3_loss_pnl": 0.0, "net_profit": 1.0,
-                    "total_return": 0.2, "annualized_return": 0.2,
-                },
-            },
+            # 存一个「陈旧口径」的 robustness（缺 excluded_top3_loss_pnl），读取时
+            # 应被当前口径（剔 top3 盈利+亏损）重算刷新，而不是原样保留。
+            "robustness": {"excluded_top3_win_pnl": 0.0, "net_profit": 1.0},
             "underwater": {"longest_underwater_days": 7},
         },
         "equity_curve": [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_200_000.0)],
@@ -285,14 +281,17 @@ def test_new_report_keeps_persisted_extended_metrics(api):
     application.state.storage.save_backtest(report)
 
     body = client.get("/api/backtests/bt-new").json()
-    assert body["metrics"]["xirr_annualized"] == 0.42  # 未被重算覆盖
-    assert body["metrics"]["robustness"]["net_profit"] == 1.0  # 未被重算覆盖
-    assert body["metrics"]["robustness"]["loss_adjusted"]["net_profit"] == 1.0
-    assert body["metrics"]["underwater"] == {"longest_underwater_days": 7}
+    assert body["metrics"]["xirr_annualized"] == 0.42  # setdefault：未被覆盖
+    assert body["metrics"]["underwater"] == {"longest_underwater_days": 7}  # setdefault
+    # robustness 一律重算：无轮次 → 无盈利/亏损可剔 → 净利 = 完整净利 20 万。
+    rb = body["metrics"]["robustness"]
+    assert rb["excluded_top3_win_pnl"] == 0.0
+    assert rb["excluded_top3_loss_pnl"] == 0.0
+    assert rb["net_profit"] == pytest.approx(200_000.0)
 
 
-def test_old_report_backfills_loss_adjusted_on_read(api):
-    """3.11.0 前的旧报告：robustness 存在但缺 loss_adjusted → 读取时重算补上。"""
+def test_old_report_robustness_recomputed_to_current(api):
+    """旧报告 robustness 是老口径（剔最佳月+top3盈利）：读取时按当前口径重算刷新。"""
     application, client = api
     curve = [
         _point("2025-01-02", 1_000_000.0),
@@ -304,14 +303,14 @@ def test_old_report_backfills_loss_adjusted_on_read(api):
         "metrics": {
             "initial_cash": 1_000_000.0, "total_fees": 0.0, "t_net_profit": 0.0,
             "max_invested": 1_000_000.0, "max_float_loss": 0.0, "buy_hold_return": 0.0,
-            # 旧 robustness：只有剔盈利口径，没有 loss_adjusted 块。
+            # 老 robustness：还带 excluded_best_month_pnl（已废弃字段）。
             "robustness": {
                 "excluded_best_month_pnl": 0.0, "excluded_top3_win_pnl": 0.0,
                 "net_profit": 1.0, "total_return": 0.2, "annualized_return": 0.2,
             },
         },
         "equity_curve": curve, "trades": [], "orders": [],
-        # 一个盈利轮 + 一个亏损轮，让重算能算出非零的剔亏损口径。
+        # 一个盈利轮 + 一个亏损轮：重算后应同时剔 top3 盈利与 top3 亏损。
         "rounds": [_round("R001", 150_000.0), _round("R002", -30_000.0)],
         "events": [], "warnings": [], "withdrawals": [],
         "data_info": {"mode": "funnel_rotation"},
@@ -319,8 +318,10 @@ def test_old_report_backfills_loss_adjusted_on_read(api):
     application.state.storage.save_backtest(report)
 
     body = client.get("/api/backtests/bt-pre-311").json()
-    la = body["metrics"]["robustness"]["loss_adjusted"]
-    assert la is not None
-    assert la["excluded_top3_loss_pnl"] == pytest.approx(-30_000.0)
-    # 剔亏损版净利 = 完整净利 12 万 - (-3 万) = 15 万。
-    assert la["net_profit"] == pytest.approx(150_000.0)
+    rb = body["metrics"]["robustness"]
+    # 新口径字段到位，废弃的 excluded_best_month_pnl 已不在。
+    assert "excluded_best_month_pnl" not in rb
+    assert rb["excluded_top3_win_pnl"] == pytest.approx(150_000.0)
+    assert rb["excluded_top3_loss_pnl"] == pytest.approx(-30_000.0)
+    # 净利 12 万 - 15 万 - (-3 万) = 0。
+    assert rb["net_profit"] == pytest.approx(0.0)
