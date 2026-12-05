@@ -238,13 +238,31 @@ const setBacktestHash = (reportId?: string) => {
   if (window.location.hash !== target) window.location.hash = target;
 };
 
-/** 读取当前 hash 里的报告 id 段（#/backtest/<id> → id），用于区分「浏览器前进/后退」与「组件内点击」。 */
-const readBacktestHashId = (): string | undefined => {
-  const segments = window.location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
-  return segments[0] === 'backtest' && segments[1] ? decodeURIComponent(segments[1]) : undefined;
+/** 把批次结果同步进 URL hash：横评 #/backtest/batch/<jobId>，批次内单报告 #/backtest/batch/<jobId>/report/<reportId>。
+ *  目标与当前一致时不写，避免触发多余的 hashchange（防 App.tsx 重设 prop 造成死循环）。 */
+const setBatchHash = (jobId?: string, reportId?: string) => {
+  const target = jobId
+    ? `#/backtest/batch/${encodeURIComponent(jobId)}${reportId ? `/report/${encodeURIComponent(reportId)}` : ''}`
+    : '#/backtest';
+  if (window.location.hash !== target) window.location.hash = target;
 };
 
-export default function BacktestPage({ initialReportId }: { initialReportId?: string } = {}) {
+/** 读取当前 hash 里的报告 id 段（#/backtest/<id> → id），用于区分「浏览器前进/后退」与「组件内点击」。
+ *  批次路由（segments[1]==='batch'）里没有报告 id，返回 undefined，避免把 'batch' 误当报告 id。 */
+const readBacktestHashId = (): string | undefined => {
+  const segments = window.location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  if (segments[0] !== 'backtest' || segments[1] === 'batch') return undefined;
+  return segments[1] ? decodeURIComponent(segments[1]) : undefined;
+};
+
+/** 读取当前 hash 里的批次作业 id（#/backtest/batch/<jobId> → jobId），用于「批次内单报告返回批次」。 */
+const readBatchHashId = (): string | undefined => {
+  const segments = window.location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  return segments[0] === 'backtest' && segments[1] === 'batch' && segments[2]
+    ? decodeURIComponent(segments[2]) : undefined;
+};
+
+export default function BacktestPage({ initialReportId, initialBatchJobId }: { initialReportId?: string; initialBatchJobId?: string } = {}) {
   const [config, setConfig] = useState<StrategyConfig>(fallbackConfig);
   const [fees, setFees] = useState<FeeConfig>(defaultFeeConfig);
   const [name, setName] = useState('分层双账本策略回测');
@@ -252,6 +270,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   // 多账户并行：1–5 个账户，各自初始资金（默认 400 万）与选股名次（1=取第一名）
   const [accounts, setAccounts] = useState<BacktestAccountConfig[]>(DEFAULT_ACCOUNTS);
   const [batchResult, setBatchResult] = useState<BacktestBatchSummary | null>(null);
+  const [batchLoading, setBatchLoading] = useState(false);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [advanced, setAdvanced] = useState(false);
@@ -268,6 +287,8 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   const [jobBusy, setJobBusy] = useState(false);
   const jobIdRef = useRef<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  // 已加载到 batchResult 的批次作业 id：防止路由回流时重复拉取，刷新后首次进入会拉一次。
+  const loadedBatchRef = useRef<string | null>(null);
   // 本会话内已落地为终态的作业 id：重挂载时用它避免把刚「放弃」的已完成作业重新拉起。
   const settledJobIdsRef = useRef<Set<string>>(new Set());
   const [tableTab, setTableTab] = useState<'trades' | 'orders' | 'withdrawals'>('trades');
@@ -311,6 +332,9 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
   const [reportQuery, setReportQuery] = useState('');
   const [reportListLoading, setReportListLoading] = useState(false);
   const [reportListVersion, setReportListVersion] = useState(0);
+  // 批次结果列表（报告页入口）：已完成的多账户作业，点行进批次横评。
+  const [batchList, setBatchList] = useState<BacktestJobView[]>([]);
+  const [batchListLoading, setBatchListLoading] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // 报告重命名：内联编辑态（编辑中标志 + 草稿值 + 提交中标志）。
   const [renamingReport, setRenamingReport] = useState(false);
@@ -493,8 +517,10 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       settledJobIdsRef.current.add(view.id);
       if (view.result?.batch) {
         // 多账户作业：job_id 不是报告 id（每账户各有一份报告），改成展示批次摘要，
-        // 用户从摘要里逐账户「查看报告」再进详情。
+        // 用户从摘要里逐账户「查看报告」再进详情。同步进 URL hash，刷新/分享可停留。
+        loadedBatchRef.current = view.id; // 已就绪，hash 回流时批次路由 effect 跳过重复拉取
         setBatchResult(view.result);
+        setBatchHash(view.id);
         setReportSearch('');
         setReportQuery('');
         setReportPage(1);
@@ -680,7 +706,10 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     setError('');
     try {
       setReport(await api.backtest(id));
-      setBacktestHash(id); // 成功：详情映射进 URL，刷新/分享可停留该报告
+      // 从批次进入的单报告：hash 带批次段，刷新/返回都回批次；否则按普通单报告映射。
+      const batchOrigin = readBatchHashId();
+      if (batchOrigin) setBatchHash(batchOrigin, id);
+      else setBacktestHash(id); // 成功：详情映射进 URL，刷新/分享可停留该报告
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : '报告读取失败。';
       setError(message);
@@ -694,13 +723,15 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     }
   };
 
-  /** 关闭详情回到列表：清详情态并把 hash 同步回 #/backtest（返回按钮 / 删除清理复用）。 */
+  /** 关闭详情：批次内单报告回批次横评，普通单报告回列表；清详情态并把 hash 同步。 */
   const closeDetail = () => {
     setViewingReport(false);
     setReport(null);
     setTrailData(null);
     setRecordData(null);
-    setBacktestHash();
+    const batchOrigin = readBatchHashId();
+    if (batchOrigin) setBatchHash(batchOrigin);
+    else setBacktestHash();
   };
 
   /** 进入报告重命名内联编辑态：草稿预填当前名称。 */
@@ -757,6 +788,60 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialReportId]);
+
+  /** 拉取批次作业摘要进 batchResult（刷新/分享恢复批次横评用）。非批次/不存在时优雅清回列表。 */
+  const loadBatch = async (jobId: string) => {
+    if (!jobId) return;
+    setBatchLoading(true);
+    setError('');
+    try {
+      const view = await api.backtestJobProgress(jobId);
+      if (view.result?.batch) {
+        loadedBatchRef.current = jobId;
+        setBatchResult(view.result);
+        setWorkspaceTab('run');
+      } else if (JOB_ACTIVE_STATUSES.includes(view.status) || JOB_RESUMABLE_STATUSES.includes(view.status)) {
+        // 批次作业仍在跑/可续跑：重挂作业面板（同 loadInitial 逻辑），不清 hash。
+        loadedBatchRef.current = null;
+        jobIdRef.current = jobId;
+        setJobView(view);
+        setRunning(JOB_ACTIVE_STATUSES.includes(view.status));
+      } else {
+        // 作业不存在/单账户/已终态非批次：清回列表，避免停在无效批次路由。
+        loadedBatchRef.current = null;
+        setBatchResult(null);
+        setBatchHash();
+      }
+    } catch (cause) {
+      loadedBatchRef.current = null;
+      setBatchResult(null);
+      setBatchHash();
+      setError(cause instanceof Error ? cause.message : '批次结果读取失败。');
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  // 批次横评路由恢复：#/backtest/batch/<jobId> 刷新/前进后退时拉作业摘要。
+  // 批次内单报告（同带 reportId）由上面的 reportId effect 负责，这里只处理「纯批次横评」。
+  useEffect(() => {
+    if (initialBatchJobId) {
+      if (initialReportId) return;
+      if (loadedBatchRef.current === initialBatchJobId) return;
+      void loadBatch(initialBatchJobId);
+    } else if (loadedBatchRef.current) {
+      // 离开批次路由：清缓存，下次进入重新拉取（幂等）。
+      loadedBatchRef.current = null;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialBatchJobId, initialReportId]);
+
+  /** 报告页批次列表「查看」：切到 run tab 并映射批次路由，由批次路由 effect 负责拉取。 */
+  const openBatch = (jobId: string) => {
+    setBatchLoading(true);
+    setWorkspaceTab('run');
+    setBatchHash(jobId);
+  };
 
   /** 删除报告：二次确认后调用 DELETE，成功则清理当前详情 / 作业展示并刷新列表。 */
   const performDeleteReport = async () => {
@@ -1059,6 +1144,24 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
       .finally(() => { if (!cancelled) setReportListLoading(false); });
     return () => { cancelled = true; };
   }, [workspaceTab, viewingReport, reportQuery, reportPage, reportPageSize, reportListVersion]);
+
+  // 批次结果列表：仅报告页列表视图加载；挂载 / 刷新 / 批次完成后重取（过滤已完成的多账户作业）。
+  useEffect(() => {
+    if (workspaceTab !== 'reports' || viewingReport) return;
+    let cancelled = false;
+    setBatchListLoading(true);
+    api.backtestJobList(20)
+      .then(({ jobs }) => {
+        if (cancelled) return;
+        const batches = jobs
+          .filter((job) => job.status === 'COMPLETED' && job.result?.batch)
+          .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''));
+        setBatchList(batches);
+      })
+      .catch(() => { /* 批次列表不可用静默忽略，不影响报告列表 */ })
+      .finally(() => { if (!cancelled) setBatchListLoading(false); });
+    return () => { cancelled = true; };
+  }, [workspaceTab, viewingReport, reportListVersion]);
 
   // 当前 tab 的一页明细（旧缓存报告若仍带全量数组则回退用本地切片；成交明细筛选在本地同样生效）。
   const { recordItems, filteredTotal, recordFacets } = useMemo(() => {
@@ -1509,6 +1612,11 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
               )}
 
               {/* 多账户批次结果：每个账户一份独立报告，这里做横评并给逐账户入口 */}
+              {batchLoading && !batchResult && (
+                <div className="mt-3 rounded-xl border bg-card p-4 text-center text-[12px] text-muted-foreground">
+                  <Loading label="正在读取批次结果" />
+                </div>
+              )}
               {batchResult && (
                 <div className="mt-3 rounded-xl border bg-card p-3">
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1516,7 +1624,12 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                       <Layers3 className="size-3.5 text-primary" />
                       批次结果 · {batchResult.accounts.length} 个账户
                     </span>
-                    <span className="text-[10px] text-muted-foreground">每个账户一份独立报告，点「查看报告」进详情</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] text-muted-foreground">每个账户一份独立报告，点「查看报告」进详情</span>
+                      <Button variant="ghost" size="sm" className="h-7" type="button" onClick={() => { setBatchResult(null); setBatchHash(); }}>
+                        <ArrowLeft />返回列表
+                      </Button>
+                    </div>
                   </div>
                   <Table>
                     <TableHeader>
@@ -2138,7 +2251,42 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
               </Panel>
             )
           ) : (
-            <Panel title="回测报告" description={reportQuery ? `搜索「${reportQuery}」 · 共 ${reportList?.total ?? 0} 份` : `共 ${reportList?.total ?? 0} 份报告 · 可按 Report ID 或名称搜索`} action={<Button variant="outline" size="sm" type="button" onClick={() => setReportListVersion((current) => current + 1)} disabled={reportListLoading}><RefreshCw className={reportListLoading ? 'animate-spin' : ''} />刷新</Button>} flush>
+            <>
+              {/* 批次结果入口：已完成的多账户作业横评，点行进入对应批次结果页（可刷新/分享停留） */}
+              {batchList.length > 0 && (
+                <div className="mb-3 rounded-xl border bg-card">
+                  <div className="flex items-center justify-between border-b px-4 py-2">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold"><Layers3 className="size-3.5 text-primary" />批次结果 · {batchList.length} 个批次</span>
+                    <span className="text-[10px] text-muted-foreground">多账户横评，点行进入</span>
+                  </div>
+                  <Table>
+                    <TableHeader><TableRow className="hover:bg-transparent"><TableHead>作业</TableHead><TableHead>完成时间</TableHead><TableHead className="text-right">账户</TableHead><TableHead className="text-right">总收益区间</TableHead><TableHead className="w-16 text-right">操作</TableHead></TableRow></TableHeader>
+                    <TableBody>
+                      {batchList.map((job) => {
+                        const accounts = job.result?.accounts ?? [];
+                        const returns = accounts.map((account) => account.total_return).filter((value): value is number => value != null);
+                        const lo = returns.length ? Math.min(...returns) : null;
+                        const hi = returns.length ? Math.max(...returns) : null;
+                        return (
+                          <TableRow key={job.id}>
+                            <TableCell className="font-medium">{job.name}</TableCell>
+                            <TableCell className="text-[12px]">{dateTime(job.updated_at)}</TableCell>
+                            <TableCell className="text-right font-mono text-[12px]">{accounts.length}</TableCell>
+                            <TableCell className="text-right font-mono text-[12px]">
+                              {lo != null && hi != null ? `${signedPercent(lo)} ~ ${signedPercent(hi)}` : '—'}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => openBatch(job.id)}>查看</button>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                  {batchListLoading && <div className="px-4 py-3"><Loading label="正在刷新批次结果" /></div>}
+                </div>
+              )}
+              <Panel title="回测报告" description={reportQuery ? `搜索「${reportQuery}」 · 共 ${reportList?.total ?? 0} 份` : `共 ${reportList?.total ?? 0} 份报告 · 可按 Report ID 或名称搜索`} action={<Button variant="outline" size="sm" type="button" onClick={() => setReportListVersion((current) => current + 1)} disabled={reportListLoading}><RefreshCw className={reportListLoading ? 'animate-spin' : ''} />刷新</Button>} flush>
               <div className="flex flex-wrap items-center gap-2 px-4 pb-2 pt-1">
                 <SearchInput value={reportSearch} onChange={setReportSearch} onEnter={() => setReportQuery(reportSearch.trim())} placeholder="搜索 Report ID 或名称" ariaLabel="搜索回测报告" className="w-full max-w-sm" />
               </div>
@@ -2168,6 +2316,7 @@ export default function BacktestPage({ initialReportId }: { initialReportId?: st
                 <div className="flex justify-center pb-4"><Button type="button" onClick={() => setWorkspaceTab('run')}><Play />去运行回测</Button></div>
               )}
             </Panel>
+            </>
           )
         )}
       </Tabs>
