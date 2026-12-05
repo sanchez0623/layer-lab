@@ -8,6 +8,7 @@ import LoginPage from './pages/LoginPage';
 import type { PageKey } from './types';
 
 const BacktestPage = lazy(() => import('./pages/BacktestPage'));
+const BacktestPerfPage = lazy(() => import('./pages/BacktestPerfPage'));
 const DataPage = lazy(() => import('./pages/DataPage'));
 const PaperPage = lazy(() => import('./pages/PaperPage'));
 const ScreenerPage = lazy(() => import('./pages/ScreenerPage'));
@@ -17,9 +18,10 @@ const validPages: PageKey[] = ['backtest', 'paper', 'data', 'strategy', 'screene
 
 /** hash 路由解析：
  *  #/backtest = 列表；#/backtest/<reportId> = 该报告详情；
+ *  #/backtest/<reportId>/perf = 该报告的耗时分析独立界面；
  *  #/backtest/batch/<jobId> = 多账户批次结果横评；#/backtest/batch/<jobId>/report/<reportId> = 批次内单报告。
  *  其余页面键不带子资源。 */
-const parseHash = (): { page: PageKey; reportId?: string; batchJobId?: string } => {
+const parseHash = (): { page: PageKey; reportId?: string; batchJobId?: string; perf?: boolean } => {
   const segments = window.location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   const key = (segments[0] ?? '') as PageKey;
   const page = validPages.includes(key) ? key : 'backtest';
@@ -31,9 +33,10 @@ const parseHash = (): { page: PageKey; reportId?: string; batchJobId?: string } 
       ? decodeURIComponent(segments[4]) : undefined;
     return { page, batchJobId, reportId };
   }
-  // 单报告详情：#/backtest/<reportId>
+  // 单报告详情：#/backtest/<reportId>；第三段 === 'perf' → 耗时分析独立页。
   const reportId = segments[1] ? decodeURIComponent(segments[1]) : undefined;
-  return { page, reportId };
+  const perf = segments[2] === 'perf' && !!reportId;
+  return { page, reportId, perf };
 };
 
 export default function App() {
@@ -48,7 +51,7 @@ export default function App() {
  *  路由解析（含 t2 的 backtest reportId 子资源 / batch 批次子路由）保持不变。 */
 function AuthGate() {
   const { user, initializing } = useAuth();
-  const [{ page, reportId, batchJobId }, setRoute] = useState(parseHash);
+  const [{ page, reportId, batchJobId, perf }, setRoute] = useState(parseHash);
 
   useEffect(() => {
     const onHashChange = () => setRoute(parseHash());
@@ -84,7 +87,12 @@ function AuthGate() {
       <Layout page={page} onNavigate={navigate}>
         <Suspense fallback={<Loading label="正在载入工作空间" />}>
           {page === 'screener' && <ScreenerPage />}
-          {page === 'backtest' && <BacktestPage initialReportId={reportId} initialBatchJobId={batchJobId} />}
+          {page === 'backtest' && perf && reportId
+            ? <BacktestPerfPage reportId={reportId} />
+            : null}
+          {page === 'backtest' && !(perf && reportId) && (
+            <BacktestPage initialReportId={reportId} initialBatchJobId={batchJobId} />
+          )}
           {page === 'paper' && <PaperPage />}
           {page === 'data' && <DataPage />}
           {page === 'strategy' && <StrategyPage />}

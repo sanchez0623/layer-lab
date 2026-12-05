@@ -769,7 +769,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.11.6",
+        version="3.12.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -863,7 +863,11 @@ def create_app() -> FastAPI:
             data_info["account_index"] = index
             data_info["account_name"] = account["name"]
             data_info["pick_index"] = int(account.get("pick_index") or 1)
+            # 先取出耗时聚合，避免它混进 backtests.payload（压缩存储）；再落报告 + 落耗时行。
+            perf_timings = data_info.pop("perf_timings", None)
             storage.save_backtest(report)
+            if perf_timings:
+                storage.save_perf_logs(report["id"], perf_timings)
             return report
 
         def on_complete(reports):
@@ -2173,7 +2177,11 @@ def create_app() -> FastAPI:
             "daily_source": getattr(service.store, "provider", "universe_db"),
             "universe_db": str(service.store.path),
         })
+        # 同 _store_report 口径：先 pop 出耗时聚合再落报告，避免混进 payload。
+        perf_timings = (report.get("data_info") or {}).pop("perf_timings", None)
         storage.save_backtest(report)
+        if perf_timings:
+            storage.save_perf_logs(report["id"], perf_timings)
         return _slim_records(_slim_rotation_trail(report))
 
     # -- 后台回测任务：进度可见 / 可停止 / 断点续传 ----------------------
@@ -2335,6 +2343,17 @@ def create_app() -> FastAPI:
                 )
             )
         )
+
+    @application.get("/api/backtests/{backtest_id}/perf-logs")
+    def backtest_perf_logs(backtest_id: str):
+        """回测耗时日志：逐 operation 聚合 + 慢样本明细，按 total_ms 降序。
+
+        旧报告（埋点上线前跑的）没有耗时行，返回 ``{logs: [], total_ms: 0}`` 而非 404，
+        前端独立页面据此展示空态。
+        """
+        logs = storage.list_perf_logs(backtest_id)
+        total_ms = sum(float(item.get("total_ms") or 0.0) for item in logs)
+        return {"logs": logs, "total_ms": total_ms}
 
     @application.get("/api/backtests/{backtest_id}/rotation-trail")
     def backtest_rotation_trail(

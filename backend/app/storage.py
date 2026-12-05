@@ -152,6 +152,23 @@ class SQLiteStorage:
                     token TEXT PRIMARY KEY, username TEXT NOT NULL,
                     expires_at TEXT NOT NULL, created_at TEXT NOT NULL
                 );
+                -- 回测耗时日志：每 (backtest_id, operation) 一行聚合，
+                -- count/total_ms/max_ms 无条件累计，slow_samples 存单次超阈慢样本明细（JSON）。
+                -- 回测耗时日志：每 (backtest_id, operation) 一行聚合。
+                -- backtest_id+operation 唯一（INSERT OR REPLACE 依赖此约束覆盖旧行）。
+                CREATE TABLE IF NOT EXISTS backtest_perf_logs (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    backtest_id  TEXT NOT NULL,
+                    operation    TEXT NOT NULL,
+                    count        INTEGER NOT NULL,
+                    total_ms     REAL NOT NULL,
+                    max_ms       REAL NOT NULL,
+                    slow_samples TEXT,
+                    created_at   TEXT NOT NULL,
+                    UNIQUE (backtest_id, operation)
+                );
+                CREATE INDEX IF NOT EXISTS idx_perf_logs_backtest ON backtest_perf_logs(backtest_id, total_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_perf_logs_total    ON backtest_perf_logs(total_ms DESC);
             """)
             # 既有库补列（一次性幂等迁移）：多账户批次的结果摘要（逐账户报告 id + 关键指标）。
             for column, definition in (("result", "TEXT"),):
@@ -252,6 +269,7 @@ class SQLiteStorage:
             cursor = connection.execute("DELETE FROM backtests WHERE id=?", (backtest_id,))
             connection.execute("DELETE FROM backtest_checkpoints WHERE job_id=?", (backtest_id,))
             connection.execute("DELETE FROM backtest_jobs WHERE id=?", (backtest_id,))
+            connection.execute("DELETE FROM backtest_perf_logs WHERE backtest_id=?", (backtest_id,))
         return cursor.rowcount > 0
 
     def delete_backtests(self, ids: list[str]) -> int:
@@ -276,6 +294,9 @@ class SQLiteStorage:
             connection.execute(
                 f"DELETE FROM backtest_jobs WHERE id IN ({placeholders})", ids,
             )
+            connection.execute(
+                f"DELETE FROM backtest_perf_logs WHERE backtest_id IN ({placeholders})", ids,
+            )
         return deleted
 
     def rename_backtest(self, backtest_id: str, new_name: str) -> bool:
@@ -299,6 +320,81 @@ class SQLiteStorage:
                     json.dumps(payload, ensure_ascii=False, allow_nan=False))), backtest_id),
             )
         return True
+
+    # ------------------------------------------------------------------
+    # 回测耗时日志：每 (backtest_id, operation) 一行聚合 + 慢样本 JSON
+    # ------------------------------------------------------------------
+    def save_perf_logs(self, backtest_id: str, timings: dict) -> int:
+        """把引擎 drain() 出的耗时聚合逐 operation 落一行。
+
+        入参口径见 perf_timing.PerfTimingsCollector.drain()：
+        ``{operation: {count, total_seconds, max_seconds, slow_samples: [{seconds, detail}]}}``。
+        每回测每 operation 唯一，用 INSERT OR REPLACE 覆盖旧行（重跑同 id 报告时刷新）。
+        慢样本由引擎按阈值采集后整体入库；存储层再做一次基本清洗（剔除缺 seconds /
+        非正值的脏样本），避免坏数据破坏前端展示。持锁写入，与并发报告落库/删除互不交错。
+        返回写入行数。
+        """
+        if not timings:
+            return 0
+        now = utc_now()
+        rows: list[tuple] = []
+        for operation, stats in timings.items():
+            count = int(stats.get("count", 0) or 0)
+            total_ms = float(stats.get("total_seconds", 0.0) or 0.0) * 1000.0
+            max_ms = float(stats.get("max_seconds", 0.0) or 0.0) * 1000.0
+            if count <= 0 and total_ms <= 0:
+                continue
+            samples = stats.get("slow_samples") or []
+            filtered = []
+            for sample in samples:
+                seconds = sample.get("seconds")
+                if seconds is None:
+                    continue
+                try:
+                    if float(seconds) < 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                filtered.append(sample)
+            rows.append((
+                backtest_id, operation, count, total_ms, max_ms,
+                json.dumps(filtered, ensure_ascii=False, allow_nan=False) if filtered else None,
+                now,
+            ))
+        if not rows:
+            return 0
+        with self._lock, self._connect() as connection:
+            connection.executemany(
+                "INSERT OR REPLACE INTO backtest_perf_logs"
+                "(backtest_id,operation,count,total_ms,max_ms,slow_samples,created_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                rows,
+            )
+        return len(rows)
+
+    def list_perf_logs(self, backtest_id: str) -> list[dict[str, Any]]:
+        """按 total_ms 降序读回某回测的全部耗时行；slow_samples 反序列化回 list。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT operation, count, total_ms, max_ms, slow_samples"
+                " FROM backtest_perf_logs WHERE backtest_id=? ORDER BY total_ms DESC",
+                (backtest_id,),
+            ).fetchall()
+        logs: list[dict[str, Any]] = []
+        for row in rows:
+            samples_raw = row["slow_samples"]
+            try:
+                samples = json.loads(samples_raw) if samples_raw else []
+            except (ValueError, TypeError):
+                samples = []
+            logs.append({
+                "operation": row["operation"],
+                "count": int(row["count"]),
+                "total_ms": float(row["total_ms"]),
+                "max_ms": float(row["max_ms"]),
+                "slow_samples": samples,
+            })
+        return logs
 
     def save_paper(self, state: dict[str, Any]) -> None:
         """增量持久化模拟账户：紧凑快照 + 追加式账本。
@@ -689,9 +785,15 @@ class SQLiteStorage:
             connection.execute("DELETE FROM backtest_checkpoints WHERE job_id=?", (job_id,))
 
     def delete_job(self, job_id: str) -> None:
-        """删除一条后台作业行（「放弃」用）。调用方负责只对终态作业调用。"""
+        """删除一条后台作业行（「放弃」用）。调用方负责只对终态作业调用。
+
+        同时按同 id 级联清理耗时日志：单账户作业的 report id = job_id，这里一并删掉；
+        多账户批次作业的逐账户报告 id 与 job_id 不同，其 perf_logs 由 delete_backtests
+        的 IN 批删覆盖，不经此路径。
+        """
         with self._lock, self._connect() as connection:
             connection.execute("DELETE FROM backtest_jobs WHERE id=?", (job_id,))
+            connection.execute("DELETE FROM backtest_perf_logs WHERE backtest_id=?", (job_id,))
 
     def find_paper_by_order(self, order_id: str, account_id: str) -> dict[str, Any] | None:
         """按 (account_id, order_id) 精确定位账户。

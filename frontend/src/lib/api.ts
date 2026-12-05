@@ -31,6 +31,7 @@ import type {
   PaperRound,
   PaperStrategyMetricsResponse,
   PaperSwitchesResponse,
+  PerfLogsResponse,
   PrepareResponse,
   RefreshStatus,
   Report,
@@ -299,6 +300,9 @@ export const api = {
         month: params.month,
       })}`,
     ),
+  /** 回测耗时日志（耗时分析独立页）：按 total_ms 降序返回各 operation 聚合（count/total/max）+ 慢样本明细。 */
+  backtestPerfLogs: (id: string) =>
+    request<PerfLogsResponse>(`/backtests/${encodeURIComponent(id)}/perf-logs`),
   createAccount: (payload: CreateAccountRequest) => request<AccountState>('/paper/accounts', { method: 'POST', body: JSON.stringify(payload) }),
   currentAccount: () => request<AccountState>('/paper/accounts/current'),
   account: (id: string) => request<AccountState>(`/paper/accounts/${encodeURIComponent(id)}`),
