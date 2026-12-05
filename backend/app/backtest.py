@@ -671,6 +671,17 @@ def performance_metrics(
     robust_annualized = (
         (initial_cash + robust_net_profit) / initial_cash
     ) ** (365 / elapsed_days) - 1 if initial_cash > 0 and initial_cash + robust_net_profit > 0 else -1.0
+    # 亏损端对称口径：剔除「最大 3 笔亏损轮次」后重算。上面的稳健版只剔盈利极端项，
+    # 只回答「收益是否靠少数盈利撑起」；这里补上亏损端，回答「去掉最伤的几笔亏损后，
+    # 收益底子如何」——单向剔盈利会低估成色，双向并列看才完整。
+    top3_loss_pnl = sum(item["pnl"] for item in sorted(losses, key=lambda row: row["pnl"])[:3])
+    loss_adj_net_profit = net_profit - top3_loss_pnl  # 减负数 = 加回被剔的亏损
+    loss_adj_total_return = (
+        (initial_cash + loss_adj_net_profit) / initial_cash - 1 if initial_cash > 0 else 0.0
+    )
+    loss_adj_annualized = (
+        (initial_cash + loss_adj_net_profit) / initial_cash
+    ) ** (365 / elapsed_days) - 1 if initial_cash > 0 and initial_cash + loss_adj_net_profit > 0 else -1.0
     return {
         "initial_cash": money(initial_cash), "final_equity": money(final_equity),
         "net_profit": net_profit, "total_return": total_return,
@@ -705,6 +716,14 @@ def performance_metrics(
             "net_profit": money(robust_net_profit),
             "total_return": robust_total_return,
             "annualized_return": robust_annualized,
+            # 亏损端对称口径：剔除最大 3 笔亏损轮次后重算（``loss_adjusted`` 块）。
+            # 与上面的「剔盈利」口径并列，双向看收益成色。
+            "loss_adjusted": {
+                "excluded_top3_loss_pnl": money(top3_loss_pnl),
+                "net_profit": money(loss_adj_net_profit),
+                "total_return": loss_adj_total_return,
+                "annualized_return": loss_adj_annualized,
+            },
         },
         # 净值曲线水下时长：最长连续水下区间 + 水下交易日占比 + 当前是否仍处水下。
         "underwater": underwater,

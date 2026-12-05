@@ -7,6 +7,7 @@
   从未水下、期末仍处水下、空曲线兜底；
 - ``performance_metrics`` 三个新键一并返回：``xirr_annualized`` / ``robustness`` /
   ``underwater``，稳健性版本剔除最佳自然月 + 最大 3 笔盈利轮次后重算；
+  另含并列的亏损端口径 ``robustness.loss_adjusted``：剔除最大 3 笔亏损轮次后重算；
 - 旧报告（metrics 缺三键）GET 详情时按权益曲线补算。
 """
 
@@ -180,6 +181,41 @@ def test_robustness_with_no_wins_excludes_only_best_month():
     # 亏损月不参与「最佳月」剔除（best_month_pnl 取 max，亏损月为负，max 默认 0）。
     assert robustness["excluded_best_month_pnl"] == 0.0
     assert robustness["net_profit"] == pytest.approx(metrics["net_profit"])
+
+
+def test_loss_adjusted_excludes_top3_losses():
+    """亏损端对称口径：剔最大 3 笔亏损后重算，净利被加回，收益成色回升。
+
+    净利 = 8 万 + 6 万 - 5 万 - 3 万 - 1 万 - 0.5 万 = 4.5 万；
+    最大 3 笔亏损 = -5 万 + -3 万 + -1 万 = -9 万；
+    剔亏损版净利 = 4.5 万 - (-9 万) = 13.5 万（把最伤的三笔亏损加回去）。
+    """
+    curve = [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_045_000.0)]
+    rounds = [
+        _round("R001", 80_000.0), _round("R002", 60_000.0),
+        _round("R003", -50_000.0), _round("R004", -30_000.0),
+        _round("R005", -10_000.0), _round("R006", -5_000.0),
+    ]
+    metrics = _metrics(curve, rounds)
+
+    assert metrics["net_profit"] == pytest.approx(45_000.0)
+    la = metrics["robustness"]["loss_adjusted"]
+    assert la["excluded_top3_loss_pnl"] == pytest.approx(-90_000.0)  # -5 万 + -3 万 + -1 万
+    assert la["net_profit"] == pytest.approx(135_000.0)  # 4.5 万 - (-9 万)
+    assert la["net_profit"] > metrics["net_profit"]  # 剔亏损后成色回升
+    assert la["total_return"] == pytest.approx(0.135)
+
+
+def test_loss_adjusted_with_no_losses_is_zero_excluded():
+    """无亏损轮次：剔亏损版等于完整口径。"""
+    curve = [_point("2025-01-02", 1_000_000.0), _point("2025-12-31", 1_120_000.0)]
+    rounds = [_round("R001", 80_000.0), _round("R002", 40_000.0)]
+    metrics = _metrics(curve, rounds)
+
+    la = metrics["robustness"]["loss_adjusted"]
+    assert la["excluded_top3_loss_pnl"] == 0.0
+    assert la["net_profit"] == pytest.approx(metrics["net_profit"])
+    assert la["total_return"] == pytest.approx(metrics["total_return"])
 
 
 # ------------------------------------------------- read-time backfill ----
