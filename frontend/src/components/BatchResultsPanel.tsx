@@ -1,4 +1,4 @@
-import { ArrowLeft, Layers3, Play } from 'lucide-react';
+import { ArrowLeft, Layers3, Play, Trash2 } from 'lucide-react';
 import type { BacktestBatchSummary, BacktestJobView } from '../types';
 import { Badge, EmptyState, Loading, Panel } from './Ui';
 import { Button } from '@/components/ui/button';
@@ -19,11 +19,13 @@ export interface BatchResultsPanelProps {
   onCloseBatch: () => void;
   onViewReport: (reportId: string) => void;
   onRunBacktest: () => void;
+  /** 删除整个批次作业及其全部逐账户报告（父级负责二次确认）。 */
+  onDeleteBatch: (jobId: string) => void;
 }
 
 /** 批次结果模块：和「回测报告」并列的独立 tab。有选中批次时展示逐账户横评，否则展示批次列表。 */
 export default function BatchResultsPanel({
-  batches, batch, loading, listLoading, onOpenBatch, onCloseBatch, onViewReport, onRunBacktest,
+  batches, batch, loading, listLoading, onOpenBatch, onCloseBatch, onViewReport, onRunBacktest, onDeleteBatch,
 }: BatchResultsPanelProps) {
   if (batch) {
     return <BatchSummary batch={batch} onClose={onCloseBatch} onViewReport={onViewReport} />;
@@ -80,13 +82,22 @@ export default function BatchResultsPanel({
                   {lo != null && hi != null ? `${signedPercent(lo)} ~ ${signedPercent(hi)}` : '—'}
                 </TableCell>
                 <TableCell className="text-right">
-                  <button
-                    className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent"
-                    type="button"
-                    onClick={(event) => { event.stopPropagation(); onOpenBatch(job.id); }}
-                  >
-                    查看
-                  </button>
+                  <div className="flex items-center justify-end gap-1">
+                    <button
+                      className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent"
+                      type="button"
+                      onClick={(event) => { event.stopPropagation(); onOpenBatch(job.id); }}
+                    >
+                      查看
+                    </button>
+                    <button
+                      className="rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10"
+                      type="button"
+                      onClick={(event) => { event.stopPropagation(); onDeleteBatch(job.id); }}
+                    >
+                      <Trash2 className="inline size-3 align-[-2px]" /> 删除
+                    </button>
+                  </div>
                 </TableCell>
               </TableRow>
             );
