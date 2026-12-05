@@ -18,6 +18,7 @@ import PaginationBar from '../components/PaginationBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
+import BatchResultsPanel from '../components/BatchResultsPanel';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -133,8 +134,9 @@ const fallbackConfig: StrategyConfig = {
 
 /** 回测仅保留漏斗轮动模式（清仓后重跑选股换票）；旧的单标的模式已下线。 */
 
-/** 工作台子视图：run = 运行回测（配置 / 进度），reports = 回测报告（列表 / 搜索 / 删除 / 详情）。 */
-type WorkspaceTab = 'run' | 'reports';
+/** 工作台子视图：run = 运行回测（配置 / 进度），reports = 回测报告（列表 / 详情），
+ *  batches = 批次结果（多账户并行横评列表 / 逐账户详情）。 */
+type WorkspaceTab = 'run' | 'reports' | 'batches';
 
 /** 后台作业终态：轮询到这些状态即停止。CANCELLED / INTERRUPTED / FAILED 可续跑。 */
 const JOB_TERMINAL_STATUSES = ['COMPLETED', 'CANCELLED', 'FAILED', 'INTERRUPTED'];
@@ -516,11 +518,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     if (view.status === 'COMPLETED') {
       settledJobIdsRef.current.add(view.id);
       if (view.result?.batch) {
-        // 多账户作业：job_id 不是报告 id（每账户各有一份报告），改成展示批次摘要，
-        // 用户从摘要里逐账户「查看报告」再进详情。同步进 URL hash，刷新/分享可停留。
+        // 多账户作业：job_id 不是报告 id（每账户各有一份报告），切到「批次结果」模块展示横评，
+        // 用户从横评里逐账户「查看报告」再进详情。同步进 URL hash，刷新/分享可停留。
         loadedBatchRef.current = view.id; // 已就绪，hash 回流时批次路由 effect 跳过重复拉取
         setBatchResult(view.result);
         setBatchHash(view.id);
+        setWorkspaceTab('batches');
         setReportSearch('');
         setReportQuery('');
         setReportPage(1);
@@ -799,7 +802,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       if (view.result?.batch) {
         loadedBatchRef.current = jobId;
         setBatchResult(view.result);
-        setWorkspaceTab('run');
+        setWorkspaceTab('batches');
       } else if (JOB_ACTIVE_STATUSES.includes(view.status) || JOB_RESUMABLE_STATUSES.includes(view.status)) {
         // 批次作业仍在跑/可续跑：重挂作业面板（同 loadInitial 逻辑），不清 hash。
         loadedBatchRef.current = null;
@@ -822,11 +825,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     }
   };
 
-  // 批次横评路由恢复：#/backtest/batch/<jobId> 刷新/前进后退时拉作业摘要。
-  // 批次内单报告（同带 reportId）由上面的 reportId effect 负责，这里只处理「纯批次横评」。
+  // 批次横评路由恢复：#/backtest/batch/<jobId> 刷新/前进后退时拉作业摘要并切到批次结果模块。
+  // 批次内单报告（同带 reportId）由上面的 reportId effect 负责；从单报告返回批次也走这里切 tab。
   useEffect(() => {
     if (initialBatchJobId) {
       if (initialReportId) return;
+      setWorkspaceTab('batches');
       if (loadedBatchRef.current === initialBatchJobId) return;
       void loadBatch(initialBatchJobId);
     } else if (loadedBatchRef.current) {
@@ -836,10 +840,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialBatchJobId, initialReportId]);
 
-  /** 报告页批次列表「查看」：切到 run tab 并映射批次路由，由批次路由 effect 负责拉取。 */
+  /** 批次列表「查看」：切到批次结果模块并映射批次路由，由批次路由 effect 负责拉取。 */
   const openBatch = (jobId: string) => {
     setBatchLoading(true);
-    setWorkspaceTab('run');
+    setWorkspaceTab('batches');
     setBatchHash(jobId);
   };
 
@@ -1145,9 +1149,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     return () => { cancelled = true; };
   }, [workspaceTab, viewingReport, reportQuery, reportPage, reportPageSize, reportListVersion]);
 
-  // 批次结果列表：仅报告页列表视图加载；挂载 / 刷新 / 批次完成后重取（过滤已完成的多账户作业）。
+  // 批次结果列表：挂载即加载（供 tab 角标），批次完成（reportListVersion 递增）后重取；
+  // 过滤已完成的多账户作业，按完成时间倒序。与 tab 无关，tab 切换不重复拉取。
   useEffect(() => {
-    if (workspaceTab !== 'reports' || viewingReport) return;
     let cancelled = false;
     setBatchListLoading(true);
     api.backtestJobList(20)
@@ -1161,7 +1165,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       .catch(() => { /* 批次列表不可用静默忽略，不影响报告列表 */ })
       .finally(() => { if (!cancelled) setBatchListLoading(false); });
     return () => { cancelled = true; };
-  }, [workspaceTab, viewingReport, reportListVersion]);
+  }, [reportListVersion]);
 
   // 当前 tab 的一页明细（旧缓存报告若仍带全量数组则回退用本地切片；成交明细筛选在本地同样生效）。
   const { recordItems, filteredTotal, recordFacets } = useMemo(() => {
@@ -1230,6 +1234,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         <TabsList className="mb-3">
           <TabsTrigger value="run" className="gap-1.5 px-3"><Play className="size-3.5" />运行回测{jobActive && <span className="size-1.5 rounded-full bg-primary" />}</TabsTrigger>
           <TabsTrigger value="reports" className="gap-1.5 px-3"><BarChart3 className="size-3.5" />回测报告{reportList && <span className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">{reportList.total}</span>}</TabsTrigger>
+          <TabsTrigger value="batches" className="gap-1.5 px-3"><Layers3 className="size-3.5" />批次结果{batchList.length > 0 && <span className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">{batchList.length}</span>}</TabsTrigger>
         </TabsList>
 
         {workspaceTab === 'run' && (
@@ -1608,67 +1613,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     {jobView.total_days ? <span>共 {integer(jobView.total_days)} 交易日</span> : null}
                     {jobView.error ? <span className="text-destructive">{jobView.error}</span> : null}
                   </div>
-                </div>
-              )}
-
-              {/* 多账户批次结果：每个账户一份独立报告，这里做横评并给逐账户入口 */}
-              {batchLoading && !batchResult && (
-                <div className="mt-3 rounded-xl border bg-card p-4 text-center text-[12px] text-muted-foreground">
-                  <Loading label="正在读取批次结果" />
-                </div>
-              )}
-              {batchResult && (
-                <div className="mt-3 rounded-xl border bg-card p-3">
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 text-[12px] font-semibold">
-                      <Layers3 className="size-3.5 text-primary" />
-                      批次结果 · {batchResult.accounts.length} 个账户
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] text-muted-foreground">每个账户一份独立报告，点「查看报告」进详情</span>
-                      <Button variant="ghost" size="sm" className="h-7" type="button" onClick={() => { setBatchResult(null); setBatchHash(); }}>
-                        <ArrowLeft />返回列表
-                      </Button>
-                    </div>
-                  </div>
-                  <Table>
-                    <TableHeader>
-                      <TableRow className="hover:bg-transparent">
-                        <TableHead>账户</TableHead>
-                        <TableHead className="text-right">初始资金</TableHead>
-                        <TableHead>选股名次</TableHead>
-                        <TableHead className="text-right">期末权益</TableHead>
-                        <TableHead className="text-right">总收益</TableHead>
-                        <TableHead className="text-right">年化</TableHead>
-                        <TableHead className="text-right">最大回撤</TableHead>
-                        <TableHead className="text-right">胜率</TableHead>
-                        <TableHead className="text-right">轮次</TableHead>
-                        <TableHead className="w-28 text-right">操作</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {batchResult.accounts.map((row) => (
-                        <TableRow key={row.id}>
-                          <TableCell className="font-medium">{row.name}</TableCell>
-                          <TableCell className="text-right font-mono text-[12px]">{money(row.initial_cash, 0)}</TableCell>
-                          <TableCell><Badge tone="indigo">第 {row.pick_index} 名</Badge></TableCell>
-                          <TableCell className="text-right font-mono text-[12px]">{row.final_equity != null ? money(row.final_equity, 0) : '—'}</TableCell>
-                          <TableCell className={cn('text-right font-mono text-[12px]', row.total_return != null && (row.total_return >= 0 ? 'text-destructive' : 'text-success'))}>
-                            {row.total_return != null ? signedPercent(row.total_return) : '—'}
-                          </TableCell>
-                          <TableCell className={cn('text-right font-mono text-[12px]', row.annualized_return != null && (row.annualized_return >= 0 ? 'text-destructive' : 'text-success'))}>
-                            {row.annualized_return != null ? signedPercent(row.annualized_return) : '—'}
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-[12px]">{row.max_drawdown != null ? percent(row.max_drawdown) : '—'}</TableCell>
-                          <TableCell className="text-right font-mono text-[12px]">{row.win_rate != null ? percent(row.win_rate) : '—'}</TableCell>
-                          <TableCell className="text-right font-mono text-[12px]">{row.total_rounds != null ? integer(row.total_rounds) : '—'}</TableCell>
-                          <TableCell className="text-right">
-                            <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => void loadReport(row.id)}>查看报告</Button>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
                 </div>
               )}
             </form>
@@ -2251,42 +2195,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
               </Panel>
             )
           ) : (
-            <>
-              {/* 批次结果入口：已完成的多账户作业横评，点行进入对应批次结果页（可刷新/分享停留） */}
-              {batchList.length > 0 && (
-                <div className="mb-3 rounded-xl border bg-card">
-                  <div className="flex items-center justify-between border-b px-4 py-2">
-                    <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold"><Layers3 className="size-3.5 text-primary" />批次结果 · {batchList.length} 个批次</span>
-                    <span className="text-[10px] text-muted-foreground">多账户横评，点行进入</span>
-                  </div>
-                  <Table>
-                    <TableHeader><TableRow className="hover:bg-transparent"><TableHead>作业</TableHead><TableHead>完成时间</TableHead><TableHead className="text-right">账户</TableHead><TableHead className="text-right">总收益区间</TableHead><TableHead className="w-16 text-right">操作</TableHead></TableRow></TableHeader>
-                    <TableBody>
-                      {batchList.map((job) => {
-                        const accounts = job.result?.accounts ?? [];
-                        const returns = accounts.map((account) => account.total_return).filter((value): value is number => value != null);
-                        const lo = returns.length ? Math.min(...returns) : null;
-                        const hi = returns.length ? Math.max(...returns) : null;
-                        return (
-                          <TableRow key={job.id}>
-                            <TableCell className="font-medium">{job.name}</TableCell>
-                            <TableCell className="text-[12px]">{dateTime(job.updated_at)}</TableCell>
-                            <TableCell className="text-right font-mono text-[12px]">{accounts.length}</TableCell>
-                            <TableCell className="text-right font-mono text-[12px]">
-                              {lo != null && hi != null ? `${signedPercent(lo)} ~ ${signedPercent(hi)}` : '—'}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => openBatch(job.id)}>查看</button>
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
-                  {batchListLoading && <div className="px-4 py-3"><Loading label="正在刷新批次结果" /></div>}
-                </div>
-              )}
-              <Panel title="回测报告" description={reportQuery ? `搜索「${reportQuery}」 · 共 ${reportList?.total ?? 0} 份` : `共 ${reportList?.total ?? 0} 份报告 · 可按 Report ID 或名称搜索`} action={<Button variant="outline" size="sm" type="button" onClick={() => setReportListVersion((current) => current + 1)} disabled={reportListLoading}><RefreshCw className={reportListLoading ? 'animate-spin' : ''} />刷新</Button>} flush>
+            <Panel title="回测报告" description={reportQuery ? `搜索「${reportQuery}」 · 共 ${reportList?.total ?? 0} 份` : `共 ${reportList?.total ?? 0} 份报告 · 可按 Report ID 或名称搜索`} action={<Button variant="outline" size="sm" type="button" onClick={() => setReportListVersion((current) => current + 1)} disabled={reportListLoading}><RefreshCw className={reportListLoading ? 'animate-spin' : ''} />刷新</Button>} flush>
               <div className="flex flex-wrap items-center gap-2 px-4 pb-2 pt-1">
                 <SearchInput value={reportSearch} onChange={setReportSearch} onEnter={() => setReportQuery(reportSearch.trim())} placeholder="搜索 Report ID 或名称" ariaLabel="搜索回测报告" className="w-full max-w-sm" />
               </div>
@@ -2316,8 +2225,20 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 <div className="flex justify-center pb-4"><Button type="button" onClick={() => setWorkspaceTab('run')}><Play />去运行回测</Button></div>
               )}
             </Panel>
-            </>
           )
+        )}
+
+        {workspaceTab === 'batches' && (
+          <BatchResultsPanel
+            batches={batchList}
+            batch={batchResult}
+            loading={batchLoading}
+            listLoading={batchListLoading}
+            onOpenBatch={openBatch}
+            onCloseBatch={() => { setBatchResult(null); setBatchHash(); }}
+            onViewReport={(reportId) => void loadReport(reportId)}
+            onRunBacktest={() => setWorkspaceTab('run')}
+          />
         )}
       </Tabs>
 
