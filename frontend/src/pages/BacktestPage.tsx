@@ -56,6 +56,10 @@ const fallbackConfig: StrategyConfig = {
   // 同样必须登记在 fallbackConfig，否则「带入回测」会丢掉报告快照里的截止日。
   t_exit_cutoff_day: 'T+1',
   max_holding_days: 22,
+  // 超期未 arm 处理模式：unarmed_clear=持有 N 日未 arm 即清（默认硬二元）/
+  // tp_override=超期后止盈阈值降为 holding_tp_override。必须登记在 fallbackConfig，
+  // 否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值（永远回落默认）。
+  max_holding_mode: 'unarmed_clear',
   holding_tp_override: 0.03,
   // 价格轨/账户轨止盈阈值：浮盈达到该幅度即触发清仓（默认 15%），也是超期降阈的基准值。
   // 必须登记在 fallbackConfig 里，否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值。

@@ -54,10 +54,10 @@ DATA_DIR = _resolve("AB_DATA_DIR", BACKEND_ROOT / "data")
 CONFIG_PATH = Path(os.environ.get("AB_CONFIG", PROJECT_ROOT / "reports" / "ab_beta_0b0cb477_config.json"))
 REPORTS = _resolve("AB_OUT", PROJECT_ROOT / "reports")
 
-# 服务器旧报告里的字段：t_target_spread 已废弃（保留字段兼容）；start_date/end_date/
-# initial_cash 是回测运行参数（传给 run_funnel_backtest），不属于 StrategyConfig，
-# from_dict 会当「未知策略配置」拒绝。新字段 etf_beta_coexist 需显式补。
-STRIP_KEYS = {"t_target_spread", "start_date", "end_date", "initial_cash"}
+# 服务器旧报告里的字段：start_date/end_date/initial_cash 是回测运行参数（传给
+# run_funnel_backtest），不属于 StrategyConfig，from_dict 会当「未知策略配置」拒绝。
+# 新字段 etf_beta_coexist 需显式补。
+STRIP_KEYS = {"start_date", "end_date", "initial_cash"}
 ARMS = ("mutual", "coexist")
 
 
