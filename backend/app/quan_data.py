@@ -166,6 +166,9 @@ class QuanStore:
         self._coverage_cache: tuple[float, dict] | None = None
         self._latest_cache: tuple[float, str | None] | None = None
         self._calendar_cache: tuple[float, list[str]] | None = None
+        # index_daily 的全历史交易日缓存（mtime 失效）：trade_calendar 残缺时作为
+        # _recent_cutoff 的兜底日期源（见 _recent_cutoff）。
+        self._index_date_cache: tuple[float, list[str]] | None = None
         self._turnover_cache: dict[str, dict[str, float]] | None = None
         self._cache_db = Path(cache_db) if cache_db else None
         if self._cache_db is not None:
@@ -375,9 +378,40 @@ class QuanStore:
                 dates = [str(item)[:10] for item in cal.sort("date")["date"].to_list()]
                 if len(dates) >= limit:
                     return dates[-limit]
-                if dates:
-                    return dates[0]
-        except Exception:  # noqa: BLE001 - 日历损坏时回落日线日期
+                # ⚠️ 日历覆盖不足 limit 个交易日时**不能**返回 dates[0]：日历文件可能只
+                # 同步了近期几十个交易日（2026-12 实测本地与生产都只有 ~42 行，起点
+                # 2026-10-08），返回它会把 260 根窗口截成几根 bar → 选股「窗口不足」静默
+                # 空仓（回测最后约两个月全池选不出票）、实盘 52 周高只按 ~42 根算错。
+                # 这里继续往下用 index_daily / daily 的全历史日期兜底。
+        except Exception:  # noqa: BLE001 - 日历损坏时回落下面更完整的日期源
+            pass
+        # 兜底源 1：index_daily（几十 MB 级小文件、全历史交易日），带 mtime 缓存，
+        # 避免逐日选股时反复扫描 daily.parquet 全量日期。
+        try:
+            if self.index_path.exists():
+                mtime = self._mtime(self.index_path)
+                with self._lock:
+                    cached_index = self._index_date_cache
+                if cached_index is not None and cached_index[0] == mtime:
+                    index_dates = cached_index[1]
+                else:
+                    frame = (
+                        pl.scan_parquet(self.index_path)
+                        .select("date")
+                        .unique()
+                        .sort("date")
+                        .collect()
+                    )
+                    index_dates = [str(item)[:10] for item in frame["date"].to_list()]
+                    with self._lock:
+                        self._index_date_cache = (mtime, index_dates)
+                if bound:
+                    index_dates = [day for day in index_dates if day <= bound]
+                if len(index_dates) >= limit:
+                    return index_dates[-limit]
+                if index_dates:
+                    return index_dates[0]
+        except Exception:  # noqa: BLE001 - index_daily 不可用则回落 daily 全量日期
             pass
         try:
             frame = (

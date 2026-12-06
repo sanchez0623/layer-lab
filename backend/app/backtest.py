@@ -17,6 +17,7 @@ from .broker import BrokerAccount, add_position_buy_cost, allocate_ledger_on_sel
 from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, price, utc_now
 from .etf_data import cache_path as etf_cache_path
 from .etf_data import ensure_etf_bars
+from .l1_metrics import build_l1_metrics_cache, resolve_l1_cache_enabled
 from .perf_timing import PerfTimingsCollector
 from .screener import ScreenerConfig, run_screener
 from .strategy import LayeredTStrategy
@@ -1025,6 +1026,69 @@ class ScreenCache:
             return len(self._items)
 
 
+class L1MetricsCacheSlot:
+    """作业级 L1 向量化指标表共享槽：同一作业的 N 个账户引擎只构建/驻留一份。
+
+    背景：``L1MetricsCache`` 单份常驻 +246MB / 峰值 +285MB（1674 个选股日）。多账户
+    线程模式下 N 个引擎的 store / 选股配置 / 日期区间完全相同，若各建一份就是 N×
+    内存（5 账户 ≈ 1.2G+），2G 服务器必 OOM。本槽由 main 的 builder 创建一次、注入
+    各引擎；第一个引擎构建后写入槽，其余引擎在构造期（``_prepare_data_impl``）直接
+    复用同一对象，选股结果与逐 Bar 路径一致（缓存只是加速，不改变口径）。
+
+    为什么是「槽 + 首个引擎构建」而不是「builder 直接构建缓存」：
+    缓存构建依赖只有 ``_prepare_data_impl`` 里才解析出的全池候选（``self.candidates``）
+    与交易日时间线（``self.timeline``）。在 builder 里重建这两样等于把数据准备的口径
+    逻辑复制一份，容易与引擎漂移；交给首个引擎按原逻辑构建，口径单源、改动最小。
+
+    为什么不用进程级全局注册表：注册表按 (store路径, cfg指纹, timeline起止) 命中，
+    生命周期跨作业，长驻 uvicorn 里必须自己管引用计数/释放，否则百 MB 级缓存会泄漏
+    在进程上。槽的生命周期挂在 builder 闭包 → Execution → 引擎上，作业结束引擎释放
+    即被 GC，天然不跨作业泄漏。
+
+    ⚠️ 进程级并行（backtest_process 每个账户一个子进程）下无法跨进程共享：各子进程
+    地址空间独立，槽不存在，每个子进程仍各建一份（N×内存，固有限制）。该路径的内存
+    门控按子进程并发数放大门槛（见 ``resolve_l1_cache_enabled`` 的 concurrent_caches）。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._built = False
+        self._key: tuple | None = None
+        self._value: Any = None
+        # 实际调用 builder 的次数（构建次数）：供日志/验收确认「N 个引擎只建一次」。
+        self.build_count = 0
+
+    def peek(self, key: tuple) -> tuple[bool, Any]:
+        """只读查询：返回 ``(是否已有匹配缓存, 缓存值)``，不触发构建。
+
+        用于「复用优先」：同作业后续引擎若发现缓存已由前一个引擎建好，应直接复用，
+        不再跑内存门控探测 —— 缓存已经占着内存，复用它不增加占用；若此时因为可用内存
+        被这份缓存吃掉而回落旧路径，反而会出现「同作业部分账户向量化、部分账户逐 Bar」
+        的不一致行为（结果仍一致，但耗时与 warning 口径混乱）。
+        """
+        with self._lock:
+            if self._built and self._key == key:
+                return True, self._value
+            return False, None
+
+    def get_or_build(self, key: tuple, builder: Callable[[], Any]) -> Any:
+        """取本槽里与 ``key`` 匹配的指标表；没有/键不一致时调用 ``builder`` 构建并写入。
+
+        键不一致理论上不会发生在同一作业内（同 builder 用同一 store/cfg/日期区间）；
+        真出现时覆盖重建，避免把另一份口径的指标表错给本引擎。构建在锁内完成，保证
+        并发构造/异常路径下也最多只驻留一份。
+        """
+        with self._lock:
+            if self._built and self._key == key:
+                return self._value
+            value = builder()
+            self._built = True
+            self._key = key
+            self._value = value
+            self.build_count += 1
+            return value
+
+
 class FunnelRotationBacktest:
     """选股漏斗轮动回测：每次清仓后重新跑 L0→L4，取当时第一名换票。
 
@@ -1041,11 +1105,22 @@ class FunnelRotationBacktest:
         quan: Any = None, hooks: dict[str, Callable[..., Any]] | None = None,
         pick_index: int = 1,
         screen_cache: "ScreenCache | None" = None,
+        l1_metrics_slot: "L1MetricsCacheSlot | None" = None,
+        l1_cache_concurrent_caches: int = 1,
     ) -> None:
         self.store = store
         self.market = market
         # 作业级按日选股共享缓存（多账户并行时传入，单账户/同步调用为 None = 原行为）。
         self.screen_cache = screen_cache
+        # 作业级 L1 向量化指标表共享槽（多账户线程模式由 builder 注入；单账户/直接构造
+        # 引擎时为 None = 各建各的，与接线前一致）。生命周期见 L1MetricsCacheSlot。
+        self.l1_metrics_slot = l1_metrics_slot
+        # 进程级并行时同一机器上会同时驻留的子进程缓存份数（线程模式恒为 1，因为共享
+        # 一份）；仅用于自动内存门控按 N 倍门槛判断（见 resolve_l1_cache_enabled）。
+        self._l1_cache_concurrent_caches = max(1, int(l1_cache_concurrent_caches))
+        # L1 内存门控的提示（跳过 / 探测失败时非空）：断点续传会用检查点里的 warnings
+        # 覆盖 self.warnings，这里单独留一份，run() 恢复状态后补回，保证线上可见。
+        self._l1_gate_note: str | None = None
         # 可选 QuanStore：提供 5 分钟数据源（做 T 用）。缺省 None → 降级日线口径。
         self.quan = quan
         # 选股名次：每次重筛时选 eligible（L0→L4 通过者，按 Chg20D 升序）里的第几个。
@@ -1093,6 +1168,13 @@ class FunnelRotationBacktest:
         # 低开销计时，收尾在 _finalize 里 drain() 成可 JSON 化结构随报告回父进程落库。
         # 必须在 _prepare_data() 之前创建，才能覆盖数据准备阶段的耗时。
         self.perf = PerfTimingsCollector()
+        # 断点续传前各段已落检查点的耗时聚合（见 _collect_perf_timings / B 段修复）。
+        self._resume_perf_timings: dict[str, Any] = {}
+        # 向量化 L1 指标表（L1MetricsCache）：数据准备阶段一次性构建，供 _screen 逐日
+        # 切一日做阈值过滤；数据源不支持 parquet 管线时为 None（回落逐 Bar 旧路径）。
+        # ⚠️ 刻意**不放进** _engine_snapshot 断点快照：它驻留全池逐选股日指标行
+        # （百 MB 级），写进检查点会逐日序列化、把 SQLite 检查点撑爆。
+        self._l1_metrics: Any = None
         self._prepare_data()
         # 交易日 → 序号：beta 冷却按「平仓后第 N 个交易日」计，避免逐日扫 timeline。
         self._timeline_index: dict[str, int] = {
@@ -1402,6 +1484,36 @@ class FunnelRotationBacktest:
 
     # -- 数据准备 ---------------------------------------------------------
 
+    def _build_l1_metrics(self) -> Any:
+        """构建本引擎的 L1 向量化指标表（计时外壳）；数据源不支持 parquet 管线时为 None。
+
+        工厂内部已容忍「非 quan 数据源 / 无 parquet」返回 None —— 必须接受，此时
+        ``_screen`` 拿到 metrics_frame=None 走原逐 Bar 路径，输出与优化前完全一致。
+        """
+        with self.perf.record("build_l1_metrics"):
+            return build_l1_metrics_cache(
+                self.store, self.candidates, self.screener_config, self.timeline,
+                index_history=self.index_history,
+            )
+
+    def _l1_cache_key(self) -> tuple:
+        """共享槽的匹配键：数据源路径 + cfg 指纹 + 时间线起止 + 候选池规模。
+
+        同一作业的 N 个引擎由同一 builder 用同一 store / ScreenerConfig / 日期区间
+        构造，键必然相同；键不同（理论不应发生）时槽会覆盖重建，避免口径错配。
+        """
+        try:
+            cfg_key: Any = self.screener_config.to_dict()
+        except Exception:  # noqa: BLE001 - 极端情况下退回 repr，仅用于比对
+            cfg_key = repr(self.screener_config)
+        return (
+            str(getattr(self.store, "daily_path", "")),
+            cfg_key,
+            self.timeline[0] if self.timeline else "",
+            self.timeline[-1] if self.timeline else "",
+            len(self.candidates),
+        )
+
     def _prepare_data(self) -> None:
         """数据准备（计时外壳）：读入候选清单、板块指数与交易日时间线。"""
         with self.perf.record("prepare_data"):
@@ -1494,6 +1606,44 @@ class FunnelRotationBacktest:
         }
         # 日线换手率缓存 {code: {date: turn}}，来自 turnover_daily.parquet（做 T 准入）。
         self._turnover_cache: dict[str, dict[str, float]] | None = None
+        # 向量化 L1 指标表：回测开始时用 polars 对全池一次性算好滚动指标（见
+        # l1_metrics.py），之后每个选股日只切一日做阈值比较，不再逐 Bar 重建。
+        # 选股日集合按 timeline（全部交易日）传给工厂：_screen 实际只在空仓日调用，
+        # 但空仓分布取决于撮合过程无法预知，用全交易日集合是最坏的保守口径。
+        #
+        # 内存自适应门控（LAYERLAB_L1_CACHE，见 l1_metrics.resolve_l1_cache_enabled）：
+        # 未设置 → 自动探测可用内存，≥512MB 才构建；不够就**不构建**、回落旧逐 Bar
+        # 路径（行为与优化前完全一致，只是慢）——2G 服务器上「不 OOM」优先于「更快」。
+        # 1/true/on 强制启用（本地 32G 用）；0/false/off 强制关闭（排障用）。
+        # 跳过时写一条 warning 进报告，便于线上判断「为什么慢」。
+        self._l1_metrics = None
+        _l1_cache_key = self._l1_cache_key()
+        _shared_hit = False
+        _shared_value: Any = None
+        if self.l1_metrics_slot is not None:
+            # 复用优先：同作业前一个引擎已建好缓存时直接复用，不再跑内存门控探测
+            # （缓存已占用内存，复用它不增加占用；否则可用内存被这份缓存吃掉后，后续
+            # 账户会误判「内存不足」回落旧路径，造成同作业账户间口径不一致）。
+            _shared_hit, _shared_value = self.l1_metrics_slot.peek(_l1_cache_key)
+        if _shared_hit:
+            self._l1_metrics = _shared_value
+        else:
+            _l1_enabled, _l1_note = resolve_l1_cache_enabled(
+                concurrent_caches=getattr(self, "_l1_cache_concurrent_caches", 1),
+            )
+            if _l1_note:
+                self._l1_gate_note = _l1_note
+                self.warnings.append(_l1_note)
+            if _l1_enabled:
+                if self.l1_metrics_slot is not None:
+                    # 作业级共享：同作业 N 个引擎只构建/驻留一份（构建口径单源，内存不随
+                    # 账户数放大）。第一个引擎构建，其余引擎在构造期直接复用同一对象。
+                    self._l1_metrics = self.l1_metrics_slot.get_or_build(
+                        _l1_cache_key, self._build_l1_metrics,
+                    )
+                else:
+                    # 单账户 / 直接构造引擎（单测、脚本）：与原接线行为一致，各建各的。
+                    self._l1_metrics = self._build_l1_metrics()
 
     def _load_index_series(self, code: str, index_start: str, index_end: str) -> list[Bar]:
         """加载指定指数日线：优先 store（universe.db / quan parquet），空时回退 market。
@@ -1825,6 +1975,9 @@ class FunnelRotationBacktest:
                     as_of=as_of, include_realtime=False,
                     index_history=self.index_history,
                     daily_panel=getattr(self, "_daily_panel", None),
+                    # 向量化 L1 指标表：非 None 时 run_screener 走 L1 快路径；None 时
+                    # （UniverseStore 单测桩 / 无 parquet 数据源）走原逐 Bar 路径。
+                    metrics_frame=getattr(self, "_l1_metrics", None),
                 )
         # 多账户共享缓存：同一交易日的筛选只算一次，其余账户直接复用 eligible 切片。
         result = self.screen_cache.get(as_of, _compute) if self.screen_cache is not None else _compute()
@@ -1900,6 +2053,9 @@ class FunnelRotationBacktest:
         # 断点续传：还原引擎可变状态 + 已跑完的进度边界，跳到 cursor 之后继续。
         resume_state = resume_state or {}
         start_after = int(resume_state.get("cursor_index", -1))
+        # 断点续传：检查点里带着上一段（含更早各段）的累计耗时聚合，收尾时与本段
+        # collector 合并 —— 否则报告里的 screen_daily 只统计「续传后那一段」的选股计算。
+        self._resume_perf_timings = dict(resume_state.get("perf_timings") or {})
         self._chg20d_at_select = dict(resume_state.get("chg20d_at_select", {}))
         self._screen_by_symbol = dict(resume_state.get("screen_by_symbol", {}))
         self._trail = list(resume_state.get("trail", []))
@@ -1911,6 +2067,10 @@ class FunnelRotationBacktest:
         self.current_round = resume_state.get("current_round")
         self.events = list(resume_state.get("events", []))
         self.warnings = list(resume_state.get("warnings", self.warnings))
+        # 内存门控提示在 __init__（数据准备）时产生，续传会用检查点的 warnings 覆盖
+        # self.warnings；这里单独补回，避免续传后报告丢失「已跳过 L1 向量化缓存」提示。
+        if self._l1_gate_note and self._l1_gate_note not in self.warnings:
+            self.warnings.append(self._l1_gate_note)
         self.max_invested = float(resume_state.get("max_invested", 0.0))
         self.max_float_loss = float(resume_state.get("max_float_loss", 0.0))
         current_symbol: str | None = resume_state.get("current_symbol")
@@ -2220,11 +2380,41 @@ class FunnelRotationBacktest:
 
         return self._finalize(equity_curve, used_dates, status="COMPLETED")
 
+    def _collect_perf_timings(self) -> dict[str, Any]:
+        """报告用耗时聚合：本段 collector + 续传前各段已落检查点的累计聚合。
+
+        【screen_daily 漏记根因】断点续传会新建引擎与 PerfTimingsCollector，
+        而报告里的 equity_curve / rotation_trail / events 都从 resume_state 恢复、
+        是全程累计口径；旧实现却只 ``self.perf.drain()`` 本段 collector。于是
+        中断后续传跑完的回测，报告 ``data_info.screening_count`` = 702（全程选股日），
+        而 ``backtest_perf_logs.screen_daily.count`` 只有 376（续传后那一段）= 少记。
+        实测证据：同一 report 的 equity_curve 有 1674 个交易日点，save_checkpoint
+        count 只有 1054，差 620 天 = 从检查点续跑的天数，证明该 run 是「取消/重启后续传」
+        而非 cache 命中（单账户 ScreenCache 每个交易日只会被请求一次，不可能自命中）。
+        修复：检查点每交易日已带累计 perf_timings（见 _engine_snapshot），续传时
+        在 run() 里从 resume_state 取回，这里与本次 drain() 合并，保证 count / total
+        / 慢样本都是「整个回测作业」口径，且不会重复计时。
+        """
+        current = self.perf.drain()
+        previous = getattr(self, "_resume_perf_timings", None)
+        if not previous:
+            return current
+        # 局部导入：backtest_jobs 只依赖 perf_timing/domain，运行时导入避免模块级循环依赖。
+        from .backtest_jobs import merge_perf_timings
+
+        return merge_perf_timings(previous, current)
+
     def _engine_snapshot(self, cursor_index: int, cursor_date: str,
                          equity_curve: list[dict[str, Any]], used_dates: list[str], *,
                          current_symbol: str | None, flat_wait_days: int,
                          intraday_by_date_keys: list[str], t_trade_count: int) -> dict[str, Any]:
-        """引擎可变状态快照（账户/策略状态由任务层另存）。供断点续传写检查点。"""
+        """引擎可变状态快照（账户/策略状态由任务层另存）。供断点续传写检查点。
+
+        ⚠️ ``_l1_metrics``（向量化 L1 指标表）**不进快照**：它驻留全池逐选股日指标行
+        （百 MB 级），逻辑上也可由数据源重建；写进检查点会逐日序列化撑爆 SQLite。
+        ``perf_timings`` 则是轻量聚合（各 operation 的 count/total/max + 封顶 20 条慢样本，
+        约 KB 级），写进快照是为了续传后耗时口径仍是全程（见 _collect_perf_timings）。
+        """
         return {
             "cursor_index": cursor_index, "cursor_date": cursor_date,
             "equity_curve": list(equity_curve), "used_dates": list(used_dates),
@@ -2239,6 +2429,9 @@ class FunnelRotationBacktest:
             "t_trade_count": t_trade_count,
             "beta_fills": self._beta_fills, "beta_entry_date": self._beta_entry_date,
             "beta_last_exit_reason": self._beta_last_exit_reason,
+            # 累计耗时聚合（不含 _l1_metrics）：续传后 _collect_perf_timings 据此合并，
+            # 保证报告里的 screen_daily.count == 全程选股日数。
+            "perf_timings": self._collect_perf_timings(),
         }
 
     def _summarize_data_anomalies(self) -> None:
@@ -2352,7 +2545,8 @@ class FunnelRotationBacktest:
             "beta": beta,
             # 回测耗时日志：收尾一次性跨线程合并各阶段计时，随报告回父进程落库
             # （引擎从不直接写主进程 sqlite）。作业层会把 save_checkpoint 计时并入此结构。
-            "perf_timings": self.perf.drain(),
+            # 断点续传时把检查点里上一段的累计聚合一并合并（screen_daily 口径 = 全程）。
+            "perf_timings": self._collect_perf_timings(),
         }
         return {
             "id": str(uuid.uuid4()), "name": self.name, "status": status,
