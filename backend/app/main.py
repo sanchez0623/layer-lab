@@ -18,7 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import auth
 from .backtest import (
-    FunnelRotationBacktest, ScreenCache, apply_repo_income, cashflow_adjusted_series,
+    FunnelRotationBacktest, L1MetricsCacheSlot, ScreenCache,
+    apply_repo_income, cashflow_adjusted_series,
     decompose_round_pnl, monthly_breakdown,
     performance_metrics, repo_rate_for_date, run_funnel_backtest,
 )
@@ -769,7 +770,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.12.1",
+        version="3.13.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -831,7 +832,8 @@ def create_app() -> FastAPI:
         # parquet 只读源时启用——UniverseStore 是 sqlite + WAL，多子进程同时初始化会
         # 在 Windows 上锁死（DDL 跨进程争锁），而 quan 主链路是 parquet 只读，无此问题。
         process_specs: list[dict] = []
-        if process_workers(len(account_specs)) > 0 and getattr(service.store, "provider", "") == "quan_parquet":
+        _process_workers = process_workers(len(account_specs))
+        if _process_workers > 0 and getattr(service.store, "provider", "") == "quan_parquet":
             resume_slots = multi_states(resume_state)
             process_specs = [
                 {
@@ -842,17 +844,31 @@ def create_app() -> FastAPI:
                         resume_slots[index]
                         if resume_slots and index < len(resume_slots) else None
                     ),
+                    # 进程级并行下 L1MetricsCache 无法跨进程共享（各子进程独立地址空间），
+                    # 每个子进程各建一份 → 总内存约 子进程数×。把并发份数带进子进程，
+                    # 让自动内存门控按 N 倍门槛判断（见 l1_metrics.resolve_l1_cache_enabled）。
+                    "l1_cache_concurrency": _process_workers,
                 }
                 for index, spec in enumerate(account_specs)
             ]
-        screen_cache = ScreenCache()
-        engines = [
-            build_funnel_engine(
-                service.store, application.state.market_service, screener, config,
-                spec, getattr(application.state, "quan_store", None), screen_cache,
-            )
-            for spec in account_specs
-        ]
+        if process_specs:
+            # 进程级并行：引擎在子进程内重建并运行，父进程不建引擎（建了也不用，
+            # 反而会在父进程里白做一遍数据准备 + 一份 L1 指标表，纯浪费内存）。
+            engines = []
+        else:
+            # 线程路径：作业级共享按日选股缓存（同交易日 L0→L4 只算一次）与 L1 向量化
+            # 指标表（同源同区间只构建/驻留一份，内存不随账户数放大；5 账户不 OOM）。
+            # 槽的生命周期挂在本 builder 的闭包上，作业结束引擎释放即被 GC，不跨作业泄漏。
+            screen_cache = ScreenCache()
+            l1_cache_slot = L1MetricsCacheSlot()
+            engines = [
+                build_funnel_engine(
+                    service.store, application.state.market_service, screener, config,
+                    spec, getattr(application.state, "quan_store", None), screen_cache,
+                    l1_cache_slot,
+                )
+                for spec in account_specs
+            ]
 
         def _store_report(report, index, account):
             report.setdefault("id", str(uuid.uuid4()))

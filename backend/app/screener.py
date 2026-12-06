@@ -555,6 +555,140 @@ class ScreenerService:
 # ---------------------------------------------------------------------------
 
 
+def _l1_vectorized(
+    metrics_frame: Any,
+    target_rows: Sequence[UniverseRow],
+    cfg: ScreenerConfig,
+    as_of_text: str,
+    recent_cutoff: str | None,
+    *,
+    store: UniverseStore,
+    daily_panel: Any | None = None,
+) -> tuple[list[Candidate], dict[str, list[Bar]]]:
+    """向量化 L1 快路径：一日全池指标表 → polars 阈值比较 → Candidate（与逐 Bar 同口径）。
+
+    入参 ``metrics_frame`` 为 ``L1MetricsCache``（见 ``backend/app/l1_metrics.py``），
+    ``metrics_asof(as_of)`` 返回当日全池指标行（列见 ``METRIC_COLUMNS``）。本函数只做
+    「切一日 + 与旧路径逐条等价的阈值比较」，指标口径全部由指标表负责，绝不在 Python
+    里重建 Bar / 重算指标。
+
+    阈值逐条对齐 ``run_screener`` 逐 Bar 旧路径（判定顺序无关、比较语义相同）：
+    - ``sessions >= chg_window_days + 1`` 等价旧 ``len(bars) < chg_need``；
+    - ``close > 0``；``chg20d > -1`` 且有限（等价旧 close>0/base>0，base<=0 时旧路径 skip）；
+    - ``date >= recent_cutoff``（等价旧 last_bar.date < recent_cutoff 时 skip）；
+    - ``week52_high > 0``；超跌带 ``chg20_min < chg20d < chg20_max``；
+    - ``close < week52_high * (1 - week52_drawdown)``；
+    - ``l1_above_ma20``：``close > ma20``；
+    - ``l1_stabilize_days > 0``：``close > recent_low``（近 N 日最低，不含当日）；
+    - ``l1_min_rebound``：``chg20d > l1_min_rebound``。
+
+    返回 ``(候选列表, 幸存者 bars)``：候选按 ``target_rows`` 原顺序构造（与旧路径一致）；
+    只有 L1 幸存者才按需回取 bars（L2 ``listing_sessions`` 数 bar.date >= ipo_date、
+    实时快照叠加仍需要），取数与旧路径同源（``end=as_of`` + ``max_rows=260`` +
+    ``_bar_window``），避免为全池重建 Bar。
+    """
+    import polars as pl  # 局部导入：仅快路径需要 polars，旧逐 Bar 路径（实盘）依赖不变
+
+    if not target_rows:
+        return [], {}
+    frame = metrics_frame.metrics_asof(as_of_text)
+    if frame is None or frame.height == 0:
+        # 非选股日 / 指标表未覆盖当日 → 与旧路径「窗口为空」一致，无候选。
+        return [], {}
+
+    # chg_need 与旧路径同口径：Chg20D 需 close 与往回 chg_window_days 根 base。
+    chg_need = int(cfg.chg_window_days) + 1
+    condition = (
+        (pl.col("sessions") >= chg_need)
+        & (pl.col("close") > 0)
+        & pl.col("chg20d").is_not_null()
+        & pl.col("chg20d").is_finite()
+        # 旧路径另要求 base>0；在 close>0 前提下 base<=0 等价 chg20d<=-1，故等价于 chg20d>-1。
+        & (pl.col("chg20d") > -1.0)
+        & (pl.col("week52_high") > 0)
+        & (pl.col("chg20d") < float(cfg.chg20_max))
+        & (pl.col("close") < pl.col("week52_high") * (1.0 - float(cfg.week52_drawdown)))
+    )
+    if recent_cutoff is not None:
+        condition = condition & (pl.col("date") >= str(recent_cutoff))
+    if cfg.chg20_min is not None:
+        condition = condition & (pl.col("chg20d") > float(cfg.chg20_min))
+    if cfg.l1_above_ma20:
+        condition = condition & pl.col("ma20").is_not_null() & (
+            pl.col("close") > pl.col("ma20")
+        )
+    if cfg.l1_stabilize_days > 0:
+        condition = condition & pl.col("recent_low").is_not_null() & (
+            pl.col("close") > pl.col("recent_low")
+        )
+    if cfg.l1_min_rebound is not None:
+        condition = condition & (pl.col("chg20d") > float(cfg.l1_min_rebound))
+
+    # 只保留当日指标行里、属于本轮候选（含 L0 bypass 追加）的代码；一次向量化过滤。
+    wanted = [row.code for row in target_rows]
+    surviving_by_code = {
+        str(item["code"]): item
+        for item in frame.filter(pl.col("code").is_in(wanted))
+        .filter(condition)
+        .to_dicts()
+    }
+
+    candidates: list[Candidate] = []
+    # 按 target_rows 原顺序构造 Candidate（旧路径即按该顺序 append，保证列表顺序一致）。
+    for row in target_rows:
+        item = surviving_by_code.get(row.code)
+        if item is None:
+            continue
+        close = float(item["close"])
+        chg20d = float(item["chg20d"])
+        week52_high = float(item["week52_high"])
+        # prev_close 兜底由指标表完成（无前一根时回退自身 close），与旧 Bar 链一致。
+        prev_close_raw = item["prev_close"]
+        prev_close = close if prev_close_raw is None else float(prev_close_raw)
+        day_change_raw = item["day_change"]
+        day_change = 0.0 if day_change_raw is None else float(day_change_raw)
+        amount_raw = item["amount"]
+        avg_amount_raw = item["avg_amount_20d"]
+        turnover_raw = item["turnover_rate"]
+        candidates.append(
+            Candidate(
+                code=row.code,
+                name=row.name,
+                board=row.board,
+                close=close,
+                prev_close=prev_close,
+                as_of=as_of_text,
+                chg20d=chg20d,
+                week52_high=week52_high,
+                drawdown_52w=float(item["drawdown_52w"]),
+                day_change=day_change,
+                amount=0.0 if amount_raw is None else float(amount_raw),
+                avg_amount_20d=0.0 if avg_amount_raw is None else float(avg_amount_raw),
+                turnover=None if turnover_raw is None else float(turnover_raw),
+                sessions=int(item["sessions"]),
+                score=chg20d,
+                checks=[],
+                vetoed_by=None,
+            )
+        )
+
+    # L1 幸存者才回取 bars：L2 上市天数（listing_sessions）与实时快照叠加仍要用。
+    # 取数与旧路径完全同源（daily_panel.history / store.load_history，均 end=as_of、
+    # max_rows=260 + _bar_window），保证 L2 看到的窗口逐字节一致。
+    bars_by_code: dict[str, list[Bar]] = {}
+    if candidates:
+        codes = [candidate.code for candidate in candidates]
+        if daily_panel is not None:
+            history = daily_panel.history(codes, as_of_text, max_rows=260)
+        else:
+            history = store.load_history(codes, max_rows=260, end=as_of_text)
+        for candidate in candidates:
+            bars_by_code[candidate.code] = _bar_window(
+                history.get(candidate.code, []), as_of_text,
+            )
+    return candidates, bars_by_code
+
+
 def run_screener(
     store: UniverseStore,
     market: MarketDataService,
@@ -564,6 +698,7 @@ def run_screener(
     include_realtime: bool = False,
     index_history: dict[str, list[Bar]] | None = None,
     daily_panel: Any | None = None,
+    metrics_frame: Any | None = None,
 ) -> ScreeningResult:
     """``index_history``：按板块名预加载的指数日线（升序，截至最新交易日）。
 
@@ -575,6 +710,12 @@ def run_screener(
     回测逐日选股时传入可把「每天重扫 parquet + 重跑复权」收敛为一次加载 + 逐日内存
     切片，逐日窗口与 ``store.load_history(end=as_of)`` 逐字节一致。缺省（实盘 /
     其他调用方）为 ``None``，走原有 per-call 加载，行为完全不变。
+
+    ``metrics_frame``：可选的 ``L1MetricsCache``（见 ``backend/app/l1_metrics.py``）。
+    回测逐日选股时传入：L1 直接用预计算指标表 ``metrics_asof(as_of)`` 切一日做向量化
+    阈值比较，不再为全池重建 Bar 指标（逐 Bar 路径的主要耗时）；L1 幸存者仍按需回取
+    bars 供 L2/实时叠加。缺省 ``None``（实盘 / 其他调用方）走原有逐 Bar 路径，行为完全
+    不变。快路径口径见 ``_l1_vectorized``。
     """
     started = time.perf_counter()
     cfg = config or ScreenerConfig()
@@ -711,7 +852,20 @@ def run_screener(
 
     candidates: list[Candidate] = []
     bars_by_code: dict[str, list[Bar]] = {}
-    if target_rows:
+    if target_rows and metrics_frame is not None:
+        # 向量化 L1 快路径（回测逐日选股）：预计算指标表切一日 → polars 一次性套全部
+        # L1 阈值，不再为全池重建 260 根 Bar（逐 Bar 路径的主要耗时）。口径见
+        # _l1_vectorized；L1 幸存者才按需回取 bars 供 L2 上市天数与实时快照使用。
+        candidates, bars_by_code = _l1_vectorized(
+            metrics_frame,
+            target_rows,
+            cfg,
+            as_of_text,
+            recent_cutoff,
+            store=store,
+            daily_panel=daily_panel,
+        )
+    elif target_rows:
         # end=当次选股时点：历史回看（回测/指定 as_of）必须取「截至 as_of 的最近
         # 260 根」，否则 tail 会落在 as_of 之后 → 早期时点窗口为空、永远选不出票。
         # daily_panel（回测逐日选股）命中时走内存切片，逐日窗口与下面 load_history

@@ -7,6 +7,14 @@
 （resolved config / screener / 账户规格）与**产物**（报告 dict）均可跨进程传递：
 子进程内重建 store/market/quan（与 create_app 注入口径一致），再建引擎、跑一个账户，
 进度与结果经 Pipe 回传；父进程据此更新作业进度/检查点并汇总报告。
+
+⚠️ 内存：进程级并行下每个子进程有**独立地址空间**，线程模式里共享的
+``L1MetricsCache``（``backtest.L1MetricsCacheSlot``）**无法跨进程共享** —— 每个子进程
+仍各建一份 polars 指标表（单份常驻 +246MB / 峰值 +285MB），总内存约 N×。这是进程模型的
+固有限制，不是实现缺陷：小内存机器（2G ECS / 可用 766MB）请保持默认线程模式，或在开启
+进程池的同时设 ``LAYERLAB_L1_CACHE=0``。父进程会把子进程并发数写进 spec，子进程据此
+按 N 倍门槛做内存自适应门控（见 ``l1_metrics.resolve_l1_cache_enabled``），内存只够
+一份时自动回落旧逐 Bar 路径，避免 N 份同时驻留触发 OOM。
 """
 from __future__ import annotations
 
@@ -71,10 +79,16 @@ def build_backtest_services(data_dir: str | Path) -> tuple[Any, Any, Any]:
 
 def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: Any,
                         account: dict[str, Any], quan: Any,
-                        screen_cache: "ScreenCache | None" = None) -> FunnelRotationBacktest:
+                        screen_cache: "ScreenCache | None" = None,
+                        l1_metrics_slot: Any = None,
+                        l1_cache_concurrent_caches: int = 1) -> FunnelRotationBacktest:
     """按账户规格建单个漏斗引擎。工厂（主进程）与子进程共用，防止口径漂移。
 
     ``account`` 需含 initial_cash / name / pick_index / start_date / end_date。
+    ``l1_metrics_slot``：作业级 L1 指标表共享槽（线程模式由 main 的 builder 传入，
+    N 个引擎共享一份）；子进程里没有跨进程共享，传 None 即各自构建。
+    ``l1_cache_concurrent_caches``：同一机器上会同时驻留的缓存份数（进程级并行时
+    = 子进程数），仅用于自动内存门控按 N 倍门槛判断。
     """
     return FunnelRotationBacktest(
         store=store, market=market, screener_config=screener_config,
@@ -83,6 +97,8 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
         name=account.get("name") or "回测", quan=quan,
         pick_index=int(account.get("pick_index") or 1),
         screen_cache=screen_cache,
+        l1_metrics_slot=l1_metrics_slot,
+        l1_cache_concurrent_caches=l1_cache_concurrent_caches,
     )
 
 
@@ -93,16 +109,21 @@ def run_engine_child(spec: dict[str, Any], conn: Any, cancel_event: Any) -> None
     - ``data_dir``: 服务重建根目录；
     - ``config`` / ``screener``: 已解析的配置对象（可 pickle）；
     - ``account``: 账户规格（initial_cash/name/pick_index/start_date/end_date）；
-    - ``resume_slot``: 断点槽（account_state/strategy_state/engine_state）或 None。
+    - ``resume_slot``: 断点槽（account_state/strategy_state/engine_state）或 None；
+    - ``l1_cache_concurrency``: 本次进程级并行同时驻留的缓存份数（= 子进程数），
+      供内存门控按 N 倍门槛判断（跨进程无法共享缓存，见模块 docstring 的内存说明）。
 
     消息协议：``("progress", done, total, cursor_date, engine_state, account_state,
     strategy_state)`` 与 ``("done", report)`` 与 ``("error", traceback)``。
     """
     try:
         store, market, quan = build_backtest_services(spec["data_dir"])
+        # 进程级并行下 L1MetricsCache 无法跨进程共享：每个子进程各建一份，父进程把
+        # 并发份数带进来，让自动内存门控按 N 倍门槛判断，内存不足时自动回落旧路径。
         engine = build_funnel_engine(
             store, market, spec["screener"], spec["config"], spec["account"], quan,
             screen_cache=ScreenCache(),
+            l1_cache_concurrent_caches=int(spec.get("l1_cache_concurrency") or 1),
         )
 
         def progress(done: int, total: int, cursor_date: str,

@@ -299,6 +299,36 @@ def test_load_history_with_end_returns_window_before_end(quan_dir):
     assert truncated["sz.300001"][0].date < latest["sz.300001"][0].date
 
 
+def test_recent_cutoff_falls_back_when_calendar_truncated(quan_dir):
+    """日历只同步了近期几十个交易日时，``_recent_cutoff`` 必须回落到完整日期源。
+
+    回归背景（2026-12 实测）：本地与生产的 ``trade_calendar.parquet`` 都只有 ~42 行
+    （起点 2026-10-08）。旧实现「日历覆盖不足 limit 时返回 ``dates[0]``」会把 260 根
+    窗口截成几根 bar，导致：
+    - 回测：最后约两个月全池判定「窗口不足」→ 静默空仓、选不出任何票；
+    - 实盘：52 周高只按 ~42 根算 → 选股依据错误。
+    修复后应回落到 ``index_daily.parquet``（全历史交易日）取足窗口。
+    """
+    # 只写最近 10 个交易日的日历，模拟「残缺日历」。
+    dates = business_days(date(2026, 11, 11), 320)
+    write_parquet(
+        quan_dir / "trade_calendar.parquet",
+        [{"date": day, "is_open": True} for day in dates[-10:]],
+        {"date": pl.String, "is_open": pl.Boolean},
+    )
+    store = QuanStore(quan_dir)
+    latest = dates[-1]
+
+    cutoff = store._recent_cutoff(260, latest)
+    assert cutoff is not None
+    # 关键断言：不能用残缺日历的 dates[0]（= dates[-10]），必须回落到更早的完整窗口起点。
+    assert cutoff < dates[-10], f"cutoff={cutoff} 说明仍被残缺日历截断"
+
+    # 且该窗口内实际能取到足量 bar（不再「窗口不足」）。
+    bars = store.load_history(["sz.300001"], max_rows=260, end=latest)["sz.300001"]
+    assert len(bars) == 260, f"窗口被截断，只取到 {len(bars)} 根"
+
+
 def test_chg20d_asof_lightweight_window(quan_dir):
     """chg20d_asof 只扫 close 列，返回 {code: 20日收益}；不构建 Bar（OOM 保护）。"""
     store = QuanStore(quan_dir)
