@@ -1665,7 +1665,7 @@ export default function PaperPage() {
               <div className="grid gap-1.5 text-[11px] sm:grid-cols-2">
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1 · 10万</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档2 · 20万</strong> · + 收盘站回前3日低点</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3 · 30万</strong> · + 此前破过新低（关闭 a3_require_new_low 时不要求，此时与档2 相同）</div>
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3 · 30万</strong> · + 此前破过新低（默认要求，使档3 区别于档2；关闭 a3_require_new_low 时不要求，此时与档2 相同）</div>
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档4 · 40万</strong> · 最严：+ 缩量 &lt; 5日均量 × {number(account.config.oversold_volume_ratio ?? 0.8, 2)}</div>
               </div>
               <p className="mt-2 text-[10px] leading-4 text-muted-foreground">开关保存后下一根 K 线起生效；仅影响浮亏 A3 分支。对应配置字段 add_tier_strict（回测页同步可调，可先回测验证）。</p>

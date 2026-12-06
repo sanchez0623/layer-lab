@@ -159,13 +159,22 @@ class StrategyConfig:
     limit_pct: float = 0.20
     right_drawdown: float = 0.05
     min_add_gap_days: int = 1
+    # 浮盈右侧回撤加仓节流（仅作用于 ADD_SIGNAL_RIGHT_DRAWDOWN，A3 浮亏加仓不受限）：
+    #   right_drawdown_max_adds：单轮（一次轮动持仓）回撤加仓次数上限，达上限即不再发回撤加仓单。
+    #   right_drawdown_gap_days：两次回撤加仓的最小间隔（交易日）。默认 2 = 相邻交易日不能连加
+    #     （隔 1 个完整交易日才放行）。与全局 min_add_gap_days 独立——后者挡「距任意永久仓成交」，
+    #     本节流只数回撤加仓之间的间隔。
+    #   两者都从本轮成交记录推导（strategy._right_drawdown_blocked），不新增 strategy state 字段。
+    #   校验见 __post_init__（须 >=1）。
+    right_drawdown_max_adds: int = 3
+    right_drawdown_gap_days: int = 2
     # 浮亏超跌A3 加仓信号放宽（见 strategy._add_signal）：
     # - oversold_volume_ratio：当日量 < 5日均量 × 此值才算「缩量」。原 0.50 太严
     #   （要求砍半），放宽到 0.80 让阴跌标的更容易触发加仓。
-    # - a3_require_new_low：是否要求「先破新低」作为 A3 前置。False（默认）时只要
-    #   close 站上前3根最低 + 缩量即触发，不再要求 had_new_low。
+    # - a3_require_new_low：是否要求「先破新低」作为 A3 档3 前置。默认 True = 档3 要求
+    #   此前破过新低（had_new_low），真正区别于档2；设 False 时不再要求，此时档3 与档2 条件相同。
     oversold_volume_ratio: float = 0.80
-    a3_require_new_low: bool = False
+    a3_require_new_low: bool = True
     price_armed: float = 0.10
     price_disarm: float = 0.095
     price_take_profit: float = 0.15
@@ -262,7 +271,7 @@ class StrategyConfig:
     force_exit_holding_days: int = 0
     # 加仓按档位「先松后紧」：16 笔序列分 4 档（每档 4 笔，档1=10万…档4=40万）。
     # 开启后 A3 加仓信号按档位分级——档1 最松（仅浮亏+缩量<5日均量）、
-    # 档2 +收盘站回前3日低点、档3 +此前破过新低（a3_require_new_low=False 时放宽）、
+    # 档2 +收盘站回前3日低点、档3 +此前破过新低（a3_require_new_low 默认 True，档3 要求此前破过新低）、
     # 档4 +缩量收紧到 oversold_volume_ratio（默认 0.80，最严）。目的：早期仓位易加让
     # 资金打满，后段高门槛封顶暴露，避免无差别摊进输家。False = 全档统一用原始 A3 条件
     # （含「必须破过新低」，向后兼容）。
@@ -450,6 +459,12 @@ class StrategyConfig:
         if not 1 <= int(self.t_daily_count) <= 20:
             raise ValueError("t_daily_count 必须在 1~20 次之间（做T每日次数上限，1 = 旧行为）")
         self.t_daily_count = int(self.t_daily_count)
+        # 浮盈右侧回撤加仓节流：次数上限与最小间隔天数都须 >=1（0/负值无意义，源头拦下）。
+        # 默认 (3, 2) = 单轮最多 3 次回撤加仓、相邻交易日不能连加。
+        for _rd_name in ("right_drawdown_max_adds", "right_drawdown_gap_days"):
+            if int(getattr(self, _rd_name)) < 1:
+                raise ValueError(f"{_rd_name} 必须 >= 1（回撤加仓次数上限 / 最小间隔交易日）")
+            setattr(self, _rd_name, int(getattr(self, _rd_name)))
         forced = int(self.force_exit_holding_days or 0)
         if not 0 <= forced <= 250:
             raise ValueError("force_exit_holding_days 必须在 0~250 个交易日之间（0 = 不限）")
@@ -814,7 +829,7 @@ STRATEGY_RULES = [
     "永久仓只进不出，直至双轨整体止盈或事件熔断；T仓独立且不占加仓序列。",
     "做T底仓笔数门槛可配置（默认 1 笔 = 首笔建仓后即可做T；深跌幅当日可绕过）；每日最多 t_daily_count 次（默认 1 = 旧行为，可配置放大到每天多次），Armed暂停，14:50后用旧仓轧平。",
     "浮盈右侧加仓：近期小高点回撤≥5%、不破前三天低点、间隔≥1交易日。",
-    "浮亏超跌加仓（A3）按档位先松后紧：档1 仅浮亏+缩量，档2 +收盘站回前3日低点，档3 +此前破过新低（a3_require_new_low=False 时不要求；此时档3 与档2 条件相同），档4 +缩量收紧到 oversold_volume_ratio（默认 0.80）。执行：有5分钟数据时 T 日 14:30–14:50 决策、下一根5分钟K开盘执行；无盘中数据时按日线收盘信号次日开盘执行；每日最多一笔。",
+    "浮亏超跌加仓（A3）按档位先松后紧：档1 仅浮亏+缩量，档2 +收盘站回前3日低点，档3 +此前破过新低（a3_require_new_low 默认 True = 要求；设 False 时不要求，此时档3 与档2 条件相同），档4 +缩量收紧到 oversold_volume_ratio（默认 0.80）。执行：有5分钟数据时 T 日 14:30–14:50 决策、下一根5分钟K开盘执行；无盘中数据时按日线收盘信号次日开盘执行；每日最多一笔。",
     "换票日检查指数20日收益；20日跌幅<0时不建立新永久仓。",
     "首仓：有5分钟数据时在尾盘14:30–14:50发NEXT_BAR市价单（下一根5分钟K撮合，当日仅一笔）；无盘中数据或非尾盘时按收盘信号次日开盘执行。",
     "永久仓价格轨收益≥15%立即清；10%-15%进入Armed，<9.5%解除。",

@@ -1420,6 +1420,15 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <NumberInput unit="×" min={0.1} max={1} step={0.1} value={config.installment_scale_floor ?? 0.5} onChange={(value) => updateConfig('installment_scale_floor', Number(value))} />
                     </Field>
                   </FormGrid>
+                  {/* 浮盈右侧回撤加仓节流（仅回撤信号，A3 浮亏加仓不受限） */}
+                  <FormGrid className="mt-2">
+                    <Field label="回撤加仓单轮上限（次）" hint="浮盈右侧回撤加仓单轮最多次数，达上限即不再加（默认 3）；仅约束回撤信号，A3 浮亏加仓不受限" error={configIssues.right_drawdown_max_adds}>
+                      <NumberInput unit="次" min={1} max={16} step={1} value={config.right_drawdown_max_adds ?? 3} onChange={(value) => updateConfig('right_drawdown_max_adds', Number(value))} />
+                    </Field>
+                    <Field label="回撤加仓最小间隔（交易日）" hint="两次回撤加仓的最小交易日间隔（默认 2 = 相邻交易日不能连加，隔 1 个完整交易日放行）" error={configIssues.right_drawdown_gap_days}>
+                      <NumberInput unit="交易日" min={1} max={20} step={1} value={config.right_drawdown_gap_days ?? 2} onChange={(value) => updateConfig('right_drawdown_gap_days', Number(value))} />
+                    </Field>
+                  </FormGrid>
                 </div>
 
                 {/* 止盈分组 */}

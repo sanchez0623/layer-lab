@@ -291,6 +291,11 @@ class AccountConfigRequest(BaseModel):
     stop_loss_atr_cap: float | None = Field(default=None, gt=0, le=1)
     # 加仓按档位先松后紧（A3 浮亏信号逐档加严）；false = 全档统一原始 A3。
     add_tier_strict: bool | None = None
+    # 浮盈右侧回撤加仓节流（仅回撤信号，A3 浮亏加仓不受限）：
+    # 单轮最多 right_drawdown_max_adds 次；两次回撤加仓至少隔 right_drawdown_gap_days 个
+    # 交易日（默认 2 = 相邻交易日不能连加）。由 StrategyConfig.__post_init__ 校验须 >=1（非法值 400）。
+    right_drawdown_max_adds: int | None = Field(default=None, ge=1)
+    right_drawdown_gap_days: int | None = Field(default=None, ge=1)
     # 16 笔金额的规模口径：fixed=绝对金额（默认，向后兼容）/
     # equity=按「当前权益/初始本金」等比缩放（不含已提现），避免账户增长后相对仓位被稀释。
     # 配套 scale_floor（默认 0.5）为放大倍数下限，防止权益大幅回撤时压出尘粒单。
@@ -770,7 +775,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.13.1",
+        version="3.14.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

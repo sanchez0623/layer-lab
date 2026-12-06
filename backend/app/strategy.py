@@ -888,9 +888,12 @@ class LayeredTStrategy(Strategy):
         if price_return > 0 and len(history) >= 4:
             recent_high = max(item.high for item in history[-10:])
             prior_three_low = min(item.low for item in history[-4:-1])
+            # 回撤加仓节流（仅此分支，A3 浮亏分支不受影响）：命中价格条件后还要过
+            # _right_drawdown_blocked——单轮次数达上限 / 距最近一笔回撤加仓间隔未到，则落空。
             if (
                 bar.close <= recent_high * (1 - self.config.right_drawdown)
                 and bar.low >= prior_three_low
+                and not self._right_drawdown_blocked(account, bar, history)
             ):
                 return ADD_SIGNAL_RIGHT_DRAWDOWN
         elif price_return < 0 and len(history) >= 6:
@@ -899,7 +902,7 @@ class LayeredTStrategy(Strategy):
             previous_five_volume = mean(item.volume for item in history[-6:-1])
             # 按档位「先松后紧」：sequence_index // 4 → 档1(0-3)/档2(4-7)/档3(8-11)/档4(12-15)。
             # 逐档叠加条件：档1 最松（仅浮亏+缩量<5日均量），档2 +收盘站回前3日低点，
-            # 档3 +此前破过新低（a3_require_new_low=False 时不要求），档4 +缩量收紧到
+            # 档3 +此前破过新低（a3_require_new_low 默认 True = 要求），档4 +缩量收紧到
             # oversold_volume_ratio（默认 0.80，最严）。
             # add_tier_strict=False 时全档统一用原始 A3（含破新低前置，向后兼容）。
             if self.config.add_tier_strict:
@@ -907,8 +910,9 @@ class LayeredTStrategy(Strategy):
             else:
                 tier = 3
             # 「先破新低」前置：仅档位路径（add_tier_strict=True）受 a3_require_new_low 控制，
-            # False（默认）时不再要求 had_new_low；add_tier_strict=False 的全档统一路径保持
-            # 原始 A3 的严格口径（必须 had_low_before），向后兼容。
+            # 默认 True 时要求 had_new_low（档3 真正区别于档2）；设 False 时不再要求；
+            # add_tier_strict=False 的全档统一路径保持原始 A3 的严格口径（必须 had_low_before），
+            # 向后兼容。
             new_low_ok = had_low_before or (
                 self.config.add_tier_strict and not self.config.a3_require_new_low
             )
@@ -991,6 +995,60 @@ class LayeredTStrategy(Strategy):
         if session_index is None or self.last_add_session is None:
             return False
         return session_index - self.last_add_session < self.config.min_add_gap_days
+
+    @staticmethod
+    def _round_permanent_buys(account: BrokerAccount) -> list[Fill]:
+        """本轮永久仓 BUY 成交列表 = 最近 ``sequence_index`` 笔永久仓买入成交。
+
+        与 ``ensure_round_state`` 的 ``buys[-sequence_index:]`` 口径完全一致（单一真相源）：
+        从成交记录推导本轮，不新增 strategy state 字段。``sequence_index <= 0``（空轮/轮动换票）
+        时返回空列表——``buys[-0:]`` 会返回整条历史，故显式守卫。
+        """
+        sequence = int(account.sequence_index)
+        if sequence <= 0:
+            return []
+        buys = [
+            fill for fill in (account.trades or [])
+            if fill.side == "BUY" and fill.purpose == "PERMANENT"
+        ]
+        return buys[-sequence:]
+
+    def _right_drawdown_blocked(
+        self, account: BrokerAccount, bar: Bar, history: list[Bar],
+    ) -> bool:
+        """浮盈右侧回撤加仓是否被节流（仅回撤信号，A3 浮亏加仓不受此闸）。
+
+        两条闸，任一命中即拦：
+        - 次数闸：本轮回撤加仓次数已达 ``right_drawdown_max_adds`` → 不再加。
+        - 间隔闸：距最近一笔回撤加仓成交日的交易日数 < ``right_drawdown_gap_days``
+          （默认 2 = 相邻交易日不能连加，隔 1 个完整交易日才放行）。
+
+        间隔算法与 ``_add_gap_blocked`` **完全一致**（history ∪ {bar} 中
+        ``(成交日, bar.date]`` 的交易日数 + 盘中路径 bar 不在 history 时补 1 天）。
+        从本轮成交记录推导（``_round_permanent_buys``，reason == ADD_SIGNAL_RIGHT_DRAWDOWN），
+        无回撤加仓记录时返回 False（不拦）。
+        """
+        round_drawdown_adds = [
+            fill for fill in self._round_permanent_buys(account)
+            if fill.reason == ADD_SIGNAL_RIGHT_DRAWDOWN
+        ]
+        if not round_drawdown_adds:
+            return False
+        if len(round_drawdown_adds) >= self.config.right_drawdown_max_adds:
+            return True
+        last_rd_date = str(round_drawdown_adds[-1].timestamp)[:10]
+        history = history or []
+        # 升序日线中 (last_rd_date, bar.date] 的根数 = 右端插入点 - 左端插入点；
+        # bar.date 不在 history（盘中路径 history 不含当日日线）时补 1 天，同 _add_gap_blocked。
+        count = (
+            bisect_right(history, bar.date, key=lambda item: item.date)
+            - bisect_right(history, last_rd_date, key=lambda item: item.date)
+        )
+        pos = bisect_left(history, bar.date, key=lambda item: item.date)
+        bar_in_history = pos < len(history) and history[pos].date == bar.date
+        if bar.date > last_rd_date and not bar_in_history:
+            count += 1
+        return count < self.config.right_drawdown_gap_days
 
     def _index_gate_open(self, index_history: list[Bar] | None, bar: Bar) -> bool:
         """盘中大盘门：只用**严格早于当日**的指数日线，避免盘中读到当日未收盘的指数价。
@@ -1096,9 +1154,10 @@ class LayeredTStrategy(Strategy):
         尾盘时段当日成交量已基本走完，用累计量近似日量，避免拿单根 5 分钟量
         与日均量比较（会把 A3 的缩量条件放大成假信号）。
 
-        ``volume_caliber``：volume 的折算口径。默认 ``cumulative`` 保持既有行为
-        （尾盘 A3 缩量仍在用这个近似，C3 已记录为已知偏松，本次不动）；
-        Armed 背离路径传 ``config.risk_volume_caliber``。
+        ``volume_caliber``：volume 的折算口径。默认 ``cumulative`` 不折算（旧行为，
+        系统性偏松）；传 ``config.risk_volume_caliber``（默认 annualized、可切 debiased）
+        则把累计量折回全天量当量——尾盘加仓路径（_tail_add_requests）与 Armed 背离路径
+        现统一用 ``config.risk_volume_caliber`` 这一条可配置折算口径。
         """
         today = [item for item in (recent_bars or []) if item.date == bar.date] or [bar]
         volume = sum(item.volume for item in today)
@@ -1145,8 +1204,14 @@ class LayeredTStrategy(Strategy):
             return []
         # 同 on_intraday：用 O(1) 视图拼接 history+当日合成日线，避免每根 5 分钟 bar
         # 复制整条 history。_add_signal 仅读 history[-1]/[-10:]/[-4:-1]/[-6:-1]。
+        # 14:30 当日量用 risk_volume_caliber 折回全天量当量再与前 5 日全天均量比——
+        # 旧口径直用 cumulative（≈全天 88%）系统性偏松，现与 Armed 背离同一条可配置折算口径。
         full_history = _ChainedBars(
-            history, (self._today_daily_bar(history, bar, recent_bars),),
+            history,
+            (self._today_daily_bar(
+                history, bar, recent_bars,
+                volume_caliber=self.config.risk_volume_caliber,
+            ),),
         )
         signal = self._add_signal(full_history, account)
         # 单轮个股腿敞口封顶（先到先停）：已达 max_invested_pct 预算即不再加仓，

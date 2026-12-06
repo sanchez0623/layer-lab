@@ -818,6 +818,18 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
                 f"{int(config.min_add_gap_days)} 个交易日", _SWITCH_GROUP_ADD,
             ),
             _switch(
+                "right_drawdown_max_adds", "回撤加仓单轮上限",
+                int(config.right_drawdown_max_adds) > 0,
+                f"{int(config.right_drawdown_max_adds)} 次", _SWITCH_GROUP_ADD,
+                "仅浮盈右侧回撤加仓；A3 浮亏不受限",
+            ),
+            _switch(
+                "right_drawdown_gap_days", "回撤加仓最小间隔",
+                int(config.right_drawdown_gap_days) > 0,
+                f"{int(config.right_drawdown_gap_days)} 个交易日", _SWITCH_GROUP_ADD,
+                "两次回撤加仓的最小交易日间隔（默认 2 = 相邻交易日不连加）",
+            ),
+            _switch(
                 "installment_amounts", "16 笔金额序列", True,
                 amount_preview, _SWITCH_GROUP_ADD,
             ),

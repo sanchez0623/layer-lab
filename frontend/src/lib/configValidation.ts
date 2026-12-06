@@ -61,6 +61,9 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   trailing_drawdown_pct: 'Trailing 回撤清仓',
   trailing_atr_adaptive: 'Trailing ATR 自适应回撤',
   trailing_atr_cap: 'Trailing 回撤上限',
+  right_drawdown_max_adds: '回撤加仓单轮上限',
+  right_drawdown_gap_days: '回撤加仓最小间隔',
+  a3_require_new_low: 'A3 档3 要求破新低',
 };
 
 /** 把「字段 + 文案」拼成一句可读提示：`深跌幅当日做T：须为大于 0 且不超过 100% 的小数…`。 */

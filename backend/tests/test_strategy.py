@@ -348,10 +348,10 @@ def test_a3_tier_off_keeps_original_strict_a3():
 
 
 def test_default_a3_relaxation_enabled():
-    """默认值即放宽：oversold_volume_ratio=0.80、a3_require_new_low=False、t_min_base_entries=3（B3）。"""
+    """默认值即放宽：oversold_volume_ratio=0.80、a3_require_new_low=True（档3 要求破新低）、t_min_base_entries=3（B3）。"""
     cfg = StrategyConfig()
     assert cfg.oversold_volume_ratio == 0.80
-    assert cfg.a3_require_new_low is False
+    assert cfg.a3_require_new_low is True
     assert cfg.t_min_base_entries == 3
 
 
@@ -503,20 +503,22 @@ def test_deep_drop_pct_validation():
 
 
 def test_tiered_a3_spec_progression():
-    """档位规范语义（feat/t-gate-and-a3-relax 合入后，2026-11-27 起）：
+    """档位规范语义（feat/t-tail-add-volume-and-a3-tier 合入后，2026-12 起）：
 
     缩量比例线只在档4（sequence 12-15）生效，比例 = oversold_volume_ratio（默认 0.80）；
-    档3 的「此前破过新低」前置由 a3_require_new_low 控制（默认 False = 不要求）。
+    档3 的「此前破过新低」前置由 a3_require_new_low 控制（**默认 True = 要求**，
+    让档3 真正区别于档2；设 False 时不要求，此时档3 与档2 条件相同）。
 
-    场景A（默认配置）：量 = 5日均量×0.9（缩量但 > 0.8 线）、close 9.8 站回前3日低点
-    （9.306）之上、无新低记录 →
+    场景A（默认配置 a3_require_new_low=True）：量 = 5日均量×0.9（缩量但 > 0.8 线）、
+    close 9.8 站回前3日低点（9.306）之上、无新低记录 →
       档1（seq 0-3）触发（仅缩量 < 均量）、档2（seq 4-7）触发（+站回前3日低点）、
-      档3（seq 8-11）触发（a3_require_new_low=False 时不再要求破新低）、
+      档3（seq 8-11）**不触发**（默认要求破新低，无新低记录）、
       档4（seq 12-15）不触发（量须 < 均量×0.8）。
-      若实现把缩量比例线提前到档3，seq 8 会不触发——本测试即分歧哨兵。
+      补充：显式置位 had_new_low=True 后档3（seq 8）恢复触发。
+      若实现把缩量比例线提前到档3，或档3 未正确要求破新低，本测试即分歧哨兵。
 
     场景B：a3_require_new_low=True → 档3 回到「必须破过新低」：无新低记录不触发，
-    显式置位 had_new_low 后触发。
+    显式置位 had_new_low 后触发（与场景A 补充一致，保留作显式口径对照）。
     """
     closes = [10.0, 10.2, 10.5, 9.6, 9.4, 9.8]
     volumes = [1000, 1000, 1000, 1000, 1000, 900]
@@ -536,13 +538,16 @@ def test_tiered_a3_spec_progression():
         strat.had_new_low = had_new_low
         return strat._add_signal(history, acct)
 
-    # 场景A（默认）：档1/2/3 触发，档4 被缩量比例线挡住；reason 带档位后缀
+    # 场景A（默认 a3_require_new_low=True）：档1/档2 触发，档3 无新低记录不再触发，档4 被比例线挡住
     for sequence_index, expected in ((0, a3_label(0)), (4, a3_label(1)),
-                                     (8, a3_label(2)), (12, "")):
-        assert signal_for(sequence_index, require_new_low=False,
+                                     (8, ""), (12, "")):
+        assert signal_for(sequence_index, require_new_low=True,
                          had_new_low=False) == expected, (
             f"默认配置 sequence_index={sequence_index} 应为 {expected!r}"
         )
+
+    # 场景A 补充：had_new_low=True 时档3 恢复触发（破过新低前置被满足）
+    assert signal_for(8, require_new_low=True, had_new_low=True) == a3_label(2)
 
     # 场景B：要求破新低时，档3 无新低记录不触发；显式置位后触发；档4 仍被比例线挡住
     assert signal_for(8, require_new_low=True, had_new_low=False) == ""

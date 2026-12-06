@@ -83,6 +83,12 @@ export interface StrategyConfig {
   stop_loss_atr_cap?: number;
   /** 加仓按档位先松后紧：A3 浮亏信号随 16 笔序列档位逐级加严（false = 全档统一原始 A3） */
   add_tier_strict?: boolean;
+  /** 浮盈右侧回撤加仓单轮次数上限（默认 3）；仅回撤信号，A3 浮亏加仓不受限 */
+  right_drawdown_max_adds?: number;
+  /** 两次浮盈右侧回撤加仓的最小交易日间隔（默认 2 = 相邻交易日不能连加） */
+  right_drawdown_gap_days?: number;
+  /** A3 档3 是否要求「此前破过新低」前置（默认 true = 要求，让档3 真正区别于档2；false 时档3 与档2 相同） */
+  a3_require_new_low?: boolean;
   /** 深跌幅当日做T：日内跌幅 ≥ 该值（小数，0.10 = 10%）绕过底仓笔数门槛；null/0 = 关闭 */
   t_deep_drop_pct?: number | null;
   /** 做T准入：近5根平均振幅下限（小数，0.04 = 4%） */
