@@ -149,8 +149,10 @@ const JOB_RESUMABLE_STATUSES = ['CANCELLED', 'INTERRUPTED', 'FAILED'];
 const JOB_ACTIVE_STATUSES = ['RUNNING', 'CANCELLING'];
 /** 多账户并行回测：最多 5 个账户，每个账户默认 400 万、取第一名（与单账户行为一致）。 */
 const MAX_ACCOUNTS = 5;
+/** 实验名称默认值：同时作为第一个账户名的默认值，保证初始/重置时两者天然同步。 */
+const DEFAULT_EXPERIMENT_NAME = '分层双账本策略回测';
 const DEFAULT_ACCOUNTS: BacktestAccountConfig[] = [
-  { name: '账户1', initial_cash: 4_000_000, pick_index: 1 },
+  { name: DEFAULT_EXPERIMENT_NAME, initial_cash: 4_000_000, pick_index: 1 },
 ];
 
 /** 归一化账户配置：名称补默认、资金为正数、名次为 ≥1 的整数；截断到 1–5 个。 */
@@ -278,7 +280,7 @@ const readBatchHashId = (): string | undefined => {
 export default function BacktestPage({ initialReportId, initialBatchJobId }: { initialReportId?: string; initialBatchJobId?: string } = {}) {
   const [config, setConfig] = useState<StrategyConfig>(fallbackConfig);
   const [fees, setFees] = useState<FeeConfig>(defaultFeeConfig);
-  const [name, setName] = useState('分层双账本策略回测');
+  const [name, setName] = useState(DEFAULT_EXPERIMENT_NAME);
   const [initialCash, setInitialCash] = useState(4000000);
   // 多账户并行：1–5 个账户，各自初始资金（默认 400 万）与选股名次（1=取第一名）
   const [accounts, setAccounts] = useState<BacktestAccountConfig[]>(DEFAULT_ACCOUNTS);
@@ -442,14 +444,16 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         typeof draft?.initial_cash === 'number' ? draft.initial_cash : (defaults.initial_cash ?? 4_000_000),
       );
       if (draft) {
-        if (draft.name !== undefined) setName(draft.name);
+        // 草稿加载：以实验名称为准强制第一个账户名同步（兼容该功能上线前的旧草稿）。
+        const nextName = draft.name !== undefined ? draft.name : name;
+        setName(nextName);
         if (draft.start_date && ISO_DATE.test(draft.start_date)) setStartDate(draft.start_date.slice(0, 10));
         if (draft.end_date && ISO_DATE.test(draft.end_date)) setEndDate(draft.end_date.slice(0, 10));
         // 多账户草稿：空数组/缺省都回落到单个默认账户
-        setAccounts(normalizeAccounts(draft.accounts));
+        setAccounts(normalizeAccounts(draft.accounts).map((a, i) => (i === 0 ? { ...a, name: nextName } : a)));
       } else if (resetForm) {
         // 「恢复默认」：表单字段一并回到出厂状态。
-        setName('分层双账本策略回测');
+        setName(DEFAULT_EXPERIMENT_NAME);
         setStartDate('');
         setEndDate('');
         setAdvanced(false);
@@ -1609,7 +1613,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
                 <FormGrid>
                   <Field label="实验名称" wide>
-                    <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="输入回测名称" />
+                    <Input value={name} placeholder="输入回测名称"
+                      onChange={(event) => {
+                        const v = event.target.value;
+                        setName(v);
+                        setAccounts((prev) => prev.map((a, i) => (i === 0 ? { ...a, name: v } : a)));
+                      }} />
                   </Field>
                   <Field label="开始日期">
                     <div className="relative"><CalendarDays className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input type="date" value={startDate} max={endDate || undefined} onChange={(event) => setStartDate(event.target.value)} className="pl-8" /></div>
@@ -1645,7 +1654,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     {accounts.map((account, index) => (
                       <div key={index} className="grid grid-cols-2 items-center gap-2 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
                         <Input value={account.name} placeholder={`账户${index + 1}`} aria-label={`账户${index + 1} 名称`}
-                          onChange={(event) => setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, name: event.target.value } : item)))} />
+                          onChange={(event) => {
+                            const v = event.target.value;
+                            setAccounts((prev) => prev.map((item, itemIndex) => (itemIndex === index ? { ...item, name: v } : item)));
+                            if (index === 0) setName(v);
+                          }} />
                         <NumberInput unit="CNY" min={1} step={100000} precision={0} value={account.initial_cash} aria-label={`账户${index + 1} 初始资金`}
                           onChange={(value) => {
                             const parsed = Number(value);
