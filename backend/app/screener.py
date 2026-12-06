@@ -563,7 +563,6 @@ def _l1_vectorized(
     recent_cutoff: str | None,
     *,
     store: UniverseStore,
-    daily_panel: Any | None = None,
 ) -> tuple[list[Candidate], dict[str, list[Bar]]]:
     """向量化 L1 快路径：一日全池指标表 → polars 阈值比较 → Candidate（与逐 Bar 同口径）。
 
@@ -673,15 +672,17 @@ def _l1_vectorized(
         )
 
     # L1 幸存者才回取 bars：L2 上市天数（listing_sessions）与实时快照叠加仍要用。
-    # 取数与旧路径完全同源（daily_panel.history / store.load_history，均 end=as_of、
-    # max_rows=260 + _bar_window），保证 L2 看到的窗口逐字节一致。
+    # ⚠️ 这里**必须走 store.load_history（按幸存者 code 精确查）**，不能贪图「内存已
+    # 驻留」去用 daily_panel.history —— 后者即使只查几十个幸存者 code，也要在**全池**
+    # 驻留面板上 filter(date) + _adjust_frame(全池) + 重建全池 Bar，成本与旧逐 Bar 路径
+    # 相当，会把 L1 向量化省下的时间全吃回去（实测开 DailyPanel 时向量化加速从 ~7×
+    # 退化到 1.0×）。load_history 把 code.is_in(幸存者) 下推到 parquet 扫描，只处理
+    # 几十个幸存者，才是真正的轻量按需取。两者取数同源同参（end=as_of、max_rows=260、
+    # _recent_cutoff/_adjust_frame/_tail_frame/_bar_from_row 同一套），口径逐字节一致。
     bars_by_code: dict[str, list[Bar]] = {}
     if candidates:
         codes = [candidate.code for candidate in candidates]
-        if daily_panel is not None:
-            history = daily_panel.history(codes, as_of_text, max_rows=260)
-        else:
-            history = store.load_history(codes, max_rows=260, end=as_of_text)
+        history = store.load_history(codes, max_rows=260, end=as_of_text)
         for candidate in candidates:
             bars_by_code[candidate.code] = _bar_window(
                 history.get(candidate.code, []), as_of_text,
@@ -863,7 +864,6 @@ def run_screener(
             as_of_text,
             recent_cutoff,
             store=store,
-            daily_panel=daily_panel,
         )
     elif target_rows:
         # end=当次选股时点：历史回看（回测/指定 as_of）必须取「截至 as_of 的最近
