@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 
 Side = Literal["BUY", "SELL"]
@@ -112,6 +112,14 @@ class FeeBreakdown:
 
 @dataclass(slots=True)
 class StrategyConfig:
+    # 废弃字段 → 现役字段的映射。旧账户/旧报告快照的 config 里可能还带着这些键，
+    # from_dict 在「未知键校验」之前先把它们归一到现役字段，避免硬拒绝导致 400
+    # （如模拟交易加载旧账户报「未知策略配置: t_target_spread」）。
+    # 值语义：t_target_spread（旧做T目标价差）已由 t_target_net_spread（扣成本净利止盈）取代。
+    # 注：必须用 ClassVar，否则会被 dataclass 当作实例字段（slots 下也会挤占槽位）。
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "t_target_spread": "t_target_net_spread",
+    }
     installment_amounts: list[float] = field(
         default_factory=lambda: [100000.0] * 4 + [200000.0] * 4
         + [300000.0] * 4 + [400000.0] * 4
@@ -551,6 +559,14 @@ class StrategyConfig:
     def from_dict(cls, value: dict[str, Any] | None) -> "StrategyConfig":
         if not value:
             return cls()
+        # 先把废弃键归一到现役键（向后兼容）：仅当现役键不存在时才用旧键值补上，
+        # 现役键已存在则以现役值为准、丢弃旧键（旧值不得覆盖新值）。归一后旧键
+        # 既不进入下面的未知键校验，也不会作为 cls(**value) 的入参。
+        value = dict(value)
+        for old, new in cls._LEGACY_FIELD_ALIASES.items():
+            if old in value:
+                value.setdefault(new, value[old])
+                value.pop(old)
         names = cls.__dataclass_fields__.keys()
         unknown = set(value) - set(names)
         if unknown:
