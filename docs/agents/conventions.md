@@ -10,7 +10,12 @@
 - **大字段瘦身**：主资源里的大数组（如 `data_info.rotation_trail`）从「创建 / 读取」响应里抽走，只留条数（`rotation_trail_total` / `screening_count`），全量仍完整落库、由独立分页端点下发。见 `main.py::_slim_rotation_trail`。
 - **前端**：统一用 `frontend/src/components/PaginationBar.tsx`（受控组件，支持上一页 / 下一页 / 跳转指定页 / 切换每页条数），类型用 `types.ts` 的 `Paginated<T>`，API 走 `lib/api.ts` 对应方法。范例：`BacktestPage.tsx` 换票轨迹面板。
 - **新增长列表时的自检**：这段数据会不会超过几十 / 上百条？会 → 走分页端点 + PaginationBar，别直接 `.map` 全量渲染。
+- **前端「一次拉全做下拉 / 筛选」别超 `MAX_PAGE_SIZE`**：`page_size` 硬上限 **200**（后端 `le=200`，超了 FastAPI **直接 422**，并不会「发个大数就给你全量」）。要拿全量（如轮次 id 填筛选下拉），按 `page_size=200` 依据 `total_pages` **翻页循环拉全**，或让后端加专用轻量端点；**绝不把 `page_size` 硬编码成 1000 这类「伪·拿全」大数**。
+- **前端分页方法统一 clamp**：`lib/api.ts` 里分页方法把 `pageSize` clamp 到 `MAX_PAGE_SIZE`（200），让任何调用点都无意超限——别指望每个调用点自己记得上限。
+- **别静默吞 422**：422 = 请求参数违反契约（如 `page_size` 越界），是 bug，应暴露并修掉；`.catch` 里吞成空数据会让 UI「看着正常」、bug 只在服务端日志里反复刷，手工点和单测都测不到。
 - **单测**：分页逻辑 / 端点要有 pytest 覆盖（切片、越界收敛、空集合、422、404），见 `backend/tests/test_pagination.py`。
+
+> 事故一行结论：成交明细轮次下拉曾固定发 `page_size=1000` 拉轮次 id，超 `MAX_PAGE_SIZE=200` 被 422，前端 `.catch` 吞成空下拉，422 只在服务端日志反复刷、长期未暴露。根因是「后端有上限、前端不知道、API 层不拦、错了还吞掉」四条凑齐。修复：前端按 200 翻页拉全（`BacktestPage.tsx` 轮次下拉 useEffect）。
 
 ## 架构原则（实现功能时必须遵守）
 
