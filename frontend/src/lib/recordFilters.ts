@@ -11,9 +11,11 @@ export interface TradeFilters {
   side: string;
   /** 轮次：全等匹配（形如 R001；空串不生效）。 */
   round: string;
+  /** 退出/操作原因：trim 后子串匹配（如 最大持仓 / 止盈降至；空串不生效）。 */
+  reason: string;
 }
 
-export const EMPTY_TRADE_FILTERS: TradeFilters = { symbol: '', purpose: '', side: '', round: '' };
+export const EMPTY_TRADE_FILTERS: TradeFilters = { symbol: '', purpose: '', side: '', round: '', reason: '' };
 
 /** 筛选用途选项（与后端 _PURPOSE_ENUMS 一致；展示名走 purposeLabel）。 */
 export const PURPOSE_FILTER_OPTIONS = ['PERMANENT', 'T', 'BETA'] as const;
@@ -22,7 +24,9 @@ export const PURPOSE_FILTER_OPTIONS = ['PERMANENT', 'T', 'BETA'] as const;
 export const SIDE_FILTER_OPTIONS = ['BUY', 'SELL'] as const;
 
 export function tradeFilterActive(filters: TradeFilters): boolean {
-  return Boolean(filters.symbol.trim() || filters.purpose || filters.side || filters.round.trim());
+  return Boolean(
+    filters.symbol.trim() || filters.purpose || filters.side || filters.round.trim() || filters.reason.trim()
+  );
 }
 
 /**
@@ -40,5 +44,7 @@ export function matchesTradeFilters(trade: Trade, filters: TradeFilters): boolea
   }
   if (filters.side && lower(trade.side).trim() !== filters.side.trim().toLowerCase()) return false;
   if (filters.round && String((trade as any).round_id ?? '').trim() !== filters.round.trim()) return false;
+  const reason = filters.reason.trim().toLowerCase();
+  if (reason && !String(trade.reason ?? '').toLowerCase().includes(reason)) return false;
   return true;
 }

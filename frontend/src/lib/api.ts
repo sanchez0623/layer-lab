@@ -279,13 +279,14 @@ export const api = {
   // 仅 trades 返回 facets（各枚举条数，供筛选下拉展示与禁用 0 条选项）。
   backtestRecords: <K extends 'trades' | 'orders' | 'rounds' | 'withdrawals'>(
     id: string, kind: K, page = 1, pageSize = 20,
-    filters?: { symbol?: string; purpose?: string; side?: string; round?: string },
+    filters?: { symbol?: string; purpose?: string; side?: string; round?: string; reason?: string },
   ) => {
     const params: Record<string, string> = { page: String(page), page_size: String(pageSize) };
     if (filters?.symbol) params.symbol = filters.symbol;
     if (filters?.purpose) params.purpose = filters.purpose;
     if (filters?.side) params.side = filters.side;
     if (filters?.round) params.round = filters.round;
+    if (filters?.reason) params.reason = filters.reason;
     return request<RecordsPage<{ trades: Trade; orders: Order; rounds: Round; withdrawals: Withdrawal }[K]>>(
       `/backtests/${encodeURIComponent(id)}/records/${kind}${query(params)}`,
     );

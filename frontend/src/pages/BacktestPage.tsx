@@ -1173,7 +1173,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const updateTradeFilter = (patch: Partial<TradeFilters>) => {
     setTradeFilter((prev) => {
       const next = { ...prev, ...patch };
-      const unchanged = next.symbol === prev.symbol && next.purpose === prev.purpose && next.side === prev.side && next.round === prev.round;
+      const unchanged = next.symbol === prev.symbol && next.purpose === prev.purpose && next.side === prev.side && next.round === prev.round && next.reason === prev.reason;
       return unchanged ? prev : next;
     });
     setRecordPage(1);
@@ -1230,7 +1230,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     let cancelled = false;
     setRecordLoading(true);
     const filters = tableTab === 'trades' && tradeFilterOn
-      ? { symbol: tradeFilter.symbol, purpose: tradeFilter.purpose, side: tradeFilter.side, round: tradeFilter.round || undefined }
+      ? { symbol: tradeFilter.symbol, purpose: tradeFilter.purpose, side: tradeFilter.side, round: tradeFilter.round || undefined, reason: tradeFilter.reason || undefined }
       : undefined;
     api.backtestRecords(report.id, tableTab, recordPage, recordPageSize, filters)
       .then((paged) => {
@@ -1331,6 +1331,14 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       disabled: Boolean(sideCounts) && count === 0 && tradeFilter.side !== value,
     };
   }), [sideCounts, tradeFilter.side]);
+  // 退出原因下拉选项：由 facets.reason 的 distinct 原因文案 + 条数生成（与 purpose/side 同款，
+  // 按「剔除自身条件、其余条件生效」口径计数）。value 为完整原因文案，长文案靠 truncate/title 展示。
+  const reasonCounts = recordFacets?.reason;
+  const reasonFilterOptions = useMemo(() => Object.entries(reasonCounts ?? {}).map(([value, count]) => ({
+    value,
+    label: `${value} (${count})`,
+    disabled: count === 0 && tradeFilter.reason !== value,
+  })), [reasonCounts, tradeFilter.reason]);
   // 轮次下拉选项：旧报告用主报告自带 rounds；新报告（rounds 被瘦身成 []）用从
   // /records/rounds 回退拉取的 roundList。统一去重保序，形如 R001。
   const roundFilterOptions = useMemo(() => {
@@ -2324,6 +2332,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <FilterSelect value={tradeFilter.purpose} onValueChange={(value) => updateTradeFilter({ purpose: value })} options={purposeFilterOptions} allLabel="全部用途" ariaLabel="按用途筛选成交明细" className="w-40" />
                         <FilterSelect value={tradeFilter.side} onValueChange={(value) => updateTradeFilter({ side: value })} options={sideFilterOptions} allLabel="全部方向" ariaLabel="按方向筛选成交明细" className="w-36" />
                         <FilterSelect value={tradeFilter.round} onValueChange={(value) => updateTradeFilter({ round: value })} options={roundFilterOptions} allLabel="全部轮次" ariaLabel="按轮次筛选成交明细" className="w-32" />
+                        <FilterSelect value={tradeFilter.reason} onValueChange={(value) => updateTradeFilter({ reason: value })} options={reasonFilterOptions} allLabel="全部退出原因" ariaLabel="按退出原因筛选成交明细" className="w-48" />
                         {tradeFilterOn && <Button variant="ghost" size="sm" type="button" onClick={clearTradeFilters}>清空筛选</Button>}
                       </div>
                       <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground" aria-live="polite">
