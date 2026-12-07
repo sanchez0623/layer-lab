@@ -1195,21 +1195,33 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     const inReport = report.rounds;
     if (Array.isArray(inReport) && inReport.length > 0) return; // 旧报告自带 rounds，直接用
     let cancelled = false;
-    api.backtestRecords(report.id, 'rounds', 1, 1000)
-      .then((paged) => {
-        if (cancelled) return;
+    const PAGE_SIZE = 200; // = 后端 MAX_PAGE_SIZE
+    (async () => {
+      try {
         const seen = new Set<string>();
         const ids: string[] = [];
-        for (const round of paged.items ?? []) {
-          if (round?.id == null) continue;
-          const key = String(round.id);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          ids.push(key);
+        const collect = (items: Array<{ id?: string | number }> | undefined) => {
+          for (const round of items ?? []) {
+            if (round?.id == null) continue;
+            const key = String(round.id);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            ids.push(key);
+          }
+        };
+        const first = await api.backtestRecords(report.id, 'rounds', 1, PAGE_SIZE);
+        collect(first.items);
+        const totalPages = Math.max(1, first.total_pages ?? 1);
+        for (let p = 2; p <= totalPages; p++) {
+          if (cancelled) return;
+          const next = await api.backtestRecords(report.id, 'rounds', p, PAGE_SIZE);
+          collect(next.items);
         }
-        setRoundList(ids);
-      })
-      .catch(() => { if (!cancelled) setRoundList([]); });
+        if (!cancelled) setRoundList(ids);
+      } catch {
+        if (!cancelled) setRoundList([]);
+      }
+    })();
     return () => { cancelled = true; };
   }, [report?.id, tableTab]);
 
