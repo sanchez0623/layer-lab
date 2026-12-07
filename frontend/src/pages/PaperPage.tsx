@@ -1054,6 +1054,119 @@ export default function PaperPage() {
     }
   };
 
+  // 做 T 总开关：关闭后不再新开做T回合（当前持仓与轮动不受影响，仅停新开）。
+  const [savingEnableT, setSavingEnableT] = useState(false);
+  const enableT = account?.config?.enable_t ?? true;
+  const toggleEnableT = async (checked: boolean) => {
+    if (!account) return;
+    setSavingEnableT(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { enable_t: checked });
+      setAccount(next);
+      toast.success(checked ? '做 T 已开启：满足条件时恢复新开做T回合。' : '做 T 已关闭：不再新开做T回合，当前持仓与轮动不受影响。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '做 T 开关更新失败。');
+    } finally {
+      setSavingEnableT(false);
+    }
+  };
+
+  // ATR 自适应止损：模式 + 倍数 / 幅度下限 / 幅度上限（floor/cap 存小数，UI 用 % 换算）。
+  const [slModeInput, setSlModeInput] = useState('');
+  const [slAtrMultInput, setSlAtrMultInput] = useState('');
+  const [slAtrFloorInput, setSlAtrFloorInput] = useState('');
+  const [slAtrCapInput, setSlAtrCapInput] = useState('');
+  const [savingSlMode, setSavingSlMode] = useState(false);
+  const [savingSlAtr, setSavingSlAtr] = useState(false);
+  const stopLossMode = account?.config?.stop_loss_mode ?? 'fixed';
+  const slAtrMult = account?.config?.stop_loss_atr_mult ?? 2.0;
+  const slAtrFloor = account?.config?.stop_loss_atr_floor ?? 0.10;
+  const slAtrCap = account?.config?.stop_loss_atr_cap ?? 0.25;
+  const saveStopLossMode = async (value: StrategyConfig['stop_loss_mode']) => {
+    if (!account) return;
+    setSavingSlMode(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { stop_loss_mode: value });
+      setAccount(next);
+      setSlModeInput('');
+      toast.success(value === 'atr' ? '止损模式已切换为 ATR 自适应（按倍数×ATR/价格，clamp 到上下限）。' : '止损模式已切换为固定止损。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '止损模式更新失败。');
+    } finally {
+      setSavingSlMode(false);
+    }
+  };
+  const saveStopLossAtr = async () => {
+    if (!account) return;
+    const patch: Partial<Pick<StrategyConfig, 'stop_loss_atr_mult' | 'stop_loss_atr_floor' | 'stop_loss_atr_cap'>> = {};
+    let changed = false;
+    if (slAtrMultInput !== '') {
+      const m = Number(slAtrMultInput);
+      if (!Number.isFinite(m) || m < 0.1 || m > 10) { setError('ATR 倍数需在 0.1~10 之间。'); return; }
+      if (Math.abs(m - slAtrMult) > 1e-9) { patch.stop_loss_atr_mult = m; changed = true; }
+    }
+    if (slAtrFloorInput !== '') {
+      const f = Number(slAtrFloorInput) / 100;
+      if (!Number.isFinite(f) || f <= 0 || f > 1) { setError('幅度下限需在 0~100% 之间。'); return; }
+      if (Math.abs(f - slAtrFloor) > 1e-9) { patch.stop_loss_atr_floor = f; changed = true; }
+    }
+    if (slAtrCapInput !== '') {
+      const c = Number(slAtrCapInput) / 100;
+      if (!Number.isFinite(c) || c <= 0 || c > 1) { setError('幅度上限需在 0~100% 之间。'); return; }
+      if (Math.abs(c - slAtrCap) > 1e-9) { patch.stop_loss_atr_cap = c; changed = true; }
+    }
+    if (!changed) { setError('没有需要保存的改动。'); return; }
+    setSavingSlAtr(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, patch);
+      setAccount(next);
+      setSlAtrMultInput(''); setSlAtrFloorInput(''); setSlAtrCapInput('');
+      toast.success('ATR 自适应止损参数已更新，下一根 K 线起生效。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'ATR 止损参数更新失败。');
+    } finally {
+      setSavingSlAtr(false);
+    }
+  };
+
+  // 浮盈右侧回撤加仓节流：仅约束回撤加仓信号，A3 浮亏加仓不受限。
+  const [ddMaxAddsInput, setDdMaxAddsInput] = useState('');
+  const [ddGapDaysInput, setDdGapDaysInput] = useState('');
+  const [savingDdAdds, setSavingDdAdds] = useState(false);
+  const [savingDdGap, setSavingDdGap] = useState(false);
+  const ddMaxAdds = account?.config?.right_drawdown_max_adds ?? 3;
+  const ddGapDays = account?.config?.right_drawdown_gap_days ?? 2;
+  const saveDdMaxAdds = async () => {
+    if (!account) return;
+    const n = Number(ddMaxAddsInput);
+    if (!Number.isInteger(n) || n < 1 || n > 16) { setError('回撤加仓单轮上限需为 1~16 的整数（次）。'); return; }
+    setSavingDdAdds(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { right_drawdown_max_adds: n });
+      setAccount(next); setDdMaxAddsInput('');
+      toast.success(`回撤加仓单轮上限已更新为 ${n} 次。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '回撤加仓上限更新失败。');
+    } finally {
+      setSavingDdAdds(false);
+    }
+  };
+  const saveDdGapDays = async () => {
+    if (!account) return;
+    const n = Number(ddGapDaysInput);
+    if (!Number.isInteger(n) || n < 1 || n > 20) { setError('回撤加仓最小间隔需为 1~20 的整数（交易日）。'); return; }
+    setSavingDdGap(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { right_drawdown_gap_days: n });
+      setAccount(next); setDdGapDaysInput('');
+      toast.success(`回撤加仓最小间隔已更新为 ${n} 个交易日。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '回撤加仓间隔更新失败。');
+    } finally {
+      setSavingDdGap(false);
+    }
+  };
+
   // 方案A 两段式止盈：达标转 trailing（激活点复用后端 price_take_profit=15%），从浮盈峰值回撤该比例清仓。
   const [savingTrailing, setSavingTrailing] = useState(false);
   const trailingEnabled = Boolean(account?.config?.trailing_take_profit_enabled);
@@ -1560,7 +1673,8 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="做 T 止盈与截止" description="T 仓扣完成本后净利达到该幅度即平 T（T0 当天满足就当天做完）；截止日到截止时间（默认 T+1 14:50）仍未止盈则无条件强平。改动保存后下一根 K 线起生效。" action={<Badge tone="indigo">即时生效</Badge>}>
+            <Panel className="mb-3" collapsible title="做 T 止盈与截止" description="T 仓扣完成本后净利达到该幅度即平 T（T0 当天满足就当天做完）；截止日到截止时间（默认 T+1 14:50）仍未止盈则无条件强平。改动保存后下一根 K 线起生效。" action={<Badge tone="indigo">即时生效</Badge>}>
+              <SwitchRow className="mb-2 border-b pb-2" label="启用做 T" description={`${enableT ? '已开启' : '已关闭'}；关闭后不再新开做T回合，当前持仓与轮动不受影响，下一根 K 线起生效。`} checked={enableT} onCheckedChange={(checked) => void toggleEnableT(checked)} disabled={savingEnableT} />
               <div className="grid gap-2 lg:grid-cols-2">
                 <div className="flex items-start gap-2">
                   <Field label="净利止盈（%）" hint={`当前 ${number(tNetSpread * 100, 2)}%（扣成本后）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(tNetSpread * 100, 2)} value={tSpreadInput} onChange={setTSpreadInput} disabled={savingTSpread} /></Field>
@@ -1661,7 +1775,7 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="加仓按档位 · 先松后紧" description="A3 浮亏加仓信号随 16 笔序列档位逐级加严：早期小仓易加让资金打满，后段高门槛封顶暴露。浮盈右侧回撤 5% 的加仓在所有档位保持不变；关闭则全档统一为完整 A3（含此前破新低前置）。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{tierStrict ? '逐档加严' : '全档统一'}</span><Switch checked={tierStrict} onCheckedChange={(checked) => void toggleTierStrict(checked)} disabled={savingTier} /></div>}>
+            <Panel className="mb-3" collapsible title="加仓按档位 · 先松后紧" description="A3 浮亏加仓信号随 16 笔序列档位逐级加严：早期小仓易加让资金打满，后段高门槛封顶暴露。浮盈右侧回撤 5% 的加仓在所有档位保持不变；关闭则全档统一为完整 A3（含此前破新低前置）。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{tierStrict ? '逐档加严' : '全档统一'}</span><Switch checked={tierStrict} onCheckedChange={(checked) => void toggleTierStrict(checked)} disabled={savingTier} /></div>}>
               <div className="grid gap-1.5 text-[11px] sm:grid-cols-2">
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1 · 10万</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档2 · 20万</strong> · + 收盘站回前3日低点</div>
@@ -1681,11 +1795,26 @@ export default function PaperPage() {
                 </Field>
                 <Button size="sm" className="h-8" onClick={() => void saveScale()} disabled={savingScale}>{savingScale ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingScale ? '正在保存' : '保存金额口径'}</Button>
               </div>
+              <div className="mt-2 border-t pt-2">
+                <FormGrid>
+                  <Field label="回撤加仓单轮上限（次）" hint={`当前 ${ddMaxAdds} 次（达上限即不再回撤加仓，默认 3）`}>
+                    <NumberInput unit="次" min={1} max={16} step={1} allowEmpty placeholder={String(ddMaxAdds)} value={ddMaxAddsInput} onChange={setDdMaxAddsInput} disabled={savingDdAdds} />
+                  </Field>
+                  <Field label="回撤加仓最小间隔（交易日）" hint={`当前 ${ddGapDays} 个交易日（默认 2 = 相邻交易日不连加）`}>
+                    <NumberInput unit="交易日" min={1} max={20} step={1} allowEmpty placeholder={String(ddGapDays)} value={ddGapDaysInput} onChange={setDdGapDaysInput} disabled={savingDdGap} />
+                  </Field>
+                </FormGrid>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button size="sm" className="h-8" onClick={() => void saveDdMaxAdds()} disabled={savingDdAdds || ddMaxAddsInput === ''}>{savingDdAdds ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDdAdds ? '正在保存' : '保存上限'}</Button>
+                  <Button size="sm" className="h-8" onClick={() => void saveDdGapDays()} disabled={savingDdGap || ddGapDaysInput === ''}>{savingDdGap ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDdGap ? '正在保存' : '保存间隔'}</Button>
+                </div>
+                <p className="mt-1.5 text-[10px] leading-4 text-muted-foreground">仅约束浮盈右侧回撤加仓，A3 浮亏加仓不受限；下一根 K 线起生效。</p>
+              </div>
             </Panel>
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="超期未 arm 处理" description={`持有天数达到阈值后对未激活 trailing 的弱家的处理方式。当前：${holdingDays != null ? (holdingMode === 'unarmed_clear' ? `持有 ≥${holdingDays} 日未arm即清` : `持有 ≥${holdingDays} 日降阈止盈${holdingTp != null ? ` → ${number(holdingTp * 100, 2)}%` : ''}`) : '关闭'}。保存后下一根 K 线起生效。`} action={<Badge tone={holdingDays != null ? 'indigo' : 'neutral'}>{holdingDays != null ? (holdingMode === 'unarmed_clear' ? '未arm即清' : '降阈止盈') : '关闭'}</Badge>}>
+            <Panel className="mb-3" collapsible title="超期未 arm 处理" description={`持有天数达到阈值后对未激活 trailing 的弱家的处理方式。当前：${holdingDays != null ? (holdingMode === 'unarmed_clear' ? `持有 ≥${holdingDays} 日未arm即清` : `持有 ≥${holdingDays} 日降阈止盈${holdingTp != null ? ` → ${number(holdingTp * 100, 2)}%` : ''}`) : '关闭'}。保存后下一根 K 线起生效。`} action={<Badge tone={holdingDays != null ? 'indigo' : 'neutral'}>{holdingDays != null ? (holdingMode === 'unarmed_clear' ? '未arm即清' : '降阈止盈') : '关闭'}</Badge>}>
               <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 <Field label="模式" hint="unarmed_clear=持有N日未arm即清（默认）；tp_override=超期降阈止盈">
                   <SelectField value={holdingModeInput || holdingMode} onValueChange={setHoldingModeInput} disabled={savingHolding} options={[
@@ -1704,7 +1833,7 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="最大持仓天数（强制清仓）" description={`持有 ≥N 个交易日后无条件强平，给长期套牢资金一个硬性兜底（0 = 不限）。当前：${forceExitDays > 0 ? `持有 ≥${forceExitDays} 日 → 强平` : '不限'}`} action={<Badge tone={forceExitDays > 0 ? 'indigo' : 'neutral'}>{forceExitDays > 0 ? '已开启' : '关闭'}</Badge>}>
+            <Panel className="mb-3" collapsible title="最大持仓天数（强制清仓）" description={`持有 ≥N 个交易日后无条件强平，给长期套牢资金一个硬性兜底（0 = 不限）。当前：${forceExitDays > 0 ? `持有 ≥${forceExitDays} 日 → 强平` : '不限'}`} action={<Badge tone={forceExitDays > 0 ? 'indigo' : 'neutral'}>{forceExitDays > 0 ? '已开启' : '关闭'}</Badge>}>
               <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 <Field label="最大持仓天数（交易日）" hint="0 = 不限；超期无条件强平"><NumberInput unit="日" min={0} max={250} step={1} allowEmpty placeholder={String(forceExitDays)} value={forceExitInput} onChange={setForceExitInput} disabled={savingForceExit} /></Field>
                 <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveForceExit()} disabled={savingForceExit || forceExitInput === ''}>{savingForceExit ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingForceExit ? '正在保存' : '保存强平'}</Button>
@@ -1714,17 +1843,34 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="硬止损（强制平仓）" description={`持仓浮亏达该比例立即平仓，不等最大持仓天数强平（0 = 关闭）。当前：${stopLossPct < 0 ? `浮亏 ≤ ${Math.abs(stopLossPct * 100).toFixed(0)}% → 平仓` : '关闭'}`} action={<Badge tone={stopLossPct < 0 ? 'indigo' : 'neutral'}>{stopLossPct < 0 ? '已开启' : '关闭'}</Badge>}>
-              <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                <Field label="止损比例（%，负值）" hint="0 = 关闭；如 -10 = 浮亏10%平仓"><NumberInput unit="%" min={-100} max={0} step={1} allowEmpty placeholder={String((stopLossPct * 100).toFixed(0))} value={stopLossInput} onChange={setStopLossInput} disabled={savingStopLoss} /></Field>
-                <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveStopLoss()} disabled={savingStopLoss || stopLossInput === ''}>{savingStopLoss ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingStopLoss ? '正在保存' : '保存止损'}</Button>
+            <Panel className="mb-3" collapsible title="硬止损（强制平仓）" description={`浮亏到线即平仓，不等最大持仓天数强平；ATR 模式按倍数×ATR/价格 clamp 上下限。当前：${stopLossMode === 'atr' ? `ATR ${number(slAtrMult, 1)}×（${number(slAtrFloor * 100, 0)}%~${number(slAtrCap * 100, 0)}%）` : stopLossPct < 0 ? `浮亏 ≤ ${Math.abs(stopLossPct * 100).toFixed(0)}% → 平仓` : '关闭'}`} action={<Badge tone={stopLossMode === 'atr' || stopLossPct < 0 ? 'indigo' : 'neutral'}>{stopLossMode === 'atr' ? 'ATR 自适应' : stopLossPct < 0 ? '已开启' : '关闭'}</Badge>}>
+              <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="止损模式" hint="fixed=固定；atr=ATR 自适应">
+                  <SelectField value={slModeInput || stopLossMode} onValueChange={(v) => void saveStopLossMode(v as StrategyConfig['stop_loss_mode'])} disabled={savingSlMode} options={[
+                    { value: 'fixed', label: '固定止损' },
+                    { value: 'atr', label: 'ATR 自适应' },
+                  ]} ariaLabel="止损模式" />
+                </Field>
+                {stopLossMode === 'atr' ? (
+                  <>
+                    <Field label="ATR 倍数（×）" hint={`当前 ${number(slAtrMult, 1)}×`}><NumberInput unit="×" min={0.1} max={10} step={0.1} allowEmpty placeholder={number(slAtrMult, 1)} value={slAtrMultInput} onChange={setSlAtrMultInput} disabled={savingSlAtr} /></Field>
+                    <Field label="幅度下限（%）" hint={`当前 ${number(slAtrFloor * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrFloor * 100, 1)} value={slAtrFloorInput} onChange={setSlAtrFloorInput} disabled={savingSlAtr} /></Field>
+                    <Field label="幅度上限（%）" hint={`当前 ${number(slAtrCap * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrCap * 100, 1)} value={slAtrCapInput} onChange={setSlAtrCapInput} disabled={savingSlAtr} /></Field>
+                    <Button size="sm" className="h-8" onClick={() => void saveStopLossAtr()} disabled={savingSlAtr}>{savingSlAtr ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingSlAtr ? '正在保存' : '保存 ATR 参数'}</Button>
+                  </>
+                ) : (
+                  <>
+                    <Field label="止损比例（%，负值）" hint="0 = 关闭"><NumberInput unit="%" min={-100} max={0} step={1} allowEmpty placeholder={String((stopLossPct * 100).toFixed(0))} value={stopLossInput} onChange={setStopLossInput} disabled={savingStopLoss} /></Field>
+                    <Button size="sm" className="h-8" onClick={() => void saveStopLoss()} disabled={savingStopLoss || stopLossInput === ''}>{savingStopLoss ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingStopLoss ? '正在保存' : '保存止损'}</Button>
+                  </>
+                )}
               </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">与超期强平互补：止损是「亏到线就走」，超期强平是「持有太久就走」。0 = 关闭（默认）。</p>
+              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">与超期强平互补：止损「亏到线就走」，超期「持有太久就走」。ATR 三参数各自填新值点保存、留空沿用；下一根 K 线起生效。</p>
             </Panel>
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="达标转 Trailing（两段式止盈）" description={`浮盈达到价格轨止盈（默认15%）后：开启则转跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭则到点一次性清仓。当前：${trailingEnabled ? `已开启 · 回撤 ${number(trailingDd * 100, 1)}% 清仓` : '关闭（到点即清仓）'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{trailingEnabled ? '两段式止盈' : '到点即清仓'}</span><Switch checked={trailingEnabled} onCheckedChange={(checked) => void toggleTrailing(checked)} disabled={savingTrailing} /></div>}>
+            <Panel className="mb-3" collapsible title="达标转 Trailing（两段式止盈）" description={`浮盈达到价格轨止盈（默认15%）后：开启则转跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭则到点一次性清仓。当前：${trailingEnabled ? `已开启 · 回撤 ${number(trailingDd * 100, 1)}% 清仓` : '关闭（到点即清仓）'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{trailingEnabled ? '两段式止盈' : '到点即清仓'}</span><Switch checked={trailingEnabled} onCheckedChange={(checked) => void toggleTrailing(checked)} disabled={savingTrailing} /></div>}>
               {trailingEnabled && (
                 <div className="mb-2 rounded-lg border bg-card p-3">
                   <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">开关与配套参数</strong>
@@ -1742,7 +1888,7 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" title="指数 beta 腿（创业板 ETF）" description={`个股空仓期间用 ${etfSymbol} 承接 beta：指数收盘站上 ${etfEntryMa} 日线买入，跌破 ${etfExitMa} 日线或 ETF 较成本回撤 ${number(etfStop * 100, 1)}% 卖出；${etfCoexist ? '与个股并存：选到个股不清仓，共用现金。' : '一旦选出个股并建仓，ETF 卖出换股。'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{etfEnabled ? '空仓期持有 ETF' : '空仓期纯现金'}</span><Switch checked={etfEnabled} onCheckedChange={(checked) => void toggleEtfBeta(checked)} disabled={savingEtf} /></div>}>
+            <Panel className="mb-3" collapsible title="指数 beta 腿（创业板 ETF）" description={`个股空仓期间用 ${etfSymbol} 承接 beta：指数收盘站上 ${etfEntryMa} 日线买入，跌破 ${etfExitMa} 日线或 ETF 较成本回撤 ${number(etfStop * 100, 1)}% 卖出；${etfCoexist ? '与个股并存：选到个股不清仓，共用现金。' : '一旦选出个股并建仓，ETF 卖出换股。'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{etfEnabled ? '空仓期持有 ETF' : '空仓期纯现金'}</span><Switch checked={etfEnabled} onCheckedChange={(checked) => void toggleEtfBeta(checked)} disabled={savingEtf} /></div>}>
               {etfEnabled && (
                 <SwitchRow className="mb-2" label="与个股并存（不互斥）" description="选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} />
               )}
@@ -1804,7 +1950,7 @@ export default function PaperPage() {
             </div>
           </Panel>
 
-          <Panel className="mb-3" title="盈利提现" description="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）；仅按已实现盈亏计算，持仓浮盈不计。两种模式：每月提现（跨月按上一自然月已实现盈亏提取一次）/ 每笔提现（每笔盈利卖出后立即提取）。" action={<span className="text-[10px] text-muted-foreground">{wdMode === 'none' ? '提现关闭' : wdMode === 'monthly' ? '每月提现' : '每笔提现'}</span>}>
+          <Panel className="mb-3" collapsible title="盈利提现" description="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）；仅按已实现盈亏计算，持仓浮盈不计。两种模式：每月提现（跨月按上一自然月已实现盈亏提取一次）/ 每笔提现（每笔盈利卖出后立即提取）。" action={<span className="text-[10px] text-muted-foreground">{wdMode === 'none' ? '提现关闭' : wdMode === 'monthly' ? '每月提现' : '每笔提现'}</span>}>
             <div className="mb-2 flex items-center gap-2 text-[11px]">
               <span className="text-muted-foreground">提现模式</span>
               <Segmented value={wdModeInput || wdMode} onChange={setWdModeInput} options={[{ value: 'none', label: '关闭' }, { value: 'monthly', label: '每月提现' }, { value: 'per_trade', label: '每笔提现' }]} />
@@ -2101,7 +2247,7 @@ export default function PaperPage() {
 
           <div className="mb-3 flex items-start gap-1.5 text-[10px] leading-4 text-muted-foreground"><CircleDollarSign className="mt-0.5 size-3.5 shrink-0" /><span>账户权益与盈亏均由本地后端仿真状态计算。模拟结果不代表实盘表现，也不构成收益承诺。</span></div>
 
-          <Panel className="mb-3" title={`交易规则 · ${rulesView === 'all' ? '全部板块对比' : (tradingRules?.board || '按标的加载')}`} description={rulesView === 'all' ? '创业板/科创板/沪深主板/ETF 口径并列对比；B股不在模拟交易范围；下单校验仍以当前标的所属板块为准' : (tradingRules ? (tradingRules.is_modeled_board ? tradingRules.rules.rule_basis : '合成标的无板块，回退「100股整数手 + ±20%」旧口径') : '输入 6 位标的代码后加载其板块交易规则')} action={<div className="flex items-center gap-2"><Segmented value={rulesView} onChange={(value) => setRulesView(value as 'current' | 'all')} options={[{ value: 'current', label: '当前标的' }, { value: 'all', label: '全部板块' }]} /><Button variant="outline" size="sm" onClick={() => setRulesOpen(!rulesOpen)}>{rulesOpen ? '收起' : '展开'}</Button></div>}>
+          <Panel className="mb-3" collapsible title={`交易规则 · ${rulesView === 'all' ? '全部板块对比' : (tradingRules?.board || '按标的加载')}`} description={rulesView === 'all' ? '创业板/科创板/沪深主板/ETF 口径并列对比；B股不在模拟交易范围；下单校验仍以当前标的所属板块为准' : (tradingRules ? (tradingRules.is_modeled_board ? tradingRules.rules.rule_basis : '合成标的无板块，回退「100股整数手 + ±20%」旧口径') : '输入 6 位标的代码后加载其板块交易规则')} action={<div className="flex items-center gap-2"><Segmented value={rulesView} onChange={(value) => setRulesView(value as 'current' | 'all')} options={[{ value: 'current', label: '当前标的' }, { value: 'all', label: '全部板块' }]} /><Button variant="outline" size="sm" onClick={() => setRulesOpen(!rulesOpen)}>{rulesOpen ? '收起' : '展开'}</Button></div>}>
             {rulesView === 'all' ? (
               allBoards.length === 0 ? <Loading label="正在加载板块规则全表" /> : (
                 <div className="grid gap-2">
@@ -2139,7 +2285,7 @@ export default function PaperPage() {
         </>
       )}
 
-      <Panel title="交易费用配置" description="按万分之自定义五项费率与最低佣金，可保存为全局默认或应用到当前模拟账户">
+      <Panel className="mb-3" collapsible title="交易费用配置" description="按万分之自定义五项费率与最低佣金，可保存为全局默认或应用到当前模拟账户">
         <FeeConfigPanel value={fees} onChange={setFees} accountId={account?.id} onAccountUpdated={(state) => { setAccount(state); toast.success('当前账户的费用配置已更新。'); }} />
       </Panel>
 

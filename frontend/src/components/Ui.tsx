@@ -1,10 +1,12 @@
 import type { ReactNode } from 'react';
+import { useState } from 'react';
 import { AlertCircle, ChevronDownIcon, FlaskConical, Inbox, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge as ShadcnBadge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Switch } from '@/components/ui/switch';
 
 export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description: string; actions?: ReactNode }) {
@@ -22,6 +24,7 @@ export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?:
 
 export function Panel({
   title, description, action, children, className = '', contentClassName = '', flush = false,
+  collapsible = false, defaultCollapsed = false,
 }: {
   title?: string;
   description?: string;
@@ -32,19 +35,48 @@ export function Panel({
   contentClassName?: string;
   /** 无内边距模式：表格 / 自定义布局直接贴边。 */
   flush?: boolean;
+  /** 可折叠：CardHeader 左侧（标题 + 描述）作为折叠触发器，action 仍在同一行且可独立点击。 */
+  collapsible?: boolean;
+  /** 初始是否收起（仅 collapsible=true 时生效，默认 false = 展开）。 */
+  defaultCollapsed?: boolean;
 }) {
-  return (
-    <Card className={cn('gap-0 py-0 shadow-xs', className)}>
-      {(title || description || action) && (
-        <CardHeader className="mb-2.5 flex flex-row items-start justify-between gap-3 space-y-0 px-3.5 pt-3.5">
+  // 仅可折叠面板用到 open 状态（用于旋转 chevron 指示）。受控模式，避免各处再维护状态。
+  const [open, setOpen] = useState(!defaultCollapsed);
+  const cardClass = cn('gap-0 py-0 shadow-xs', className);
+  const header = (title || description || action) && (
+    <CardHeader className="mb-2.5 flex flex-row items-start justify-between gap-3 space-y-0 px-3.5 pt-3.5">
+      {collapsible ? (
+        <>
+          <CollapsibleTrigger className="group flex min-w-0 flex-1 items-start gap-2 text-left">
+            <ChevronDownIcon className={cn('mt-1 size-4 shrink-0 text-muted-foreground transition-transform', !open && '-rotate-90')} />
+            <span className="min-w-0">
+              {title && <CardTitle className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">{title}</CardTitle>}
+              {description && <CardDescription className="mt-0.5 text-[12px] leading-5">{description}</CardDescription>}
+            </span>
+          </CollapsibleTrigger>
+          {action && <div className="flex shrink-0 items-center gap-2 text-muted-foreground">{action}</div>}
+        </>
+      ) : (
+        <>
           <div className="min-w-0">
             {title && <CardTitle className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">{title}</CardTitle>}
             {description && <CardDescription className="mt-0.5 text-[12px] leading-5">{description}</CardDescription>}
           </div>
           {action && <div className="flex shrink-0 items-center gap-2 text-muted-foreground">{action}</div>}
-        </CardHeader>
+        </>
       )}
-      {flush ? children : <CardContent className={cn('px-3.5 pb-3.5', contentClassName)}>{children}</CardContent>}
+    </CardHeader>
+  );
+  const body = flush ? children : <CardContent className={cn('px-3.5 pb-3.5', contentClassName)}>{children}</CardContent>;
+  if (!collapsible) {
+    return <Card className={cardClass}>{header}{body}</Card>;
+  }
+  return (
+    <Card className={cardClass}>
+      <Collapsible open={open} onOpenChange={setOpen}>
+        {header}
+        <CollapsibleContent>{body}</CollapsibleContent>
+      </Collapsible>
     </Card>
   );
 }
