@@ -1005,7 +1005,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setConfig({ ...mergeKnown(fallbackConfig, saved), ...feeConfigToStrategyPatch(reportFees) });
     setFees(reportFees);
     if (saved.screener) setScreener(mergeKnown(fallbackScreener, saved.screener));
-    setName(report.name || '回测');
+    // 「带入回测」时实验名称自动更新为「基于」+ 回测 id 前 8 位（如 3a22d7e1-… → 基于3a22d7e1）；
+    // 并同步第一个账户名，维持「实验名称 ↔ 多账户第一个账户名」恒同步的不变式。
+    const derivedName = `基于${report.id.slice(0, 8)}`;
+    setName(derivedName);
+    setAccounts((prev) => prev.map((a, i) => (i === 0 ? { ...a, name: derivedName } : a)));
     if (typeof saved.initial_cash === 'number') setInitialCash(saved.initial_cash);
     if (saved.start_date && ISO_DATE.test(saved.start_date)) setStartDate(saved.start_date.slice(0, 10));
     if (saved.end_date && ISO_DATE.test(saved.end_date)) setEndDate(saved.end_date.slice(0, 10));
