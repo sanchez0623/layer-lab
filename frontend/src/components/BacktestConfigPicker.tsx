@@ -138,7 +138,11 @@ export function PresetImportDialog({
   const items = data?.items ?? [];
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="max-w-4xl">
+      {/* 基类 DialogContent 自带 sm:max-w-sm，且同一 @media 块内它排在 max-w-4xl 之后
+          → 无论写 max-w-4xl / sm:max-w-4xl / sm:max-w-[56rem] 都会被它覆盖（弹窗始终很窄）。
+          用 Tailwind 的 important 修饰符 sm:max-w-[56rem]!（56rem = max-w-4xl 的实际值）
+          才能稳定压过基类；无前缀写法在桌面端同样被 sm:max-w-sm 盖掉，必须带 sm:。 */}
+      <DialogContent className="sm:max-w-[56rem]!">
         <DialogHeader>
           <DialogTitle>从报告带入配置</DialogTitle>
           <DialogDescription>选择一份历史回测报告，由后端从报告快照生成配置预设（策略参数 + 费率 + 选股阈值）。</DialogDescription>
