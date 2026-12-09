@@ -165,9 +165,15 @@ export type StrategyDefaults = Partial<StrategyConfig> & {
   initial_cash?: number;
 };
 
+/** 回测模式：funnel=自动选股（漏斗轮动）；manual=手工选股（双创指定标的）。 */
+export type BacktestMode = 'single' | 'funnel' | 'manual';
+
+/** 手工回测的大盘门：auto=按板块指数 ret20 自动开门；off=关闭（任何交易日都可建仓）。 */
+export type BacktestIndexGate = 'auto' | 'off';
+
 /** 回测页表单草稿：服务端持久化，进入回测页时优先恢复（而不是重置为默认值）。 */
 export interface BacktestConfigDraft {
-  mode?: 'single' | 'funnel';
+  mode?: BacktestMode | null;
   name?: string;
   initial_cash?: number;
   start_date?: string | null;
@@ -179,6 +185,12 @@ export interface BacktestConfigDraft {
   fees?: FeeConfig;
   screener?: Partial<ScreenerConfig>;
   accounts?: BacktestAccountConfig[];
+  /** 手工选股模式：后端标准代码（如 sz.300001）。 */
+  symbols?: string[];
+  index_gate?: BacktestIndexGate | null;
+  first_day_entry?: boolean | null;
+  /** 当前选中的回测配置预设 id（仅回显，不影响草稿自动保存）。 */
+  preset_id?: string | null;
 }
 
 export interface BacktestConfigDraftResponse {
@@ -218,9 +230,10 @@ export interface BacktestAccountConfig {
 }
 
 /** 后台回测作业请求：single 模式必须带 dataset_id，funnel 模式必须带非空 screener.boards。
+ * manual 模式用 symbols 指定双创标的（accounts 提交空数组）。
  * accounts 非空时逐账户并行跑（1–5 个），每账户一份独立报告。 */
 export interface BacktestJobRequest {
-  mode: 'single' | 'funnel';
+  mode: BacktestMode;
   name: string;
   dataset_id?: string;
   intraday_dataset_id?: string;
@@ -232,6 +245,122 @@ export interface BacktestJobRequest {
   fees?: FeeConfig;
   screener?: Partial<ScreenerConfig>;
   accounts?: BacktestAccountConfig[];
+  /** 手工选股：后端标准代码列表（当前 UI 只放 1 只，契约允许 string[]）。 */
+  symbols?: string[];
+  /** 手工选股：大盘门（默认 auto）。 */
+  index_gate?: BacktestIndexGate;
+  /** 手工选股：起始日按开盘价建首仓（该笔不过大盘门）。 */
+  first_day_entry?: boolean;
+}
+
+/* ==========================================================================
+ * 手工选股（仅创业板 / 科创板）
+ * ========================================================================== */
+
+/** 个股资料里的「所选区间」统计（GET /symbols/{symbol}/profile?start_date&end_date）。 */
+export interface SymbolProfileRange {
+  start_date?: string | null;
+  end_date?: string | null;
+  bar_count?: number | null;
+  [key: string]: unknown;
+}
+
+/** 个股资料里的行情（include_quote=true 时才返回，默认 null）。 */
+export interface SymbolProfileQuote {
+  price?: number | null;
+  change_pct?: number | null;
+  turnover_rate?: number | null;
+  amount?: number | null;
+  date?: string | null;
+  [key: string]: unknown;
+}
+
+/** 数据提醒：后端下发 {code, message}（code 用于前端二次加工文案）。 */
+export interface SymbolProfileWarning {
+  code?: string;
+  message: string;
+  [key: string]: unknown;
+}
+
+/** 个股数据概况：手工选股输入代码后自动带出名称 / 板块 / 数据区间 / 可回测性。 */
+export interface SymbolProfile {
+  /** 后端标准代码，如 sz.300001（提交回测用的就是这个）。 */
+  symbol: string;
+  /** 6 位代码，如 300001。 */
+  code: string;
+  exchange: string;
+  /** 板块：创业板 / 科创板。 */
+  board: string;
+  name: string;
+  /** 名称来源（如 universe_db / baostock）。 */
+  name_source?: string | null;
+  first_date: string | null;
+  last_date: string | null;
+  bar_count: number;
+  is_st?: boolean;
+  has_daily: boolean;
+  has_minute5: boolean;
+  has_adj?: boolean;
+  adjustment?: string | null;
+  /** 最近一根带换手率的日线日期；缺失 = 换手率门槛不可用。 */
+  turnover_last_date?: string | null;
+  index_code?: string | null;
+  has_index?: boolean;
+  index_first_date?: string | null;
+  index_last_date?: string | null;
+  index_stale_days?: number | null;
+  range?: SymbolProfileRange | null;
+  backtestable: boolean;
+  /** 不可回测原因（后端下发中文，直接展示）。 */
+  reasons?: string[];
+  /** 数据提醒：{code, message}（code: t_unavailable_no_turnover / index_stale / minute5_missing 等）。 */
+  warnings?: Array<SymbolProfileWarning | string>;
+  data_freshness?: Record<string, unknown> | null;
+  quote?: SymbolProfileQuote | null;
+}
+
+/** 代码联想搜索结果项（GET /symbols/search）。 */
+export interface SymbolSearchItem {
+  symbol: string;
+  code: string;
+  name: string;
+  board: string;
+  exchange: string;
+}
+
+/** 回测配置预设：config（策略参数）+ fees（费率）+ screener（选股阈值）三件套。 */
+export interface BacktestConfigPreset {
+  id: string;
+  name: string;
+  config: Partial<StrategyConfig>;
+  fees?: FeeConfig | null;
+  screener?: Partial<ScreenerConfig> | null;
+  source_report_id?: string | null;
+  schema_version?: number | string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+/** GET /backtest/config-presets 列表信封。 */
+export interface BacktestConfigPresetList {
+  items: BacktestConfigPreset[];
+  total: number;
+  max_presets: number;
+}
+
+/** 新建 / 整体更新预设的请求体（PUT /{id} 用同一形状）。 */
+export interface BacktestConfigPresetPayload {
+  name: string;
+  config: Partial<StrategyConfig>;
+  fees?: FeeConfig;
+  screener?: Partial<ScreenerConfig>;
+  source_report_id?: string | null;
+}
+
+/** POST /backtest/config-presets/from-report：从已有报告快照生成预设。 */
+export interface BacktestConfigPresetFromReportRequest {
+  report_id: string;
+  name?: string;
 }
 
 /** 批次里单个账户的关键指标（作业行 result 摘要，供批次结果页横评）。 */
@@ -734,6 +863,63 @@ export interface Report {
   withdrawals_total?: number;
   warnings: string[];
   data_info: Record<string, unknown>;
+}
+
+/** 手工选股报告 data_info 的新增块（旧报告没有，读时按可选处理）。
+ *  字段形状与 T1 引擎契约对齐：first_entry{forced,symbol,date,price_mode,gate_bypassed}、
+ *  index_gate{policy,enabled,index_codes,index_last_dates,source}、
+ *  data_coverage{has_turnover,turnover_last_date,index_last_dates}。 */
+export interface ManualFirstEntry {
+  /** 是否由「起始日建首仓」强制建立（非策略信号）。 */
+  forced?: boolean | null;
+  /** 起始日强制首仓是否真的成交（涨跌停/跨基准拒单/资金不足时为 false）。 */
+  filled?: boolean | null;
+  symbol?: string | null;
+  date?: string | null;
+  /** 成交价口径，如 open（起始日开盘价）。 */
+  price_mode?: string | null;
+  /** 实际成交日与成交价（filled=true 时由成交记录反推）。 */
+  fill_date?: string | null;
+  fill_price?: number | null;
+  /** 该笔首仓是否跳过了大盘门。 */
+  gate_bypassed?: boolean | null;
+  [key: string]: unknown;
+}
+
+export interface ManualIndexGate {
+  policy?: string | null;
+  enabled?: boolean | null;
+  /** 板块 → 板块指数代码（如 创业板 → sz.399006）。 */
+  index_codes?: Record<string, string | null> | null;
+  /** 板块 → 指数最后交易日。 */
+  index_last_dates?: Record<string, string | null> | null;
+  source?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ManualDataCoverage {
+  has_turnover?: boolean | null;
+  turnover_last_date?: string | null;
+  index_last_dates?: Record<string, string | null> | null;
+  [key: string]: unknown;
+}
+
+export interface ManualReportDataInfo {
+  mode?: string;
+  /** 本次回测的标的（后端标准代码）。 */
+  symbols?: string[];
+  /** 选股快照（名称 / 板块 / 可回测性等，结构由后端下发）。 */
+  selection?: Record<string, unknown> | null;
+  /** 首仓信息：起始日按开盘价建首仓（该笔不过大盘门）。 */
+  first_entry?: ManualFirstEntry | null;
+  /** 大盘门策略：auto=自动 / off=关闭；enabled 为实际是否生效。 */
+  index_gate?: ManualIndexGate | string | null;
+  /** 实际数据覆盖（换手率 / 指数最后日期等）。 */
+  data_coverage?: ManualDataCoverage | null;
+  /** 清仓后的再入场策略说明（手工模式通常为「不换票」）。 */
+  reentry_policy?: string | null;
+  /** 板块列表（手工模式为标的所属双创板块）。 */
+  boards?: string[];
 }
 
 export interface BacktestSummary {

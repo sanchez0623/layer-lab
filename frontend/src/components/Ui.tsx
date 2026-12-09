@@ -47,7 +47,7 @@ export function Panel({
     <CardHeader className="mb-2.5 flex flex-row items-start justify-between gap-3 space-y-0 px-3.5 pt-3.5">
       {collapsible ? (
         <>
-          <CollapsibleTrigger className="group flex min-w-0 flex-1 items-start gap-2 text-left">
+          <CollapsibleTrigger type="button" className="group flex min-w-0 flex-1 items-start gap-2 text-left">
             <ChevronDownIcon className={cn('mt-1 size-4 shrink-0 text-muted-foreground transition-transform', !open && '-rotate-90')} />
             <span className="min-w-0">
               {title && <CardTitle className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">{title}</CardTitle>}
@@ -171,6 +171,43 @@ const badgeToneClass: Record<string, string> = {
 
 export function Badge({ children, tone = 'neutral', title, className }: { children: ReactNode; tone?: 'neutral' | 'indigo' | 'red' | 'green' | 'amber'; title?: string; className?: string }) {
   return <ShadcnBadge variant="outline" title={title} className={cn('h-5 rounded-md px-2 font-medium', badgeToneClass[tone], className)}>{children}</ShadcnBadge>;
+}
+
+/**
+ * 分段控件（Segmented）：少量互斥选项的行内切换，风格与模拟盘页一致。
+ * 按钮一律 type="button"，避免嵌入 <form> 时误触发表单提交。
+ */
+export function Segmented({
+  options, value, onChange, disabled = false, ariaLabel, className,
+}: {
+  options: Array<{ value: string; label: string; icon?: ReactNode; title?: string }>;
+  value: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  return (
+    <div role="group" aria-label={ariaLabel} className={cn('inline-flex gap-0.5 rounded-lg bg-muted p-0.5', disabled && 'opacity-60', className)}>
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          disabled={disabled}
+          title={option.title}
+          aria-pressed={value === option.value}
+          onClick={() => onChange(option.value)}
+          className={cn(
+            'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] transition-colors',
+            value === option.value ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+            disabled && 'cursor-not-allowed',
+          )}
+        >
+          {option.icon}{option.label}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 export function TableEmpty({ colSpan, message = '暂无记录', action }: { colSpan: number; message?: string; action?: ReactNode }) {

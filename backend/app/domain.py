@@ -588,6 +588,26 @@ class StrategyConfig:
             raise ValueError(f"未知策略配置: {', '.join(sorted(unknown))}")
         return cls(**value)
 
+    @classmethod
+    def from_snapshot(cls, value: dict[str, Any] | None) -> "StrategyConfig":
+        """宽松合并一份历史配置快照（回测报告 / 配置预设）。
+
+        与 :meth:`from_dict` 的严格校验相对：这里用于读取旧报告 / 旧预设，
+        未知键（被删字段、未来新增字段）直接丢弃、缺字段取默认值、废弃键按
+        ``_LEGACY_FIELD_ALIASES`` 归一，避免一次字段改动就让历史数据炸掉。
+        已知字段的非法值仍会由 ``__post_init__`` 抛 ValueError（保留范围校验）。
+        """
+        if not value:
+            return cls()
+        merged = dict(value)
+        for old, new in cls._LEGACY_FIELD_ALIASES.items():
+            if old in merged:
+                merged.setdefault(new, merged[old])
+                merged.pop(old)
+        names = cls.__dataclass_fields__.keys()
+        known = {key: item for key, item in merged.items() if key in names}
+        return cls(**known)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
