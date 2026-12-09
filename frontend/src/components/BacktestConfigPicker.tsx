@@ -138,7 +138,7 @@ export function PresetImportDialog({
   const items = data?.items ?? [];
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next); }}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-w-4xl">
         <DialogHeader>
           <DialogTitle>从报告带入配置</DialogTitle>
           <DialogDescription>选择一份历史回测报告，由后端从报告快照生成配置预设（策略参数 + 费率 + 选股阈值）。</DialogDescription>
@@ -151,7 +151,7 @@ export function PresetImportDialog({
         />
         {error && <ErrorBanner message={error} />}
         {loadError && <ErrorBanner message={loadError} />}
-        <div className="max-h-[320px] overflow-auto rounded-lg border">
+        <div className="max-h-[60vh] min-h-[240px] overflow-auto rounded-lg border">
           {loading && !data ? (
             <Loading label="正在载入回测报告" />
           ) : items.length === 0 ? (
@@ -159,13 +159,13 @@ export function PresetImportDialog({
           ) : (
             <Table>
               <TableHeader>
-                <TableRow><TableHead>Report</TableHead><TableHead>名称</TableHead><TableHead>创建时间</TableHead><TableHead /></TableRow>
+                <TableRow><TableHead className="w-[40%]">Report</TableHead><TableHead className="w-[38%]">名称</TableHead><TableHead className="w-[22%]">创建时间</TableHead><TableHead /></TableRow>
               </TableHeader>
               <TableBody>
                 {items.map((item) => (
                   <TableRow key={item.id}>
                     <TableCell><code className="font-mono text-[10px] text-muted-foreground" title={item.id}>{item.id.slice(0, 12)}</code></TableCell>
-                    <TableCell><strong className="text-[12px]">{item.name}</strong></TableCell>
+                    <TableCell><strong className="truncate text-[12px]" title={item.name}>{item.name}</strong></TableCell>
                     <TableCell className="text-[11px] text-muted-foreground">{item.created_at ? shortDate(item.created_at) : '—'}</TableCell>
                     <TableCell className="text-right">
                       <Button variant="outline" size="sm" type="button" disabled={busy} onClick={() => onConfirm(item.id, item.name)}>
