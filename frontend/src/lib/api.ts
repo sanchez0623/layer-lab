@@ -5,6 +5,10 @@ import type {
   AuthMeResponse,
   BacktestConfigDraft,
   BacktestConfigDraftResponse,
+  BacktestConfigPreset,
+  BacktestConfigPresetFromReportRequest,
+  BacktestConfigPresetList,
+  BacktestConfigPresetPayload,
   BacktestJobRequest,
   BacktestJobView,
   BacktestRequest,
@@ -50,6 +54,8 @@ import type {
   SchedulerStatus,
   StrategyConfig,
   StrategyDefaults,
+  SymbolProfile,
+  SymbolSearchItem,
   Timeframe,
   Trade,
   Withdrawal,
@@ -203,6 +209,49 @@ export const api = {
     request<BacktestConfigDraftResponse>('/backtest/config-draft', { method: 'PUT', body: JSON.stringify(draft) }),
   resetBacktestConfigDraft: () =>
     request<BacktestConfigDraftResponse>('/backtest/config-draft', { method: 'DELETE' }),
+  /* ---------- 手工选股：个股数据概况 ----------
+     输入 6 位代码后拉取名称/板块/数据区间/可回测性；非法或非双创由后端 400，
+     无日线记录 404。include_quote 默认 false（回测表单不需要实时行情）。 */
+  symbolProfile: (
+    symbol: string,
+    params: { startDate?: string; endDate?: string; includeQuote?: boolean } = {},
+  ) => request<SymbolProfile>(
+    `/symbols/${encodeURIComponent(symbol)}/profile${query({
+      start_date: params.startDate,
+      end_date: params.endDate,
+      include_quote: params.includeQuote === undefined ? undefined : String(params.includeQuote),
+    })}`,
+  ),
+  /** 代码 / 名称联想（P1；行内手工输入不依赖它，失败可忽略）。 */
+  searchSymbols: (params: { q: string; page?: number; pageSize?: number }) =>
+    request<Paginated<SymbolSearchItem>>(`/symbols/search${query({
+      q: params.q,
+      page: params.page === undefined ? undefined : String(params.page),
+      page_size: params.pageSize === undefined ? undefined : String(params.pageSize),
+    })}`),
+  /* ---------- 回测配置预设（config + fees + screener 三件套） ----------
+     预设独立于表单草稿：草稿只记「当前表单」，预设是用户命名保存的配置库。
+     重名 / 超上限后端返回 409，前端在命名弹窗内原样展示 detail。 */
+  configPresets: () => request<BacktestConfigPresetList>('/backtest/config-presets'),
+  configPreset: (id: string) =>
+    request<BacktestConfigPreset>(`/backtest/config-presets/${encodeURIComponent(id)}`),
+  createConfigPreset: (payload: BacktestConfigPresetPayload) =>
+    request<BacktestConfigPreset>('/backtest/config-presets', { method: 'POST', body: JSON.stringify(payload) }),
+  updateConfigPreset: (id: string, payload: BacktestConfigPresetPayload) =>
+    request<BacktestConfigPreset>(`/backtest/config-presets/${encodeURIComponent(id)}`, {
+      method: 'PUT', body: JSON.stringify(payload),
+    }),
+  patchConfigPreset: (id: string, payload: Partial<BacktestConfigPresetPayload>) =>
+    request<BacktestConfigPreset>(`/backtest/config-presets/${encodeURIComponent(id)}`, {
+      method: 'PATCH', body: JSON.stringify(payload),
+    }),
+  deleteConfigPreset: (id: string) =>
+    request<{ deleted: boolean; id: string }>(`/backtest/config-presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** 从已有报告快照生成预设（报告 config/fees/screener 已落库，无需再传）。 */
+  configPresetFromReport: (payload: BacktestConfigPresetFromReportRequest) =>
+    request<BacktestConfigPreset>('/backtest/config-presets/from-report', {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
   // 分板块 A 股交易规则：下单页按 symbol 拉取，驱动快捷档位 / 默认数量 / 实时校验。
   tradingRules: (symbol: string) =>
     request<TradingRulesResponse>(`/trading-rules/${encodeURIComponent(symbol)}`),

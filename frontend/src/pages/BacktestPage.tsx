@@ -1,14 +1,14 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, BarChart3, CalendarDays, ChevronDown, ChevronUp,
-  CircleDollarSign, Clock3, FlaskConical, Gauge, Landmark, Layers3, Loader2, Pencil, Play, Plus, RefreshCw, RotateCcw, ShieldAlert, ShieldCheck, Square, Squirrel, Trash2, TrendingDown, WalletCards, Waves,
+  CircleDollarSign, Clock3, FlaskConical, Gauge, Landmark, Layers3, Loader2, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, ShieldAlert, ShieldCheck, Sparkles, Square, Squirrel, Trash2, TrendingDown, WalletCards, Waves,
 } from 'lucide-react';
 import {
   Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
 import { api, downloadBacktestCsv } from '../lib/api';
 import {
-  dateTime, displaySymbol, integer, lower, money, number, orderTypeLabel, percent, priceDigits, purposeLabel, shortDate, sideLabel,
+  cleanSymbolInput, dateTime, displaySymbol, integer, lower, money, number, orderTypeLabel, percent, priceDigits, purposeLabel, shortDate, sideLabel,
   signedMoney, signedPercent, statusLabel,
 } from '../lib/format';
 import { toast } from 'sonner';
@@ -16,9 +16,13 @@ import FeeConfigPanel from '../components/FeeConfigPanel';
 import ScreenerConfigPanel from '../components/ScreenerConfigPanel';
 import PaginationBar from '../components/PaginationBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
 import BatchResultsPanel from '../components/BatchResultsPanel';
+import ManualSymbolCard from '../components/ManualSymbolCard';
+import { profileReasonText, useSymbolProfile } from '../components/ManualSymbolField';
+import BacktestConfigPicker, { PresetImportDialog } from '../components/BacktestConfigPicker';
+import SaveConfigPresetDialog from '../components/SaveConfigPresetDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -30,10 +34,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { defaultFeeConfig, feeBreakdownTitle, feeConfigToStrategyPatch, strategyToFeeConfig, stripFeeFields } from '../lib/feeConfig';
+import { applyPresetToForm, buildPresetPayload, isPresetDirty, presetSignature } from '../lib/configPreset';
 import { EMPTY_TRADE_FILTERS, PURPOSE_FILTER_OPTIONS, SIDE_FILTER_OPTIONS, matchesTradeFilters, tradeFilterActive } from '../lib/recordFilters';
 import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
-import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestJobView, BacktestSummary, DepthBucket, FeeConfig, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
+import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
 const fallbackConfig: StrategyConfig = {
   enable_t: true,
@@ -224,6 +229,34 @@ const mergeKnown = <T extends object>(base: T, saved?: Partial<T> | null): T => 
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}/;
 
+/** 日期字符串（YYYY-MM-DD）前推 N 年；非法输入返回空串（用于手工选股自动填入回测区间）。 */
+const shiftYears = (date: string, years: number): string => {
+  if (!ISO_DATE.test(date)) return '';
+  const [year, month, day] = date.slice(0, 10).split('-').map(Number);
+  if (!year || !month || !day) return '';
+  const target = new Date(Date.UTC(year + years, month - 1, day));
+  if (Number.isNaN(target.getTime())) return '';
+  return target.toISOString().slice(0, 10);
+};
+
+/** 今天（YYYY-MM-DD，本地时区口径，避免 UTC 偏移把「今天」算成昨天）。 */
+const todayISO = (): string => {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+};
+
+/** 配置预设命名弹窗的三种用途：保存当前表单 / 改名 / 从报告生成。 */
+type PresetDialogState = {
+  kind: 'create' | 'rename' | 'report';
+  presetId?: string;
+  reportId?: string;
+  title: string;
+  description?: string;
+  initialName: string;
+  submitLabel?: string;
+};
+
 /** 月度最大回撤按「负号 + 百分比」展示；0 不加负号。 */
 const drawdownLabel = (value: number): string => (value > 0 ? `-${percent(value)}` : percent(0));
 
@@ -364,6 +397,30 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [renamingReport, setRenamingReport] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
+  // ---------- 回测模式：自动选股（漏斗轮动）/ 手工选股（双创指定标的） ----------
+  const [backtestMode, setBacktestMode] = useState<'funnel' | 'manual'>('funnel');
+  // 手工选股：输入框里的 6 位代码（提交/请求用 6 位，回测 payload 用 profile.symbol 标准代码）。
+  const [manualSymbol, setManualSymbol] = useState('');
+  const [indexGate, setIndexGate] = useState<BacktestIndexGate>('auto');
+  // 日期是否由个股数据区间自动填入（用户手改后置 false，仅用于灰字提示）。
+  const [datesAutoFilled, setDatesAutoFilled] = useState(false);
+  // 策略参数折叠：自动选股默认展开、手工选股默认收起（用户手动点过之后不再被模式切换改回去）。
+  const [strategyOpen, setStrategyOpen] = useState(true);
+  const strategyTouchedRef = useRef(false);
+  // ---------- 回测配置预设（config + fees + screener 三件套） ----------
+  const [presets, setPresets] = useState<BacktestConfigPreset[]>([]);
+  const [presetsLoading, setPresetsLoading] = useState(false);
+  const [presetsError, setPresetsError] = useState('');
+  const [presetsMax, setPresetsMax] = useState<number | undefined>(undefined);
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [presetDialog, setPresetDialog] = useState<PresetDialogState | null>(null);
+  const [presetBusy, setPresetBusy] = useState(false);
+  const [presetDialogError, setPresetDialogError] = useState('');
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [pendingPresetDelete, setPendingPresetDelete] = useState<BacktestConfigPreset | null>(null);
+  const [deletingPreset, setDeletingPreset] = useState(false);
   // 回测表单草稿：服务端持久化，改完自动保存，进入页面优先恢复（不再被默认值重置）。
   const [draftStatus, setDraftStatus] = useState<'idle' | 'saving' | 'saved' | 'invalid' | 'error'>('idle');
   const [draftError, setDraftError] = useState('');
@@ -387,15 +444,223 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     toast.error(firstConfigIssueText, { duration: 5000 });
   }, [firstConfigIssueField, firstConfigIssue, firstConfigIssueText]);
 
+  // ---------- 手工选股：代码 → 个股资料（名称 / 板块 / 区间 / 可回测性） ----------
+  // 只在手工模式下请求；输入过程不发请求，失焦 / Enter 提交的 6 位代码才拉。
+  const {
+    profile: symbolProfile,
+    loading: symbolProfileLoading,
+    error: symbolProfileError,
+    revalidate: revalidateSymbolProfile,
+  } = useSymbolProfile(backtestMode === 'manual' ? manualSymbol : '', { startDate, endDate });
+
+  // profile 就绪且起止日期为空时自动填入：end=min(last_date, 今天)，start=end 前推 3 年且不早于 first_date。
+  // 只在「日期为空」时填，不覆盖用户已选区间（换票时 changeManualSymbol 会先清空日期）。
+  useEffect(() => {
+    if (backtestMode !== 'manual') return;
+    if (!symbolProfile?.first_date || !symbolProfile.last_date) return;
+    // 竞态守卫：资料必须属于当前输入的代码（换票后旧 profile 还没被清掉的那一帧不能用于填日期）。
+    const profileCode = cleanSymbolInput(symbolProfile.code || symbolProfile.symbol);
+    if (!profileCode || profileCode !== cleanSymbolInput(manualSymbol)) return;
+    if (startDate || endDate) return;
+    const firstDate = String(symbolProfile.first_date).slice(0, 10);
+    const lastDate = String(symbolProfile.last_date).slice(0, 10);
+    const end = lastDate < todayISO() ? lastDate : todayISO();
+    const threeYearsAgo = shiftYears(end, -3);
+    const start = threeYearsAgo && threeYearsAgo > firstDate ? threeYearsAgo : firstDate;
+    setStartDate(start);
+    setEndDate(end);
+    setDatesAutoFilled(true);
+  }, [backtestMode, symbolProfile, startDate, endDate, manualSymbol]);
+
+  /** 手工选股换票：清空旧票的日期区间，等新票资料就绪后自动重新填入。 */
+  const changeManualSymbol = (code: string) => {
+    setManualSymbol(code);
+    setStartDate('');
+    setEndDate('');
+    setDatesAutoFilled(false);
+  };
+
+  /** 切换自动选股 / 手工选股（作业在途时禁用，避免中途改变回测语义）。 */
+  const switchBacktestMode = (mode: string) => {
+    const next = mode === 'manual' ? 'manual' : 'funnel';
+    if (next === backtestMode || jobActive) return;
+    setBacktestMode(next);
+    setError('');
+    // 用户没手动折叠过时才跟随模式给默认（手工收起策略参数，自动展开）。
+    if (!strategyTouchedRef.current) setStrategyOpen(next === 'funnel');
+  };
+
+  // ---------- 回测配置预设：加载 / 应用 / 保存 / 改名 / 删除 / 从报告生成 ----------
+  const selectedPreset = presets.find((item) => item.id === selectedPresetId) ?? null;
+  // 选中预设后又改了参数 → 提示「不会自动写回预设，可另存为新配置」。签名口径见 lib/configPreset.ts。
+  const presetDirty = useMemo(() => isPresetDirty({
+    preset: selectedPreset,
+    bases: { config: fallbackConfig, screener: fallbackScreener },
+    current: { config, fees, screener },
+  }), [selectedPreset, config, fees, screener]);
+
+  const loadPresets = async (): Promise<BacktestConfigPresetList | null> => {
+    setPresetsLoading(true);
+    setPresetsError('');
+    try {
+      const data = await api.configPresets();
+      const items = Array.isArray(data.items) ? data.items : [];
+      setPresets(items);
+      setPresetsMax(data.max_presets);
+      setSelectedPresetId((current) => (current && !items.some((item) => item.id === current) ? '' : current));
+      return data;
+    } catch (cause) {
+      setPresetsError(cause instanceof Error ? cause.message : '回测配置预设读取失败。');
+      return null;
+    } finally {
+      setPresetsLoading(false);
+    }
+  };
+
+  useEffect(() => { void loadPresets(); }, []);
+
+  /** 选中预设：只覆盖 {config, fees, screener}，不动日期 / 资金 / 账户 / 实验名。 */
+  const selectPreset = (id: string) => {
+    setSelectedPresetId(id);
+    if (!id) return;
+    const preset = presets.find((item) => item.id === id);
+    if (!preset) return;
+    const applied = applyPresetToForm(preset, { config: fallbackConfig, screener: fallbackScreener });
+    setConfig({ ...applied.config, ...feeConfigToStrategyPatch(applied.fees) });
+    setFees(applied.fees);
+    setScreener(applied.screener);
+    setAdvanced(false);
+  };
+
+  /** 打开「保存当前为配置 / 另存为新配置」命名弹窗。 */
+  const openSavePreset = () => {
+    setPresetDialogError('');
+    setPresetDialog({
+      kind: 'create',
+      title: selectedPresetId ? '另存为新配置' : '保存当前配置为预设',
+      description: '保存策略参数 + 费率 + 选股阈值；不会改动回测日期、初始资金与实验名称。',
+      initialName: selectedPreset ? `${selectedPreset.name} 副本` : (name.trim() || '回测配置'),
+      submitLabel: '保存配置',
+    });
+  };
+
+  /** 打开改名字弹窗（仅选中预设时可用，改名只动预设本身）。 */
+  const openRenamePreset = () => {
+    if (!selectedPreset) return;
+    setPresetDialogError('');
+    setPresetDialog({
+      kind: 'rename',
+      presetId: selectedPreset.id,
+      title: '重命名配置预设',
+      description: '只修改预设名称，不改变当前表单参数。',
+      initialName: selectedPreset.name,
+      submitLabel: '保存名称',
+    });
+  };
+
+  /** 从报告带入：先弹报告选择，选中后由后端从报告快照生成预设。 */
+  const importPresetFromReport = async (reportId: string, reportName: string) => {
+    setImportBusy(true);
+    setImportError('');
+    try {
+      const created = await api.configPresetFromReport({ report_id: reportId, name: reportName || undefined });
+      const data = await loadPresets();
+      const match = data?.items.find((item) => item.id === created?.id)
+        ?? data?.items.filter((item) => item.name === (created?.name ?? reportName)).slice(-1)[0];
+      if (match) selectPreset(match.id);
+      setImportDialogOpen(false);
+      toast.success(`已从报告「${reportName || reportId}」生成配置预设。`);
+    } catch (cause) {
+      setImportError(cause instanceof Error ? cause.message : '从报告生成配置失败。');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  /** 提交命名弹窗：新建 / 改名 / 从报告生成三态共用；409 重名等错误留在弹窗内展示。 */
+  const submitPresetDialog = async (presetName: string) => {
+    if (!presetDialog) return;
+    setPresetBusy(true);
+    setPresetDialogError('');
+    try {
+      if (presetDialog.kind === 'create') {
+        const created = await api.createConfigPreset(buildPresetPayload({ name: presetName, config, fees, screener }));
+        const data = await loadPresets();
+        const match = data?.items.find((item) => item.id === created?.id)
+          ?? data?.items.filter((item) => item.name === presetName).slice(-1)[0];
+        if (match) setSelectedPresetId(match.id);
+        toast.success(`已保存配置预设「${presetName}」。`);
+      } else if (presetDialog.kind === 'rename' && presetDialog.presetId) {
+        const updated = await api.patchConfigPreset(presetDialog.presetId, { name: presetName });
+        await loadPresets();
+        setSelectedPresetId(updated?.id ?? presetDialog.presetId);
+        toast.success('配置预设已重命名。');
+      } else if (presetDialog.kind === 'report' && presetDialog.reportId) {
+        const created = await api.configPresetFromReport({ report_id: presetDialog.reportId, name: presetName });
+        const data = await loadPresets();
+        const match = data?.items.find((item) => item.id === created?.id)
+          ?? data?.items.filter((item) => item.name === presetName).slice(-1)[0];
+        if (match) setSelectedPresetId(match.id);
+        toast.success(`已把报告配置保存为预设「${presetName}」。`);
+      }
+      setPresetDialog(null);
+    } catch (cause) {
+      // 重名 / 超出上限后端返回 409，detail 原样显示在弹窗内红字，不关闭弹窗方便改名重试。
+      setPresetDialogError(cause instanceof Error ? cause.message : '保存配置预设失败。');
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  /** 删除选中预设（只动预设，不动表单与草稿）。 */
+  const performDeletePreset = async () => {
+    const target = pendingPresetDelete;
+    if (!target) return;
+    setDeletingPreset(true);
+    try {
+      await api.deleteConfigPreset(target.id);
+      await loadPresets();
+      setSelectedPresetId('');
+      setPendingPresetDelete(null);
+      toast.success(`已删除配置预设「${target.name}」。`);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '删除配置预设失败。';
+      setPresetsError(message);
+      toast.error(message);
+    } finally {
+      setDeletingPreset(false);
+    }
+  };
+
+  /** 报告详情「保存为配置」：打开命名弹窗，确认后由后端从报告快照生成预设。 */
+  const openReportPresetDialog = () => {
+    if (!report) return;
+    setPresetDialogError('');
+    setPresetDialog({
+      kind: 'report',
+      reportId: report.id,
+      title: '把报告配置保存为预设',
+      description: '从该报告的策略参数 + 费率 + 选股阈值生成配置预设，供之后一键复用。',
+      initialName: `${report.name || '回测报告'} 配置`.slice(0, 60),
+      submitLabel: '保存为配置',
+    });
+  };
+
   const loadInitial = async (resetForm = false) => {
     setLoading(true);
     setError('');
     try {
-      const [defaults, draftResponse] = await Promise.all([
+      const [defaults, draftResponse, presetResponse] = await Promise.all([
         api.strategyDefaults(),
         // 草稿读取失败不阻塞页面：退回服务端默认配置。
         api.backtestConfigDraft().catch(() => ({ draft: null, updated_at: null })),
+        // 配置预设列表：失败不阻塞页面（仍可用自定义参数跑回测），错误在配置选择器下方提示。
+        api.configPresets().catch(() => null),
       ]);
+      if (presetResponse) {
+        setPresets(Array.isArray(presetResponse.items) ? presetResponse.items : []);
+        setPresetsMax(presetResponse.max_presets);
+      }
       // 重挂载时重新挂到仍在跑的后台作业（导航离开后服务端继续跑），避免丢失进度条。
       // 除 RUNNING 外还要重挂「可续跑但没在跑」的作业（刷新前进程重启/取消/失败）：
       // 这类作业不在轮询态，但必须把面板带回来，否则用户刷新后既看不到也续跑不了。
@@ -451,13 +716,32 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         if (draft.end_date && ISO_DATE.test(draft.end_date)) setEndDate(draft.end_date.slice(0, 10));
         // 多账户草稿：空数组/缺省都回落到单个默认账户
         setAccounts(normalizeAccounts(draft.accounts).map((a, i) => (i === 0 ? { ...a, name: nextName } : a)));
+        // 回测模式 / 手工标的 / 大盘门 / 选中预设：旧草稿没有这些字段时按自动选股恢复。
+        const restoredMode: 'funnel' | 'manual' = draft.mode === 'manual' ? 'manual' : 'funnel';
+        setBacktestMode(restoredMode);
+        const restoredSymbol = Array.isArray(draft.symbols) ? draft.symbols[0] : '';
+        if (restoredSymbol) setManualSymbol(displaySymbol(restoredSymbol));
+        setIndexGate(draft.index_gate === 'off' ? 'off' : 'auto');
+        setDatesAutoFilled(false);
+        // 预设 id 只有在列表里仍存在时才恢复（预设可能已被删除）。
+        const draftPresetId = draft.preset_id;
+        const presetExists = Boolean(draftPresetId && presetResponse?.items?.some((item) => item.id === draftPresetId));
+        setSelectedPresetId(presetExists && draftPresetId ? draftPresetId : '');
+        // 策略参数折叠默认值：自动选股展开 / 手工选股收起。
+        if (!strategyTouchedRef.current) setStrategyOpen(restoredMode === 'funnel');
       } else if (resetForm) {
-        // 「恢复默认」：表单字段一并回到出厂状态。
+        // 「恢复默认」：表单字段一并回到出厂状态（删草稿不删预设，预设列表保留）。
         setName(DEFAULT_EXPERIMENT_NAME);
         setStartDate('');
         setEndDate('');
         setAdvanced(false);
         setAccounts(normalizeAccounts(DEFAULT_ACCOUNTS));
+        setBacktestMode('funnel');
+        setManualSymbol('');
+        setIndexGate('auto');
+        setDatesAutoFilled(false);
+        setSelectedPresetId('');
+        if (!strategyTouchedRef.current) setStrategyOpen(true);
       }
       // 漏斗轮动回测：用后端选股默认阈值打底（失败不阻塞，沿用本地 fallbackScreener）。
       // 有草稿时草稿字段优先级最高，避免异步默认值把用户改过的阈值覆盖掉。
@@ -492,6 +776,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     if (!draftHydratedRef.current) return;
     if (!Number.isFinite(initialCash) || initialCash <= 0) return;
     const payload: BacktestConfigDraft = {
+      mode: backtestMode,
       name: name.trim(),
       initial_cash: initialCash,
       start_date: startDate || null,
@@ -499,7 +784,13 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       config: stripFeeFields(config),
       fees,
       screener,
-      accounts: normalizeAccounts(accounts),
+      // 手工选股：提交空账户；自动选股保持多账户并行配置。
+      accounts: backtestMode === 'manual' ? [] : normalizeAccounts(accounts),
+      symbols: backtestMode === 'manual' && manualSymbol ? [symbolProfile?.symbol || manualSymbol] : [],
+      index_gate: indexGate,
+      // 首日建仓只对回测有意义；自动选股模式不传该字段（避免给旧后端 draft 模型喂未知键）。
+      first_day_entry: backtestMode === 'manual' ? true : undefined,
+      preset_id: selectedPresetId || null,
     };
     const serialized = JSON.stringify(payload);
     // 与已保存内容一致（例如把非法值改回原值）：恢复「已保存」状态并清掉错误。
@@ -519,7 +810,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       });
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [name, initialCash, startDate, endDate, config, fees, screener, accounts, configInvalid]);
+  }, [name, initialCash, startDate, endDate, config, fees, screener, accounts, configInvalid, backtestMode, manualSymbol, symbolProfile?.symbol, indexGate, selectedPresetId]);
 
   // 在途作业：RUNNING/CANCELLING 或可续跑（CANCELLED/INTERRUPTED/FAILED）时禁止再起新回测，
   // 避免与服务端单作业互斥冲突；想另起必须先对旧作业做「继续」或「放弃」。
@@ -573,13 +864,23 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   };
 
   /** 提交后台作业并开始轮询进度；409（已有回测在跑）向上抛出，由调用方 setError 呈现。 */
-  const startJob = async (jobAccounts: BacktestAccountConfig[] = normalizeAccounts(accounts)) => {
-    const payload = {
-      mode: 'funnel' as const, name: name.trim() || '选股漏斗轮动回测',
+  const startJob = async (jobAccounts: BacktestAccountConfig[] = []) => {
+    const base = {
+      name: name.trim() || (backtestMode === 'manual' ? '手工选股回测' : '选股漏斗轮动回测'),
       initial_cash: initialCash, start_date: startDate || undefined, end_date: endDate || undefined,
-      config: stripFeeFields(config), fees, screener,
-      accounts: jobAccounts,
+      config: stripFeeFields(config), fees,
     };
+    // 自动选股：漏斗轮动 + 多账户并行；手工选股：指定双创标的，accounts 按契约为空数组。
+    const payload: BacktestJobRequest = backtestMode === 'manual'
+      ? {
+          ...base,
+          mode: 'manual',
+          symbols: [symbolProfile?.symbol || manualSymbol].filter(Boolean),
+          index_gate: indexGate,
+          first_day_entry: true,
+          accounts: [],
+        }
+      : { ...base, mode: 'funnel', screener, accounts: jobAccounts };
     const { job_id } = await api.runBacktestJob(payload);
     jobIdRef.current = job_id;
     setRunning(true);
@@ -597,19 +898,43 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     if (configInvalid) { setError(`配置有误：${firstConfigIssueText}`); return; }
     if (startDate && endDate && startDate > endDate) { setError('开始日期不能晚于结束日期，请调整回测区间。'); return; }
     if (!Number.isFinite(initialCash) || initialCash <= 0) { setError('初始资金必须大于 0。'); return; }
-    // 多账户：1–5 个，每个账户资金为正、名次为 ≥1 的整数
-    // 单账户时以上方「初始资金」为准（两个入口是同一个数）；多账户时各自独立。
-    const nextAccounts = normalizeAccounts(accounts).map((account) =>
-      accounts.length === 1 ? { ...account, initial_cash: initialCash } : account);
-    if (nextAccounts.length === 0 || nextAccounts.length > MAX_ACCOUNTS) {
-      setError(`请配置 1–${MAX_ACCOUNTS} 个账户。`); return;
+    let nextAccounts: BacktestAccountConfig[] = [];
+    if (backtestMode === 'manual') {
+      // 手工选股：代码 → profile 校验通过后才允许运行；起止日期与日线区间必须有交集。
+      if (!manualSymbol) { setError('请先输入 6 位创业板 / 科创板代码。'); return; }
+      if (symbolProfileLoading) { setError('正在校验标的，请稍候再运行。'); return; }
+      if (symbolProfileError || !symbolProfile) { setError(symbolProfileError || '标的数据校验未通过，请检查代码后重试。'); return; }
+      if (!symbolProfile.backtestable) {
+        const reasons = (symbolProfile.reasons ?? []).map(profileReasonText).join('；');
+        setError(`标的不可回测：${reasons || '数据不足'}`);
+        return;
+      }
+      if (!startDate || !endDate) { setError('请选择回测起止日期。'); return; }
+      const firstDate = symbolProfile.first_date ? String(symbolProfile.first_date).slice(0, 10) : '';
+      const lastDate = symbolProfile.last_date ? String(symbolProfile.last_date).slice(0, 10) : '';
+      if ((firstDate && startDate > lastDate) || (lastDate && endDate < firstDate)) {
+        setError('所选日期与该标的的日线区间没有交集，请调整起止日期。');
+        return;
+      }
+      if (symbolProfile.range && symbolProfile.range.bar_count === 0) {
+        setError('所选区间内没有该标的的日线数据，请调整起止日期。');
+        return;
+      }
+    } else {
+      // 多账户：1–5 个，每个账户资金为正、名次为 ≥1 的整数
+      // 单账户时以上方「初始资金」为准（两个入口是同一个数）；多账户时各自独立。
+      nextAccounts = normalizeAccounts(accounts).map((account) =>
+        accounts.length === 1 ? { ...account, initial_cash: initialCash } : account);
+      if (nextAccounts.length === 0 || nextAccounts.length > MAX_ACCOUNTS) {
+        setError(`请配置 1–${MAX_ACCOUNTS} 个账户。`); return;
+      }
+      if (nextAccounts.some((account) => !(account.initial_cash > 0) || account.pick_index < 1)) {
+        setError('账户配置有误：初始资金需大于 0，选股名次需 ≥ 1。'); return;
+      }
+      setAccounts(nextAccounts);
+      // 漏斗轮动模式用本地 universe.db，无需选择数据集；手工模式不渲染选股漏斗，跳过板块必选校验。
+      if (screener.boards.length === 0) { setError('请至少选择一个板块（创业板 / 科创板）。'); return; }
     }
-    if (nextAccounts.some((account) => !(account.initial_cash > 0) || account.pick_index < 1)) {
-      setError('账户配置有误：初始资金需大于 0，选股名次需 ≥ 1。'); return;
-    }
-    setAccounts(nextAccounts);
-    // 漏斗轮动模式用本地 universe.db，无需选择数据集。
-    if (screener.boards.length === 0) { setError('请至少选择一个板块（创业板 / 科创板）。'); return; }
     setSubmitting(true);
     setRunning(true);
     setError('');
@@ -997,7 +1322,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
   const updateConfig = <K extends keyof StrategyConfig>(key: K, value: StrategyConfig[K]) => setConfig((current) => ({ ...current, [key]: value }));
 
-  /** 报告详情「带入回测」：把报告快照里的参数回填到运行表单（含日期/费率/选股阈值）。 */
+  /** 报告详情「带入回测」：把报告快照里的参数回填到运行表单（含日期/费率/选股阈值/模式/标的）。 */
   const applyReportToForm = () => {
     if (!report) return;
     const saved = report.config as ReportConfig;
@@ -1013,6 +1338,28 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     if (typeof saved.initial_cash === 'number') setInitialCash(saved.initial_cash);
     if (saved.start_date && ISO_DATE.test(saved.start_date)) setStartDate(saved.start_date.slice(0, 10));
     if (saved.end_date && ISO_DATE.test(saved.end_date)) setEndDate(saved.end_date.slice(0, 10));
+    // 报告模式还原：手工选股报告恢复 mode=manual + 标的代码 + 大盘门，并触发一次 profile 重新校验。
+    if (isManualReport) {
+      const info = report.data_info as ManualReportDataInfo;
+      const restoredSymbol = Array.isArray(info.symbols) && info.symbols[0] ? displaySymbol(info.symbols[0]) : '';
+      setBacktestMode('manual');
+      setManualSymbol(restoredSymbol);
+      // index_gate 兼容对象（policy/enabled）与字符串两种形状。
+      const rawGate = info.index_gate;
+      const restoreGate: BacktestIndexGate = !rawGate
+        ? 'auto'
+        : typeof rawGate === 'string'
+          ? (rawGate === 'off' ? 'off' : 'auto')
+          : (rawGate.policy === 'off' || rawGate.enabled === false ? 'off' : 'auto');
+      setIndexGate(restoreGate);
+      setDatesAutoFilled(false);
+      if (!strategyTouchedRef.current) setStrategyOpen(false);
+    } else {
+      setBacktestMode('funnel');
+      if (!strategyTouchedRef.current) setStrategyOpen(true);
+    }
+    // 带入的是一份新参数组合，不再对应任何已保存预设（选预设只覆盖三件套，模式/标的由报告决定）。
+    setSelectedPresetId('');
     setAdvanced(false);
     setWorkspaceTab('run');
     toast.success(`已把报告「${report.name}」的参数带入回测配置，可直接运行或微调。`);
@@ -1037,9 +1384,36 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const tradesTotal = report?.trades_total ?? report?.trades?.length ?? 0;
   const ordersTotal = report?.orders_total ?? report?.orders?.length ?? 0;
   const withdrawalsTotal = report?.withdrawals_total ?? report?.withdrawals?.length ?? 0;
-  // 漏斗轮动回测专属：每轮换票轨迹（选中日期/标的/入选依据/进出日期/盈亏）。
-  // 主报告已瘦身不含全量 trail，改走 GET /backtests/{id}/rotation-trail 后台分页。
-  const isFunnel = String(report?.data_info?.mode) === 'funnel_rotation';
+  // 轮动类报告（自动选股漏斗 / 手工选股）都有逐轮轨迹：主报告已瘦身不含全量 trail，
+  // 改走 GET /backtests/{id}/rotation-trail 后台分页；手工报告把「换票轨迹」呈现为「轮次轨迹」。
+  const reportMode = String(report?.data_info?.mode ?? '');
+  const isManualReport = reportMode === 'manual_symbols';
+  const isFunnel = reportMode === 'funnel_rotation' || isManualReport;
+  // 手工报告专属 data_info 块（旧报告 / 自动选股报告为 undefined）。
+  const manualInfo = (isManualReport ? report?.data_info as unknown as ManualReportDataInfo : null);
+  const manualSymbols = Array.isArray(manualInfo?.symbols) ? manualInfo.symbols : [];
+  const manualFirstEntry = manualInfo?.first_entry ?? null;
+  const manualDataCoverage = manualInfo?.data_coverage ?? null;
+  // index_gate 兼容两种形状：新报告是对象（policy / enabled），简化实现可能下发字符串。
+  const manualIndexGate = (() => {
+    const raw = manualInfo?.index_gate;
+    if (!raw) return '';
+    if (typeof raw === 'string') return raw === 'off' ? 'off' : 'auto';
+    if (raw.policy === 'off' || raw.enabled === false) return 'off';
+    return 'auto';
+  })();
+  const manualCoverageText = useMemo(() => {
+    if (!manualDataCoverage) return '';
+    const parts: string[] = [];
+    if (manualDataCoverage.has_turnover === false) parts.push('换手率数据缺失');
+    if (manualDataCoverage.turnover_last_date) parts.push(`换手率至 ${shortDate(manualDataCoverage.turnover_last_date)}`);
+    const indexLastDates = manualDataCoverage.index_last_dates;
+    if (indexLastDates && typeof indexLastDates === 'object') {
+      const entries = Object.entries(indexLastDates).filter(([, value]) => Boolean(value));
+      if (entries.length > 0) parts.push(`指数数据至 ${entries.map(([code, value]) => `${code} ${shortDate(String(value))}`).join(' / ')}`);
+    }
+    return parts.join(' · ');
+  }, [manualDataCoverage]);
   // 数据血缘只读报告自身快照，避免查看旧报告时混入当前配置表单的数据集选择。
   const reportDailySource = report ? String(report.data_info.daily_source || '—') : '—';
   const reportIntradaySource = report?.data_info.intraday_source ? String(report.data_info.intraday_source) : null;
@@ -1361,6 +1735,25 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const paginationTotal = tableTab === 'trades' && tradeFilterOn ? filteredTotal : recordsTotal;
   const paginationTotalPages = recordData?.total_pages ?? Math.max(1, Math.ceil(paginationTotal / recordPageSize));
 
+  // 回测配置选择器（自动 / 手工模式共用），放在运行表单顶部的基础信息之后。
+  const configPickerNode = (
+    <BacktestConfigPicker
+      presets={presets}
+      loading={presetsLoading}
+      selectedId={selectedPresetId}
+      dirty={presetDirty}
+      disabled={jobActive}
+      maxPresets={presetsMax}
+      error={presetsError}
+      onSelect={selectPreset}
+      onRefresh={() => void loadPresets()}
+      onSaveCurrent={openSavePreset}
+      onRenameSelected={openRenamePreset}
+      onDeleteSelected={() => setPendingPresetDelete(selectedPreset)}
+      onImportFromReport={() => { setImportError(''); setImportDialogOpen(true); }}
+    />
+  );
+
   return (
     <div className="animate-[page-in_.22s_ease-out]">
       <PageHeader
@@ -1384,11 +1777,90 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
               <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-2.5">
                   <span className="grid size-7 place-items-center rounded-md bg-accent font-mono text-[11px] text-accent-foreground">01</span>
-                  <div><h2 className="text-[15px] font-semibold">实验配置</h2><p className="text-[12px] text-muted-foreground">漏斗轮动回测：清仓后重跑选股漏斗换票；定义数据边界与交易摩擦，再启动本地回测。</p></div>
+                  <div>
+                    <h2 className="text-[15px] font-semibold">实验配置</h2>
+                    <p className="text-[12px] text-muted-foreground">
+                      {backtestMode === 'manual'
+                        ? '手工选股：输入双创代码自动带出名称 / 板块 / 数据区间，起始日即建首仓；配置交易参数后启动本地回测。'
+                        : '漏斗轮动回测：清仓后重跑选股漏斗换票；定义数据边界与交易摩擦，再启动本地回测。'}
+                    </p>
+                  </div>
                 </div>
+                <Segmented
+                  ariaLabel="选股方式"
+                  value={backtestMode}
+                  disabled={jobActive}
+                  onChange={switchBacktestMode}
+                  options={[
+                    { value: 'funnel', label: '自动选股', icon: <Layers3 className="size-3" /> },
+                    { value: 'manual', label: '手工选股', icon: <Sparkles className="size-3" /> },
+                  ]}
+                />
               </div>
 
-              <div className="grid gap-2">
+              {backtestMode === 'funnel' ? (
+                <div className="grid gap-2">
+                  <FormGrid>
+                    <Field label="实验名称" wide>
+                      <Input value={name} placeholder="输入回测名称"
+                        onChange={(event) => {
+                          const v = event.target.value;
+                          setName(v);
+                          setAccounts((prev) => prev.map((a, i) => (i === 0 ? { ...a, name: v } : a)));
+                        }} />
+                    </Field>
+                    <Field label="开始日期">
+                      <div className="relative"><CalendarDays className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input type="date" value={startDate} max={endDate || undefined} onChange={(event) => setStartDate(event.target.value)} className="pl-8" /></div>
+                    </Field>
+                    <Field label="结束日期">
+                      <div className="relative"><CalendarDays className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input type="date" value={endDate} min={startDate || undefined} onChange={(event) => setEndDate(event.target.value)} className="pl-8" /></div>
+                    </Field>
+                    <Field label="初始资金">
+                      <NumberInput unit="CNY" min={1} step={10000} precision={0} value={initialCash} onChange={(value) => { const parsed = Number(value); setInitialCash(Number.isFinite(parsed) ? parsed : 0); }} />
+                    </Field>
+                  </FormGrid>
+                  <div className="rounded-xl border bg-muted/25 p-3">
+                    <span className="mb-1 block text-[12px] font-semibold text-foreground/80">回测配置</span>
+                    {configPickerNode}
+                  </div>
+                </div>
+              ) : (
+                <ManualSymbolCard
+                  name={name}
+                  onNameChange={(value) => {
+                    setName(value);
+                    setAccounts((prev) => prev.map((a, i) => (i === 0 ? { ...a, name: value } : a)));
+                  }}
+                  symbolCode={manualSymbol}
+                  onSymbolChange={changeManualSymbol}
+                  profile={symbolProfile}
+                  profileLoading={symbolProfileLoading}
+                  profileError={symbolProfileError}
+                  onRetryProfile={revalidateSymbolProfile}
+                  startDate={startDate}
+                  endDate={endDate}
+                  onStartDateChange={(value) => { setStartDate(value); setDatesAutoFilled(false); }}
+                  onEndDateChange={(value) => { setEndDate(value); setDatesAutoFilled(false); }}
+                  datesAutoFilled={datesAutoFilled}
+                  initialCash={initialCash}
+                  onInitialCashChange={setInitialCash}
+                  configPicker={configPickerNode}
+                  indexGate={indexGate}
+                  onIndexGateChange={setIndexGate}
+                  disabled={jobActive}
+                />
+              )}
+
+              <div className="mt-2 grid gap-2">
+                <button type="button" className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-left text-[12px] font-medium text-foreground/80 hover:bg-muted/40" onClick={() => { strategyTouchedRef.current = true; setStrategyOpen(!strategyOpen); }} aria-expanded={strategyOpen}>
+                  <span className="inline-flex items-center gap-2"><Gauge className="size-3.5" />策略参数（做 T / 加仓 / 止盈 / 止损 / ETF / 逆回购 / 提现 / 交易摩擦）</span>
+                  <span className="inline-flex items-center gap-2 text-[10px] font-normal text-muted-foreground">
+                    {backtestMode === 'manual' && !strategyOpen ? '手工模式默认收起' : null}
+                    {strategyOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+                  </span>
+                </button>
+                {strategyOpen && (
+                <div className="grid gap-2">
                 {/* 做 T 分组：启停 + 七个准入门槛/退出参数 */}
                 <div className="rounded-xl border bg-muted/25 p-3">
                   <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">做 T（日内做差价）</strong>
@@ -1630,32 +2102,15 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   </FormGrid>
                 </div>
 
-                <div className="flex items-start gap-2 rounded-lg border border-primary/15 bg-accent/40 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
-                  <Layers3 className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                  <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、按各账户设定的名次换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
-                </div>
+                {backtestMode === 'funnel' && (
+                  <div className="flex items-start gap-2 rounded-lg border border-primary/15 bg-accent/40 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
+                    <Layers3 className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                    <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、按各账户设定的名次换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
+                  </div>
+                )}
 
-                <FormGrid>
-                  <Field label="实验名称" wide>
-                    <Input value={name} placeholder="输入回测名称"
-                      onChange={(event) => {
-                        const v = event.target.value;
-                        setName(v);
-                        setAccounts((prev) => prev.map((a, i) => (i === 0 ? { ...a, name: v } : a)));
-                      }} />
-                  </Field>
-                  <Field label="开始日期">
-                    <div className="relative"><CalendarDays className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input type="date" value={startDate} max={endDate || undefined} onChange={(event) => setStartDate(event.target.value)} className="pl-8" /></div>
-                  </Field>
-                  <Field label="结束日期">
-                    <div className="relative"><CalendarDays className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><Input type="date" value={endDate} min={startDate || undefined} onChange={(event) => setEndDate(event.target.value)} className="pl-8" /></div>
-                  </Field>
-                  <Field label="初始资金">
-                    <NumberInput unit="CNY" min={1} step={10000} precision={0} value={initialCash} onChange={(value) => { const parsed = Number(value); setInitialCash(Number.isFinite(parsed) ? parsed : 0); }} />
-                  </Field>
-                </FormGrid>
-
-                {/* 多账户并行：1–5 个账户，各自初始资金（默认 400 万）与选股名次 */}
+                {/* 多账户并行：仅自动选股（漏斗轮动）模式渲染；手工选股 accounts 恒为空数组。 */}
+                {backtestMode === 'funnel' && (
                 <div className="rounded-xl border border-primary/15 bg-accent/20 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-2 text-[12px] font-semibold">
@@ -1702,8 +2157,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     ))}
                   </div>
                 </div>
+                )}
 
-                <ScreenerConfigPanel value={screener} onChange={setScreener} fundamentalLockedOff />
+                {/* 选股漏斗参数：仅自动选股模式渲染（手工选股不换票，不展示 L0→L4 阈值）。 */}
+                {backtestMode === 'funnel' && <ScreenerConfigPanel value={screener} onChange={setScreener} fundamentalLockedOff />}
 
                 <button type="button" className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-left text-[12px] font-medium text-foreground/80 hover:bg-muted/40" onClick={() => setAdvanced(!advanced)} aria-expanded={advanced}>
                   <span className="inline-flex items-center gap-2"><Gauge className="size-3.5" />交易摩擦与撮合参数</span>{advanced ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
@@ -1726,11 +2183,19 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     </FormGrid>
                   </div>
                 )}
+                </div>
+                )}
               </div>
 
               <div className="mt-3 flex flex-col gap-2 border-t pt-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                  <span>漏斗轮动 · {screener.boards.join(' / ')} · 每次清仓后重跑 L0→L4 取第一名换票（日线口径）</span>
+                  {backtestMode === 'manual' ? (
+                    <span>
+                      手工选股 · {manualSymbol || '未选标的'}{symbolProfile ? ` · ${symbolProfile.board}` : ''} · 起始日按开盘价建首仓{indexGate === 'off' ? ' · 大盘门关闭' : ' · 大盘门自动'}（日线口径）
+                    </span>
+                  ) : (
+                    <span>漏斗轮动 · {screener.boards.join(' / ')} · 每次清仓后重跑 L0→L4 取第一名换票（日线口径）</span>
+                  )}
                   {draftStatus !== 'idle' && (
                     <>
                       <i className="size-1 rounded-full bg-border" />
@@ -1763,7 +2228,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <span className="text-[12px] font-semibold">{jobView.status === 'RUNNING' ? '回测进行中' : `回测${statusLabel(jobView.status)}`} · {jobView.name || '后台回测'}</span>
                       {(jobView.num_accounts ?? 1) > 1
                         ? <Badge tone="indigo"><Layers3 className="size-3" />并行回测 · {jobView.num_accounts} 账户</Badge>
-                        : <Badge><Layers3 className="size-3" />单个回测</Badge>}
+                        : backtestMode === 'manual'
+                          ? <Badge tone="indigo"><Sparkles className="size-3" />手工选股</Badge>
+                          : <Badge><Layers3 className="size-3" />单个回测</Badge>}
                     </div>
                     <div className="flex items-center gap-1.5">
                       {jobView.status === 'RUNNING' && <Button variant="outline" size="sm" onClick={() => void cancelJob()} disabled={jobBusy}><Square className="size-3.5" />停止</Button>}
@@ -1792,7 +2259,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 </div>
                 <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
                   <div>
-                    <div className="mb-1 flex items-center gap-2 font-mono text-[10px] tracking-wide text-muted-foreground"><Badge tone="indigo">{statusLabel(report.status)}</Badge><span>REPORT / {report.id.slice(0, 8).toUpperCase()}</span></div>
+                    <div className="mb-1 flex flex-wrap items-center gap-2 font-mono text-[10px] tracking-wide text-muted-foreground">
+                      <Badge tone="indigo">{statusLabel(report.status)}</Badge>
+                      {isManualReport && <Badge tone="green"><Sparkles className="size-3" />手工选股</Badge>}
+                      <span>REPORT / {report.id.slice(0, 8).toUpperCase()}</span>
+                    </div>
                     {renamingReport ? (
                       <div className="flex flex-wrap items-center gap-2">
                         <Input
@@ -1827,9 +2298,13 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         </button>
                       </h2>
                     )}
-                    <p className="mt-1 text-[12px] text-muted-foreground">生成于 {dateTime(report.created_at)} · 初始资金 {money(metrics.initial_cash, 0)}</p>
+                    <p className="mt-1 text-[12px] text-muted-foreground">
+                      生成于 {dateTime(report.created_at)} · 初始资金 {money(metrics.initial_cash, 0)}
+                      {isManualReport && manualSymbols.length > 0 && <> · 标的 {manualSymbols.map((symbol) => displaySymbol(symbol)).join(' / ')}</>}
+                    </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" type="button" onClick={openReportPresetDialog}><Save />保存为配置</Button>
                     <Button variant="outline" size="sm" onClick={applyReportToForm}><FlaskConical />带入回测</Button>
                     <Button variant="outline" size="sm" onClick={() => void exportCsv('trades')} disabled={exporting !== null}><ArrowDownToLine />{exporting === 'trades' ? '导出中' : '导出成交'}</Button>
                     <Button variant="outline" size="sm" onClick={() => void exportCsv('orders')} disabled={exporting !== null}><ArrowDownToLine />{exporting === 'orders' ? '导出中' : '导出委托'}</Button>
@@ -2111,6 +2586,35 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
                 <Panel className="mb-3" title="数据血缘与口径" description="本报告基于后端实际返回的数据元信息" action={<Layers3 className="size-4" />}>
                   <div className="mb-2 flex flex-wrap gap-1.5"><Badge>{reportDailySource} 日线</Badge>{reportIntradaySource && <Badge tone="indigo">{reportIntradaySource} 5分钟</Badge>}{reportIndexSource && <Badge tone="green">指数大盘门</Badge>}{reportSynthetic && <SyntheticNotice compact />}</div>
+                  {isManualReport && (
+                    <div className="mb-2 rounded-lg border border-primary/15 bg-accent/30 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone="indigo"><Sparkles className="size-3" />手工选股</Badge>
+                        {manualSymbols.map((symbol) => <Badge key={symbol}>{displaySymbol(symbol)}</Badge>)}
+                        {manualIndexGate === 'off'
+                          ? <Badge tone="amber">大盘门关闭</Badge>
+                          : manualIndexGate === 'auto' ? <Badge tone="green">大盘门自动</Badge> : null}
+                        {manualInfo?.reentry_policy && <span className="text-[10px] text-muted-foreground">再入场：{String(manualInfo.reentry_policy)}</span>}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+                        {manualFirstEntry && (
+                          <span>
+                            {manualFirstEntry.filled === false
+                              ? `起始日尝试建仓未成交（${manualFirstEntry.date ? shortDate(String(manualFirstEntry.date)) : '起始日'} · ${manualFirstEntry.symbol ? displaySymbol(String(manualFirstEntry.symbol)) : '—'}，原因见下方提醒）`
+                              : <>
+                                  {manualFirstEntry.forced ? '强制首仓' : '首仓'} {manualFirstEntry.date ? shortDate(String(manualFirstEntry.date)) : '—'}
+                                  {manualFirstEntry.symbol ? ` · ${displaySymbol(String(manualFirstEntry.symbol))}` : ''}
+                                  {manualFirstEntry.price_mode ? ` · ${manualFirstEntry.price_mode === 'open' ? '起始日开盘价' : String(manualFirstEntry.price_mode)}` : ''}
+                                  {typeof manualFirstEntry.fill_price === 'number' ? ` · 成交 ${money(Number(manualFirstEntry.fill_price))}` : ''}
+                                  {manualFirstEntry.gate_bypassed ? ' · 不过大盘门' : ''}
+                                </>}
+                          </span>
+                        )}
+                        {manualCoverageText && <span>数据覆盖 {manualCoverageText}</span>}
+                        {manualInfo?.selection && <span>选股快照已记录</span>}
+                      </div>
+                    </div>
+                  )}
                   {Object.keys(report.data_info || {}).length > 0 && <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-3">{Object.entries(report.data_info).map(([key, value]) => <div key={key} className="flex items-center justify-between gap-3 rounded-md bg-muted/40 px-2 py-1 text-[10px]"><span className="text-muted-foreground">{key}</span><strong className="truncate font-mono text-foreground" title={typeof value === 'object' ? JSON.stringify(value) : String(value)}>{typeof value === 'object' ? JSON.stringify(value) : String(value)}</strong></div>)}</div>}
                   {visibleWarnings.length > 0 ? (
                     <Alert className="mt-2 border-warning/25 bg-warning/5 text-warning">
@@ -2124,8 +2628,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 {isFunnel && trailData && trailData.total > 0 && (
                   <Panel
                     className="mb-3"
-                    title="换票轨迹"
-                    description={`每次清仓后重跑选股漏斗（L0→L4）取当时第一名；连续同因空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.screens)} 次筛选` : ''}`}
+                    title={isManualReport ? '轮次轨迹' : '换票轨迹'}
+                    description={isManualReport
+                      ? `手工选股按策略条件逐轮建仓 / 清仓（不换票）；连续空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.rounds)} 轮` : ''}`
+                      : `每次清仓后重跑选股漏斗（L0→L4）取当时第一名；连续同因空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.screens)} 次筛选` : ''}`}
                     action={<div className="flex items-center gap-2">
                       <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => void exportCsv('trail')} disabled={exporting !== null || !report}>
                         <ArrowDownToLine />{exporting === 'trail' ? '导出中' : '导出轨迹'}
@@ -2137,8 +2643,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     {trailSummary && (
                       <div className="border-b bg-muted/20 px-4 py-2.5">
                         <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] text-muted-foreground">
-                          <span>筛选 <strong className="font-mono text-foreground">{integer(trailSummary.screens)}</strong> 次</span>
-                          <span>换票 <strong className="font-mono text-foreground">{integer(trailSummary.rounds)}</strong> 轮（已结束 {integer(trailSummary.closed_rounds)}）</span>
+                          {!isManualReport && <span>筛选 <strong className="font-mono text-foreground">{integer(trailSummary.screens)}</strong> 次</span>}
+                          <span>{isManualReport ? '轮次' : '换票'} <strong className="font-mono text-foreground">{integer(trailSummary.rounds)}</strong> 轮（已结束 {integer(trailSummary.closed_rounds)}）</span>
                           <span>空仓 <strong className="font-mono text-foreground">{integer(trailSummary.waiting_days)}</strong> 天 · {percent(trailSummary.waiting_ratio)}</span>
                           {(trailSummary.beta_holding_days ?? 0) > 0 && <span>ETF持仓 <strong className="font-mono text-foreground">{integer(trailSummary.beta_holding_days ?? 0)}</strong> 天{trailSummary.beta_pnl != null ? ` · ${signedMoney(trailSummary.beta_pnl)}` : ''}</span>}
                           <span>持仓利用率 <strong className="font-mono text-foreground">{percent(trailSummary.holding_ratio)}</strong>{trailSummary.covered_ratio != null ? <span className="text-muted-foreground"> · 覆盖 {percent(trailSummary.covered_ratio)}</span> : null}</span>
@@ -2150,7 +2656,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           )}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
-                          <span>空仓构成：L0 关门 {integer(trailSummary.gate_closed_days)} 天 · 无候选 {integer(trailSummary.no_candidate_days)} 天{trailStageSummary ? `（${trailStageSummary}）` : ''}</span>
+                          {/* 「空仓构成 / 漏斗阶段」是漏斗专属统计：手工选股不换票，只看轮次与交易结果。 */}
+                          {!isManualReport && (
+                            <span>空仓构成：L0 关门 {integer(trailSummary.gate_closed_days)} 天 · 无候选 {integer(trailSummary.no_candidate_days)} 天{trailStageSummary ? `（${trailStageSummary}）` : ''}</span>
+                          )}
                           {trailExitSummary && <span>退出原因：{trailExitSummary}</span>}
                         </div>
                       </div>
@@ -2160,7 +2669,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <TableHead className="w-8" />
                         <TableHead>轮次 / 区间</TableHead>
                         <TableHead>标的 / 板块</TableHead>
-                        <TableHead>门 · 状态</TableHead>
+                        <TableHead>{isManualReport ? '状态' : '门 · 状态'}</TableHead>
                         <TableHead className="text-right">持仓</TableHead>
                         <TableHead className="text-right">收益 / 盈亏</TableHead>
                       </TableRow></TableHeader>
@@ -2198,22 +2707,26 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                                   {isBeta || isBetaSpan ? (
                                     <div><span className="text-[11px] text-muted-foreground">ETF持仓覆盖</span><small className="mt-0.5 block text-[10px] text-muted-foreground">{item.beta_symbol ? displaySymbol(item.beta_symbol) : 'beta 腿'}</small></div>
                                   ) : isSpan ? (
-                                    <div><span className="text-[11px] text-muted-foreground">{item.reason === 'gate_closed' ? 'L0 关门' : '无候选'}</span><small className="mt-0.5 block text-[10px] text-muted-foreground">{trailWaitReason(item)}</small></div>
+                                    isManualReport
+                                      ? <div><span className="text-[11px] text-muted-foreground">空仓</span><small className="mt-0.5 block text-[10px] text-muted-foreground">策略条件未满足持有仓位</small></div>
+                                      : <div><span className="text-[11px] text-muted-foreground">{item.reason === 'gate_closed' ? 'L0 关门' : '无候选'}</span><small className="mt-0.5 block text-[10px] text-muted-foreground">{trailWaitReason(item)}</small></div>
                                   ) : item.symbol ? (
                                     <div className="max-w-[13rem]">
-                                      <div className="flex items-baseline gap-1"><strong className="font-mono text-[12px]" title={item.symbol}>{displaySymbol(item.symbol)}</strong><span className="truncate text-[11px] text-muted-foreground" title={item.name || ''}>{item.name || '—'}</span>{item.pick_rank != null ? <Badge tone={item.pick_rank === 1 ? 'green' : 'indigo'}>第 {item.pick_rank} 名</Badge> : null}</div>
-                                      <small className="mt-0.5 block text-[10px] text-muted-foreground">{item.board || '—'}{item.chg20d_at_select != null ? <b className={cn('ml-1 font-mono', item.chg20d_at_select >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(item.chg20d_at_select)}</b> : null}</small>
+                                      <div className="flex items-baseline gap-1"><strong className="font-mono text-[12px]" title={item.symbol}>{displaySymbol(item.symbol)}</strong><span className="truncate text-[11px] text-muted-foreground" title={item.name || ''}>{item.name || '—'}</span>{!isManualReport && item.pick_rank != null ? <Badge tone={item.pick_rank === 1 ? 'green' : 'indigo'}>第 {item.pick_rank} 名</Badge> : null}</div>
+                                      <small className="mt-0.5 block text-[10px] text-muted-foreground">{item.board || '—'}{!isManualReport && item.chg20d_at_select != null ? <b className={cn('ml-1 font-mono', item.chg20d_at_select >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(item.chg20d_at_select)}</b> : null}</small>
                                     </div>
                                   ) : <span className="text-[11px] text-muted-foreground">空仓等待</span>}
                                 </TableCell>
                                 <TableCell className="whitespace-nowrap">
                                   {isBeta || isBetaSpan || isSpan ? (
-                                    <Badge tone={item.gate_open ? 'green' : 'amber'}>{item.gate_open ? '开门' : '关门'}</Badge>
+                                    isManualReport
+                                      ? <Badge tone={isBeta || isBetaSpan ? 'indigo' : 'amber'}>{isBeta || isBetaSpan ? 'ETF持仓' : '空仓'}</Badge>
+                                      : <Badge tone={item.gate_open ? 'green' : 'amber'}>{item.gate_open ? '开门' : '关门'}</Badge>
                                   ) : (
                                     <div>
                                       <div className="flex items-center gap-1">
                                         <Badge tone={status === 'CLOSED' ? 'green' : status === 'OPEN' ? 'indigo' : 'amber'}>{status === 'CLOSED' ? '已结束' : status === 'OPEN' ? (item.entry_date ? '持仓中' : '待建仓') : '空仓等待'}</Badge>
-                                        <Badge tone={item.gate_open ? 'green' : 'amber'}>{item.gate_open ? '开门' : '关门'}</Badge>
+                                        {!isManualReport && <Badge tone={item.gate_open ? 'green' : 'amber'}>{item.gate_open ? '开门' : '关门'}</Badge>}
                                       </div>
                                       {item.close_reason && <small className="mt-0.5 block text-[10px] text-muted-foreground">{item.close_reason}</small>}
                                     </div>
@@ -2242,12 +2755,14 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                                   <TableCell />
                                   <TableCell colSpan={5}>
                                     <div className="py-1">
-                                      <div className="flex flex-wrap gap-1.5">
-                                        {[{ tag: '全市场', value: item.funnel?.universe }, { tag: 'L0 大盘门', value: item.funnel?.after_l0 }, { tag: 'L1 超跌', value: item.funnel?.after_l1 }, { tag: 'L2 否决', value: item.funnel?.after_l2 }, { tag: 'L3 容量', value: item.funnel?.after_l3 }, { tag: '可用候选', value: item.funnel?.eligible }].map((stage) => (
-                                          <span key={stage.tag} className="rounded-md border bg-card px-2 py-1 text-[10px]"><small className="mr-1 text-muted-foreground">{stage.tag}</small><strong className="font-mono">{stage.value ?? '—'}</strong></span>
-                                        ))}
-                                      </div>
-                                      {gateBoards.length > 0 && (
+                                      {!isManualReport && (
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {[{ tag: '全市场', value: item.funnel?.universe }, { tag: 'L0 大盘门', value: item.funnel?.after_l0 }, { tag: 'L1 超跌', value: item.funnel?.after_l1 }, { tag: 'L2 否决', value: item.funnel?.after_l2 }, { tag: 'L3 容量', value: item.funnel?.after_l3 }, { tag: '可用候选', value: item.funnel?.eligible }].map((stage) => (
+                                            <span key={stage.tag} className="rounded-md border bg-card px-2 py-1 text-[10px]"><small className="mr-1 text-muted-foreground">{stage.tag}</small><strong className="font-mono">{stage.value ?? '—'}</strong></span>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {!isManualReport && gateBoards.length > 0 && (
                                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                                           <small className="text-muted-foreground">L0 板块门：</small>
                                           {gateBoards.map(([board, entry]) => (
@@ -2258,7 +2773,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                                           ))}
                                         </div>
                                       )}
-                                      {!isSpan && candidates.length > 0 && (
+                                      {!isManualReport && !isSpan && candidates.length > 0 && (
                                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                                           <small className="text-muted-foreground">候选列表（按 Chg20D 升序）：</small>
                                           {candidates.map((candidate, candidateIndex) => (
@@ -2449,6 +2964,38 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         destructive
         busy={batchDeletingReports}
         onConfirm={performBatchDeleteReports}
+      />
+
+      {/* 配置预设：命名弹窗（新建 / 另存为 / 改名 / 从报告生成）+ 从报告选择 + 删除确认。 */}
+      <SaveConfigPresetDialog
+        open={presetDialog !== null}
+        onOpenChange={(open) => { if (!open) { setPresetDialog(null); setPresetDialogError(''); } }}
+        title={presetDialog?.title ?? '保存配置预设'}
+        description={presetDialog?.description}
+        initialName={presetDialog?.initialName ?? ''}
+        submitLabel={presetDialog?.submitLabel}
+        busy={presetBusy}
+        error={presetDialogError}
+        onSubmit={(presetName) => void submitPresetDialog(presetName)}
+      />
+
+      <PresetImportDialog
+        open={importDialogOpen}
+        onOpenChange={(open) => { if (!open) { setImportDialogOpen(false); setImportError(''); } }}
+        busy={importBusy}
+        error={importError}
+        onConfirm={(reportId, reportName) => void importPresetFromReport(reportId, reportName)}
+      />
+
+      <ConfirmDialog
+        open={pendingPresetDelete !== null}
+        onOpenChange={(open) => { if (!open) setPendingPresetDelete(null); }}
+        title="删除配置预设"
+        description={pendingPresetDelete ? <>确定删除配置预设「{pendingPresetDelete.name}」吗？<br />只删除这份预设，不影响当前回测表单与表单草稿。</> : ''}
+        confirmLabel="删除"
+        destructive
+        busy={deletingPreset}
+        onConfirm={performDeletePreset}
       />
     </div>
   );

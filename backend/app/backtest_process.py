@@ -81,15 +81,28 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
                         account: dict[str, Any], quan: Any,
                         screen_cache: "ScreenCache | None" = None,
                         l1_metrics_slot: Any = None,
-                        l1_cache_concurrent_caches: int = 1) -> FunnelRotationBacktest:
+                        l1_cache_concurrent_caches: int = 1,
+                        symbols: list[str] | None = None,
+                        index_gate: str = "auto",
+                        first_day_entry: bool = True) -> FunnelRotationBacktest:
     """按账户规格建单个漏斗引擎。工厂（主进程）与子进程共用，防止口径漂移。
 
-    ``account`` 需含 initial_cash / name / pick_index / start_date / end_date。
+    ``account`` 需含 initial_cash / name / pick_index / start_date / end_date；
+    手工选股模式下还需 symbols（标准代码列表，主进程已规范化校验）。
     ``l1_metrics_slot``：作业级 L1 指标表共享槽（线程模式由 main 的 builder 传入，
     N 个引擎共享一份）；子进程里没有跨进程共享，传 None 即各自构建。
     ``l1_cache_concurrent_caches``：同一机器上会同时驻留的缓存份数（进程级并行时
     = 子进程数），仅用于自动内存门控按 N 倍门槛判断。
+
+    ``symbols`` / ``index_gate`` / ``first_day_entry``：手工选股回测契约参数；
+    未显式传时回落到 account 规格里的同名字段（兼容 main.py 两种注入形态）。
     """
+    if symbols is None:
+        symbols = account.get("symbols") or None
+    if index_gate == "auto":
+        index_gate = str(account.get("index_gate") or "auto")
+    if account.get("first_day_entry") is not None:
+        first_day_entry = bool(account.get("first_day_entry"))
     return FunnelRotationBacktest(
         store=store, market=market, screener_config=screener_config,
         initial_cash=float(account["initial_cash"]), config=config,
@@ -99,6 +112,9 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
         screen_cache=screen_cache,
         l1_metrics_slot=l1_metrics_slot,
         l1_cache_concurrent_caches=l1_cache_concurrent_caches,
+        symbols=symbols,
+        index_gate=index_gate,
+        first_day_entry=first_day_entry,
     )
 
 
@@ -110,6 +126,8 @@ def run_engine_child(spec: dict[str, Any], conn: Any, cancel_event: Any) -> None
     - ``config`` / ``screener``: 已解析的配置对象（可 pickle）；
     - ``account``: 账户规格（initial_cash/name/pick_index/start_date/end_date）；
     - ``resume_slot``: 断点槽（account_state/strategy_state/engine_state）或 None；
+    - ``symbols`` / ``index_gate`` / ``first_day_entry``: 手工选股回测参数（可选；
+      缺省回落到 ``account`` 规格里的同名字段 / 漏斗模式默认）；
     - ``l1_cache_concurrency``: 本次进程级并行同时驻留的缓存份数（= 子进程数），
       供内存门控按 N 倍门槛判断（跨进程无法共享缓存，见模块 docstring 的内存说明）。
 
@@ -124,6 +142,11 @@ def run_engine_child(spec: dict[str, Any], conn: Any, cancel_event: Any) -> None
             store, market, spec["screener"], spec["config"], spec["account"], quan,
             screen_cache=ScreenCache(),
             l1_cache_concurrent_caches=int(spec.get("l1_cache_concurrency") or 1),
+            # 手工选股参数：契约要求从 spec 同名 3 键透传；父进程若把它们放在 account
+            # 规格里（build_funnel_engine 内部回退），这里传 None 也兼容。
+            symbols=spec.get("symbols"),
+            index_gate=spec.get("index_gate") or "auto",
+            first_day_entry=bool(spec.get("first_day_entry", True)),
         )
 
         def progress(done: int, total: int, cursor_date: str,

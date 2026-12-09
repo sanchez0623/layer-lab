@@ -496,6 +496,91 @@ class UniverseStore:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    # -- 单标的摘要（符号档案 / 手工选股回测数据覆盖） -------------------
+
+    def _daily_stats(
+        self, code: str, start: str | None = None, end: str | None = None,
+    ) -> dict[str, Any] | None:
+        """某标的日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
+        sql = (
+            "SELECT MIN(date) AS first_date, MAX(date) AS last_date, COUNT(*) AS bar_count "
+            "FROM universe_daily WHERE code=?"
+        )
+        params: list[Any] = [str(code)]
+        if start:
+            sql += " AND date >= ?"
+            params.append(str(start)[:10])
+        if end:
+            sql += " AND date <= ?"
+            params.append(str(end)[:10])
+        with self._lock, self._connection() as connection:
+            row = connection.execute(sql, params).fetchone()
+        if row is None or not row["bar_count"]:
+            return None
+        return {
+            "first_date": str(row["first_date"])[:10] if row["first_date"] else None,
+            "last_date": str(row["last_date"])[:10] if row["last_date"] else None,
+            "bar_count": int(row["bar_count"]),
+        }
+
+    def daily_summary(self, code: str) -> dict[str, Any] | None:
+        """某标的全部日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
+        return self._daily_stats(str(code))
+
+    def daily_summary_in_range(
+        self, code: str, start: str | None = None, end: str | None = None,
+    ) -> dict[str, Any] | None:
+        """某标的在 ``[start, end]`` 内的日线摘要（口径同 ``daily_summary``）。"""
+        return self._daily_stats(str(code), start=start, end=end)
+
+    def minute5_summary(self, code: str) -> dict[str, Any] | None:
+        """本数据源（SQLite 日线缓存）没有 5 分钟数据，恒返回 None。"""
+        return None
+
+    def turnover_summary(self, code: str) -> dict[str, Any] | None:
+        """某标的日线换手率覆盖摘要 ``{first_date, last_date, bar_count}``。
+
+        UniverseStore 的 turnover 来自 baostock 日线 ``turn`` 列（存在 universe_daily.turnover），
+        没有该列的标的返回 None（做 T 准入降级）。
+        """
+        sql = (
+            "SELECT MIN(date) AS first_date, MAX(date) AS last_date, COUNT(*) AS bar_count "
+            "FROM universe_daily WHERE code=? AND turnover IS NOT NULL"
+        )
+        with self._lock, self._connection() as connection:
+            row = connection.execute(sql, (str(code),)).fetchone()
+        if row is None or not row["bar_count"]:
+            return None
+        return {
+            "first_date": str(row["first_date"])[:10] if row["first_date"] else None,
+            "last_date": str(row["last_date"])[:10] if row["last_date"] else None,
+            "bar_count": int(row["bar_count"]),
+        }
+
+    def index_summary(self, index_code: str) -> dict[str, Any] | None:
+        """某指数日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                "SELECT MIN(date) AS first_date, MAX(date) AS last_date, COUNT(*) AS bar_count "
+                "FROM universe_index WHERE code=?",
+                (str(index_code),),
+            ).fetchone()
+        if row is None or not row["bar_count"]:
+            return None
+        return {
+            "first_date": str(row["first_date"])[:10] if row["first_date"] else None,
+            "last_date": str(row["last_date"])[:10] if row["last_date"] else None,
+            "bar_count": int(row["bar_count"]),
+        }
+
+    def has_adj_factor(self, code: str) -> bool:
+        """UniverseStore 的日线已是 baostock 前复权价，没有独立复权因子表 → False。"""
+        return False
+
+    def adjustment_for(self, code: str) -> str:
+        """复权口径标签：baostock 日线（adjustflag=2）即前复权。"""
+        return "qfq_baostock"
+
     @staticmethod
     def _bar_from_payload(row: Any, code: str) -> Bar:
         return Bar(

@@ -68,6 +68,10 @@ def _decompress_report_payload(raw: Any) -> str:
 _PAPER_OPEN_STATUSES = ("PENDING", "PARTIALLY_FILLED")
 
 
+class BacktestPresetNameConflict(ValueError):
+    """回测配置预设重名（name UNIQUE / COLLATE NOCASE 冲突）：端点捕获后转 409。"""
+
+
 def _paper_seq(record_id: str) -> int:
     """从 'O00000001' / 'F00000001' 提取序号；无法解析视为 0（走回填路径）。"""
     try:
@@ -169,6 +173,21 @@ class SQLiteStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_perf_logs_backtest ON backtest_perf_logs(backtest_id, total_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_perf_logs_total    ON backtest_perf_logs(total_ms DESC);
+                -- 回测配置预设：用户命名的「策略参数 + 费率 + 选股阈值」快照。
+                -- config_json 不含 6 个费率键（费率单独存 fees_json，界面口径「万分之」）；
+                -- initial_cash / 日期 / 账户 / 实验名属于「一次实验」，不进预设。
+                -- name 用 COLLATE NOCASE：Alpha / alpha 视为重名（端点转 409）。
+                CREATE TABLE IF NOT EXISTS backtest_config_presets (
+                    id               TEXT PRIMARY KEY,
+                    name             TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    config_json      TEXT NOT NULL,
+                    fees_json        TEXT NOT NULL,
+                    screener_json    TEXT NOT NULL,
+                    source_report_id TEXT,
+                    schema_version   INTEGER NOT NULL DEFAULT 1,
+                    created_at       TEXT NOT NULL,
+                    updated_at       TEXT NOT NULL
+                );
             """)
             # 既有库补列（一次性幂等迁移）：多账户批次的结果摘要（逐账户报告 id + 关键指标）。
             for column, definition in (("result", "TEXT"),):
@@ -320,6 +339,113 @@ class SQLiteStorage:
                     json.dumps(payload, ensure_ascii=False, allow_nan=False))), backtest_id),
             )
         return True
+
+    # ------------------------------------------------------------------
+    # 回测配置预设：具名保存「策略参数 + 费率 + 选股阈值」
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _preset_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        """预设行 → dict；三列 JSON 在存储层解析，调用方只处理结构化数据。"""
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "config": json.loads(row["config_json"]),
+            "fees": json.loads(row["fees_json"]),
+            "screener": json.loads(row["screener_json"]),
+            "source_report_id": row["source_report_id"],
+            "schema_version": int(row["schema_version"] or 1),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def save_backtest_config_preset(self, preset: dict[str, Any]) -> None:
+        """新建一条配置预设；重名抛 :class:`BacktestPresetNameConflict`。"""
+        with self._lock, self._connect() as connection:
+            try:
+                connection.execute(
+                    "INSERT INTO backtest_config_presets("
+                    "id,name,config_json,fees_json,screener_json,"
+                    "source_report_id,schema_version,created_at,updated_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        preset["id"], preset["name"],
+                        json.dumps(preset.get("config") or {}, ensure_ascii=False),
+                        json.dumps(preset.get("fees") or {}, ensure_ascii=False),
+                        json.dumps(preset.get("screener") or {}, ensure_ascii=False),
+                        preset.get("source_report_id"),
+                        int(preset.get("schema_version") or 1),
+                        preset["created_at"], preset["updated_at"],
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise BacktestPresetNameConflict(f"配置名称已存在: {preset['name']}") from exc
+
+    def get_backtest_config_preset(self, preset_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM backtest_config_presets WHERE id=?", (preset_id,),
+            ).fetchone()
+        return self._preset_from_row(row) if row else None
+
+    def list_backtest_config_presets(self) -> list[dict[str, Any]]:
+        """全部预设，最近更新的在前。
+
+        同一秒内创建的预设 updated_at 相同，用 rowid DESC 兜底：后插入的（更新的）
+        排前面，保证列表顺序稳定可预期。
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM backtest_config_presets ORDER BY updated_at DESC, rowid DESC"
+            ).fetchall()
+        return [self._preset_from_row(row) for row in rows]
+
+    def count_backtest_config_presets(self) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM backtest_config_presets"
+            ).fetchone()
+        return int(row["total"] or 0) if row else 0
+
+    def update_backtest_config_preset(self, preset_id: str, preset: dict[str, Any]) -> bool:
+        """整套覆盖（PUT）：id/created_at 由调用方保持，这里只写可变列。"""
+        with self._lock, self._connect() as connection:
+            try:
+                cursor = connection.execute(
+                    "UPDATE backtest_config_presets SET "
+                    "name=?,config_json=?,fees_json=?,screener_json=?,"
+                    "source_report_id=?,schema_version=?,updated_at=? WHERE id=?",
+                    (
+                        preset["name"],
+                        json.dumps(preset.get("config") or {}, ensure_ascii=False),
+                        json.dumps(preset.get("fees") or {}, ensure_ascii=False),
+                        json.dumps(preset.get("screener") or {}, ensure_ascii=False),
+                        preset.get("source_report_id"),
+                        int(preset.get("schema_version") or 1),
+                        preset["updated_at"], preset_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise BacktestPresetNameConflict(f"配置名称已存在: {preset['name']}") from exc
+        return cursor.rowcount > 0
+
+    def rename_backtest_config_preset(self, preset_id: str, new_name: str) -> bool:
+        """仅改名（PATCH）；重名抛 :class:`BacktestPresetNameConflict`。"""
+        with self._lock, self._connect() as connection:
+            try:
+                cursor = connection.execute(
+                    "UPDATE backtest_config_presets SET name=?, updated_at=? WHERE id=?",
+                    (new_name, utc_now(), preset_id),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise BacktestPresetNameConflict(f"配置名称已存在: {new_name}") from exc
+        return cursor.rowcount > 0
+
+    def delete_backtest_config_preset(self, preset_id: str) -> bool:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM backtest_config_presets WHERE id=?", (preset_id,),
+            )
+        return cursor.rowcount > 0
 
     # ------------------------------------------------------------------
     # 回测耗时日志：每 (backtest_id, operation) 一行聚合 + 慢样本 JSON

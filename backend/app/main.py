@@ -29,7 +29,10 @@ from .beta_sleeve import entry_allowed, exit_reason, reentry_cooldown_ready, tar
 from .broker import BrokerAccount
 from .calendar_api import FuyaoCalendar
 from .data import dataset_from_bars, read_csv_bars, save_demo_datasets
-from .domain import Bar, FeeConfig, OrderRequest, STRATEGY_RULES, StrategyConfig, money, price, utc_now
+from .domain import (
+    FEE_RATE_FIELDS, Bar, FeeConfig, OrderRequest, STRATEGY_RULES, StrategyConfig, money, price,
+    utc_now,
+)
 from .market import (
     INTRADAY_BAR_MINUTES,
     INTRADAY_TIMEFRAME,
@@ -60,9 +63,10 @@ from .rotation_trail import (
     flatten_for_csv,
 )
 from .screener import ScreenerConfig, ScreenerService, ScreeningResult
-from .storage import SQLiteStorage
+from .storage import BacktestPresetNameConflict, SQLiteStorage
 from .strategy import LayeredTStrategy, ensure_round_state
 from .trading_rules import NOT_MODELED, all_board_rules, board_of, price_cage_bounds, rules_for
+from .universe import SUPPORTED_BOARDS
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -71,6 +75,13 @@ FEE_CONFIG_VERSION = "v1"
 # 回测页表单草稿：用户改过的策略参数 / 费率 / 选股阈值等，落 app_settings 持久化，
 # 下次进入回测页（或换浏览器）自动恢复，不再被 /strategy/defaults 重置。
 BACKTEST_DRAFT_SETTING_KEY = "backtest_config_draft_v1"
+
+# 回测配置预设（具名保存的「策略参数 + 费率 + 选股阈值」）：
+# 条数上限与草稿 name 上限（120）保持一致；schema_version 供后续字段迁移用。
+MAX_BACKTEST_CONFIG_PRESETS = 50
+BACKTEST_PRESET_SCHEMA_VERSION = 1
+# 预设里不属于「配置」而属于「一次实验」的字段：从报告带入预设时剔除。
+_PRESET_EXCLUDED_REPORT_FIELDS = frozenset({"initial_cash", "start_date", "end_date", "screener"})
 
 # 可复用的日线数据集来源：quan_parquet（当前）与 baostock（旧链路）。
 DAILY_DATASET_SOURCES = ("quan_parquet", "baostock")
@@ -96,6 +107,134 @@ def build_strategy_config(
     if raw_fees:
         merged.update(raw_fees)
     return StrategyConfig.from_dict({**FeeConfig.from_dict(merged).to_strategy_patch(), **(raw_config or {})})
+
+
+# ---------------------------------------------------------------------------
+# 回测配置预设：写入严格校验 / 读取宽松归一 / 从报告快照带入
+# ---------------------------------------------------------------------------
+
+
+def normalize_preset_payload(
+    raw_config: dict | None, raw_fees: dict | None, raw_screener: dict | None,
+) -> dict:
+    """预设写入前的严格校验与归一（纯函数）。
+
+    - config 里若混入 6 个费率键（前端整份表单回传时常见），先剥掉再校验，
+      费率以 ``fees`` 为唯一来源；校验用 ``FeeConfig()`` 默认值打底而不是全局费率，
+      保证预设自洽（不随保存时刻的系统费率漂移）。
+    - screener 强制 ``enable_fundamental_veto=False``（与回测请求同口径）。
+    - 返回的 config 已是 ``StrategyConfig`` 全量字段，且再次剥掉费率键。
+    """
+    config = {key: value for key, value in (raw_config or {}).items() if key not in FEE_RATE_FIELDS}
+    resolved = build_strategy_config(FeeConfig(), raw_fees, config)
+    fees = FeeConfig.from_dict({**FeeConfig().to_dict(), **(raw_fees or {})})
+    screener = ScreenerConfig.from_dict({
+        **(raw_screener or {}), "enable_fundamental_veto": False,
+    })
+    return {
+        "config": {key: value for key, value in resolved.to_dict().items() if key not in FEE_RATE_FIELDS},
+        "fees": fees.to_dict(),
+        "screener": screener.to_dict(),
+    }
+
+
+def _lenient_screener(raw: dict | None) -> ScreenerConfig:
+    """读取路径的宽松选股配置：丢弃未知键、强制 veto=False；脏值回落默认。"""
+    known = {
+        key: value for key, value in (raw or {}).items()
+        if key in ScreenerConfig.__dataclass_fields__
+    }
+    known["enable_fundamental_veto"] = False
+    try:
+        return ScreenerConfig.from_dict(known)
+    except (TypeError, ValueError):
+        return ScreenerConfig(enable_fundamental_veto=False)
+
+
+def normalized_preset_response(preset: dict) -> dict:
+    """读取/写入响应的统一口径：旧字段不炸、新字段不丢、费率从 config 拆回 fees。
+
+    用 ``StrategyConfig.from_snapshot``（而非严格 from_dict）读取 config：历史预设
+    可能带着已删除字段或未来新增字段，读取时丢弃而不是让整个列表 500。
+    """
+    config = StrategyConfig.from_snapshot(preset.get("config") or {})
+    raw_fees = {
+        key: value for key, value in (preset.get("fees") or {}).items()
+        if key in FEE_RATE_FIELDS
+    }
+    try:
+        fees = FeeConfig.from_dict({**FeeConfig().to_dict(), **raw_fees})
+    except (TypeError, ValueError):
+        fees = FeeConfig()
+    payload = {
+        "config": {key: value for key, value in config.to_dict().items() if key not in FEE_RATE_FIELDS},
+        "fees": fees.to_dict(),
+        "screener": _lenient_screener(preset.get("screener")).to_dict(),
+    }
+    return {**preset, **payload}
+
+
+def preset_payload_from_report(report: dict, name: str, report_id: str) -> dict:
+    """从回测报告里的配置快照构造预设载荷（宽松合并，缺字段取默认）。
+
+    报告 config 是「一次实验」的完整快照：策略参数 + 费率（小数）+ 资金 / 日期 /
+    选股阈值。预设只要策略参数（剥离费率键）与费率（换算回万分之）与选股阈值；
+    initial_cash / start_date / end_date / 账户属于一次实验，剔除。
+    """
+    raw = report.get("config") or {}
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("该报告没有可用的配置快照，无法创建预设。")
+    snapshot = {key: value for key, value in raw.items() if key not in _PRESET_EXCLUDED_REPORT_FIELDS}
+    config = StrategyConfig.from_snapshot(snapshot)
+    fees = FeeConfig.from_strategy(config)
+    screener = ScreenerConfig.from_dict({
+        **(raw.get("screener") if isinstance(raw.get("screener"), dict) else {}),
+        "enable_fundamental_veto": False,
+    })
+    return {
+        "name": name,
+        "config": {key: value for key, value in config.to_dict().items() if key not in FEE_RATE_FIELDS},
+        "fees": fees.to_dict(),
+        "screener": screener.to_dict(),
+        "source_report_id": report_id,
+    }
+
+
+def make_backtest_preset(payload: dict) -> dict:
+    """把归一后的载荷组装成 storage 行 dict（id / schema_version / 时间戳）。"""
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise ValueError("配置名称不能为空")
+    now = utc_now()
+    return {
+        "id": str(uuid.uuid4()),
+        "name": name,
+        "config": payload.get("config") or {},
+        "fees": payload.get("fees") or {},
+        "screener": payload.get("screener") or {},
+        "source_report_id": payload.get("source_report_id"),
+        "schema_version": BACKTEST_PRESET_SCHEMA_VERSION,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+def next_updated_at(previous: str | None) -> str:
+    """更新预设时的 updated_at：至少比旧值新 1 秒（同秒内更新也要体现「变新」）。
+
+    列表按 updated_at DESC 排序、前端据此判断脏/新，时间戳相同会让顺序与提示
+    失去意义；所以这里做单调递增兜底（只影响展示字段，不影响业务语义）。
+    """
+    now = utc_now()
+    if not previous:
+        return now
+    try:
+        if datetime.fromisoformat(now) > datetime.fromisoformat(previous):
+            return now
+        bumped = datetime.fromisoformat(previous) + timedelta(seconds=1)
+        return bumped.isoformat(timespec="seconds")
+    except ValueError:
+        return now
 
 
 def trading_minutes_elapsed(timestamp: datetime) -> int:
@@ -160,7 +299,12 @@ def snapshot_execution_bar(
 
 
 class FunnelBacktestRequest(BaseModel):
-    """选股漏斗轮动回测请求；screener 为 ScreenerConfig 局部覆盖（未知键→400）。"""
+    """选股漏斗轮动回测请求；screener 为 ScreenerConfig 局部覆盖（未知键→400）。
+
+    同步端点 ``/api/backtests/funnel`` 只跑漏斗轮动，手工模式请走后台任务
+    ``/api/backtests/jobs``（mode="manual"）。这里保留 symbols/index_gate/
+    first_day_entry 与后台任务同名同义，避免两处请求模型漂移。
+    """
 
     name: str = "选股漏斗轮动回测"
     initial_cash: float = Field(default=4_000_000.0, gt=0)
@@ -169,6 +313,9 @@ class FunnelBacktestRequest(BaseModel):
     config: dict = Field(default_factory=dict)
     fees: dict | None = None
     screener: dict | None = None
+    symbols: list[str] = Field(default_factory=list, max_length=10)
+    index_gate: Literal["auto", "off"] = "auto"
+    first_day_entry: bool = True
 
 
 class BacktestAccountRequest(BaseModel):
@@ -177,6 +324,9 @@ class BacktestAccountRequest(BaseModel):
     每个账户独立初始资金与选股名次：``pick_index`` 是重筛后 eligible 列表（L0→L4 通过者，
     按 Chg20D 升序）里的第几个，1 即现行为（取第一名）；eligible 不足时引擎回退第一名，
     实际名次记录在报告各轮的 ``pick_rank``。
+
+    手工模式（``mode="manual"``）下 ``pick_index`` 变为手工标的池里的第几只
+    （``symbols[pick_index-1]``），上限由标的数量决定。
     """
 
     name: str = Field(default="账户", max_length=40)
@@ -185,13 +335,17 @@ class BacktestAccountRequest(BaseModel):
 
 
 class BacktestJobRequest(BaseModel):
-    """后台回测任务请求：仅支持漏斗轮动（单标的模式已随前端下线而移除）。
+    """后台回测任务请求：漏斗轮动（funnel）与手工选股（manual）两种模式。
 
+    - ``mode="funnel"``：每次清仓后跑 L0→L4 重筛换票；必须选板块，``symbols`` 必须为空。
+    - ``mode="manual"``：用户手工指定 1–10 只双创标的（按代码规范化+去重），策略/撮合/
+      费用等其余逻辑与漏斗模式完全一致；``index_gate`` 控制大盘门（auto/off），
+      ``first_day_entry`` 控制是否在回测起始日强制建首仓（该笔不过大盘门）。
     ``accounts`` 为空时用顶层 ``initial_cash`` 跑单账户（旧请求兼容）；
     非空时逐账户并行跑（最多 5 个），每账户一份独立报告 + 作业行留批次摘要。
     """
 
-    mode: Literal["funnel"] = "funnel"
+    mode: Literal["funnel", "manual"] = "funnel"
     name: str = "选股漏斗轮动回测"
     initial_cash: float = Field(default=4_000_000.0, gt=0)
     start_date: str | None = None
@@ -200,6 +354,9 @@ class BacktestJobRequest(BaseModel):
     fees: dict | None = None
     screener: dict | None = None
     accounts: list[BacktestAccountRequest] = Field(default_factory=list, max_length=5)
+    symbols: list[str] = Field(default_factory=list, max_length=10)
+    index_gate: Literal["auto", "off"] = "auto"
+    first_day_entry: bool = True
 
 
 class BacktestConfigDraftRequest(BaseModel):
@@ -207,11 +364,13 @@ class BacktestConfigDraftRequest(BaseModel):
 
     只做「表单记忆」，不驱动交易。``config`` 与回测请求同口径（前端已剥离费率字段），
     服务端用 ``resolve_config`` 做同样校验，避免把非法参数存进草稿、下次恢复时才炸。
+    ``mode="manual"`` 时 ``symbols`` 允许为空（表单还没填完），非空才校验代码格式；
+    ``preset_id`` 只记录「当前选中哪个配置预设」，不校验存在性（预设可能已被删）。
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["single", "funnel"] | None = None
+    mode: Literal["single", "funnel", "manual"] | None = None
     name: str | None = Field(default=None, max_length=120)
     initial_cash: float | None = Field(default=None, gt=0)
     start_date: str | None = None
@@ -223,6 +382,54 @@ class BacktestConfigDraftRequest(BaseModel):
     fees: dict[str, Any] | None = None
     screener: dict[str, Any] | None = None
     accounts: list[BacktestAccountRequest] | None = None
+    symbols: list[str] | None = None
+    index_gate: Literal["auto", "off"] | None = None
+    first_day_entry: bool | None = None
+    preset_id: str | None = Field(default=None, max_length=64)
+
+
+# -- 回测配置预设（具名保存「策略参数 + 费率 + 选股阈值」）请求模型 ----------
+
+
+class BacktestConfigPresetPayload(BaseModel):
+    """预设的配置部分：config 与回测请求同口径（费率键可混入，写入时剥离）。
+
+    ``fees`` 为界面口径「万分之」；``screener`` 为选股阈值（后端强制 veto=False）。
+    initial_cash / 日期 / 账户 / 实验名属于「一次实验」，不进预设。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    config: dict[str, Any] = Field(default_factory=dict)
+    fees: dict[str, Any] = Field(default_factory=dict)
+    screener: dict[str, Any] = Field(default_factory=dict)
+
+
+class BacktestConfigPresetCreate(BacktestConfigPresetPayload):
+    """POST /api/backtest/config-presets：新建预设。"""
+
+    name: str = Field(min_length=1, max_length=120)
+
+
+class BacktestConfigPresetUpdate(BacktestConfigPresetCreate):
+    """PUT /api/backtest/config-presets/{id}：整套覆盖（name + config + fees + screener）。"""
+
+
+class BacktestConfigPresetRename(BaseModel):
+    """PATCH /api/backtest/config-presets/{id}：仅改名。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+
+
+class BacktestConfigPresetFromReport(BaseModel):
+    """POST /api/backtest/config-presets/from-report：从已有回测报告的配置快照创建预设。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    report_id: str = Field(min_length=1, max_length=64)
+    name: str | None = Field(default=None, max_length=120)
 
 
 class PaperAccountRequest(BaseModel):
@@ -797,7 +1004,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.14.6",
+        version="3.15.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -839,27 +1046,45 @@ def create_app() -> FastAPI:
 
         ``params["accounts"]`` 为空 → 单账户（旧口径，job_id 即报告 id）；非空 → 逐账户各建
         一个引擎，一个作业并发跑 N 个账户，每账户一份独立报告，作业行留批次摘要。
+
+        ``mode="manual"``：手工标的池随作业参数透传给引擎（symbols/index_gate/
+        first_day_entry），并强制走线程路径 + 不建作业级选股/L1 缓存——手工模式
+        不选股，缓存无意义，且避免多进程下重复加载（T1 引擎侧同样跳过 L1 指标表）。
         """
         mode = params.get("mode", "funnel")
+        manual = mode == "manual"
         config = resolve_config(params.get("config") or {}, params.get("fees"))
         name = params.get("name") or "回测"
-        if mode != "funnel":
-            raise ValueError(f"不支持的回测模式: {mode}（单标的回测已下线，仅支持漏斗轮动）")
+        if mode not in {"funnel", "manual"}:
+            raise ValueError(f"不支持的回测模式: {mode}")
+        # 手工标的池（API 层已规范化/去重）；漏斗模式必须为 None，保持引擎旧分支。
+        symbols = [str(item) for item in (params.get("symbols") or [])] if manual else None
+        index_gate = params.get("index_gate") or "auto"
+        first_day_entry = bool(params.get("first_day_entry", True))
         screener = ScreenerConfig.from_dict({**(params.get("screener") or {}), "enable_fundamental_veto": False})
         service = screener_service()
         accounts = params.get("accounts") or [
             {"name": name, "initial_cash": params["initial_cash"], "pick_index": 1}
         ]
-        # 各账户统一注入作业级日期区间；多账户共享按日选股缓存（同交易日 L0→L4 只算一次）。
+        # 各账户统一注入作业级日期区间 + 手工模式三参数（进程级并行时子进程从 spec 取）；
+        # 多账户共享按日选股缓存（同交易日 L0→L4 只算一次，仅漏斗模式）。
         account_specs = [
-            {**account, "start_date": params.get("start_date"), "end_date": params.get("end_date")}
+            {
+                **account,
+                "start_date": params.get("start_date"),
+                "end_date": params.get("end_date"),
+                "symbols": symbols,
+                "index_gate": index_gate,
+                "first_day_entry": first_day_entry,
+            }
             for account in accounts
         ]
         # 进程级并行开关：默认关闭（服务器无资源，走线程路径）。仅当数据源为 quan
         # parquet 只读源时启用——UniverseStore 是 sqlite + WAL，多子进程同时初始化会
         # 在 Windows 上锁死（DDL 跨进程争锁），而 quan 主链路是 parquet 只读，无此问题。
+        # 手工模式强制 0（不选股，无 L1 大表收益，且标的池小，进程启动开销不划算）。
         process_specs: list[dict] = []
-        _process_workers = process_workers(len(account_specs))
+        _process_workers = 0 if manual else process_workers(len(account_specs))
         if _process_workers > 0 and getattr(service.store, "provider", "") == "quan_parquet":
             resume_slots = multi_states(resume_state)
             process_specs = [
@@ -867,6 +1092,9 @@ def create_app() -> FastAPI:
                     "data_dir": str(application.state.data_dir),
                     "config": config, "screener": screener,
                     "account": spec,
+                    "symbols": symbols,
+                    "index_gate": index_gate,
+                    "first_day_entry": first_day_entry,
                     "resume_slot": (
                         resume_slots[index]
                         if resume_slots and index < len(resume_slots) else None
@@ -886,13 +1114,17 @@ def create_app() -> FastAPI:
             # 线程路径：作业级共享按日选股缓存（同交易日 L0→L4 只算一次）与 L1 向量化
             # 指标表（同源同区间只构建/驻留一份，内存不随账户数放大；5 账户不 OOM）。
             # 槽的生命周期挂在本 builder 的闭包上，作业结束引擎释放即被 GC，不跨作业泄漏。
-            screen_cache = ScreenCache()
-            l1_cache_slot = L1MetricsCacheSlot()
+            # 手工模式不选股、不建 L1 指标表 → 显式传 None，避免白白建一份大缓存。
+            screen_cache = None if manual else ScreenCache()
+            l1_cache_slot = None if manual else L1MetricsCacheSlot()
             engines = [
                 build_funnel_engine(
                     service.store, application.state.market_service, screener, config,
                     spec, getattr(application.state, "quan_store", None), screen_cache,
                     l1_cache_slot,
+                    symbols=symbols,
+                    index_gate=index_gate,
+                    first_day_entry=first_day_entry,
                 )
                 for spec in account_specs
             ]
@@ -1900,7 +2132,12 @@ def create_app() -> FastAPI:
 
     @application.put("/api/backtest/config-draft")
     def save_backtest_config_draft(request: BacktestConfigDraftRequest):
-        """整份保存回测页表单草稿。参数校验与真正跑回测同口径（fail fast）。"""
+        """整份保存回测页表单草稿。参数校验与真正跑回测同口径（fail fast）。
+
+        手工模式（mode=manual）的 symbols 允许为空（表单还没填完），非空才逐码校验
+        格式；这里**不**校验日线存在性/是否双创——草稿只是「上次填写值」的记忆，
+        不能被当前数据状态阻断，真正的标的数据校验在提交回测时做。
+        """
         draft = request.model_dump(exclude_none=True)
         start_date, end_date = draft.get("start_date"), draft.get("end_date")
         if start_date and end_date and start_date > end_date:
@@ -1909,6 +2146,13 @@ def create_app() -> FastAPI:
         resolve_config(draft.get("config") or {}, draft.get("fees"))
         if draft.get("screener"):
             ScreenerConfig.from_dict({**draft["screener"], "enable_fundamental_veto": False})
+        for raw in draft.get("symbols") or []:
+            try:
+                normalize_symbol(str(raw))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"草稿标的代码不合法：{raw}（{exc}）",
+                ) from exc
         storage.set_setting(BACKTEST_DRAFT_SETTING_KEY, json.dumps(draft, ensure_ascii=False))
         storage.set_setting(BACKTEST_DRAFT_SETTING_KEY + "_at", utc_now())
         return backtest_draft_response()
@@ -1919,6 +2163,121 @@ def create_app() -> FastAPI:
         storage.delete_setting(BACKTEST_DRAFT_SETTING_KEY)
         storage.delete_setting(BACKTEST_DRAFT_SETTING_KEY + "_at")
         return backtest_draft_response()
+
+    # -- 回测配置预设：具名保存「策略参数 + 费率 + 选股阈值」 ------------------
+
+    def preset_or_404(preset_id: str) -> dict:
+        preset = storage.get_backtest_config_preset(preset_id)
+        if preset is None:
+            raise HTTPException(status_code=404, detail="回测配置预设不存在")
+        return preset
+
+    def create_preset(
+        name: str, config: dict, fees: dict | None, screener: dict | None,
+        source_report_id: str | None = None,
+    ) -> dict:
+        """写入前严格校验 → 上限/重名检查 → 落库 → 统一口径返回。"""
+        normalized = normalize_preset_payload(config, fees, screener)
+        if storage.count_backtest_config_presets() >= MAX_BACKTEST_CONFIG_PRESETS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"配置预设数量已达上限（{MAX_BACKTEST_CONFIG_PRESETS} 个），请先删除不用的预设。",
+            )
+        preset = make_backtest_preset({
+            **normalized, "name": name, "source_report_id": source_report_id,
+        })
+        try:
+            storage.save_backtest_config_preset(preset)
+        except BacktestPresetNameConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return normalized_preset_response(storage.get_backtest_config_preset(preset["id"]) or preset)
+
+    @application.get("/api/backtest/config-presets")
+    def list_backtest_config_presets():
+        """预设列表（最近更新的在前）：{items, total, max_presets}，不分页。"""
+        presets = [normalized_preset_response(item) for item in storage.list_backtest_config_presets()]
+        return {
+            "items": presets,
+            "total": len(presets),
+            "max_presets": MAX_BACKTEST_CONFIG_PRESETS,
+        }
+
+    @application.post("/api/backtest/config-presets", status_code=201)
+    def create_backtest_config_preset(request: BacktestConfigPresetCreate):
+        """新建预设：config 可混入费率键（写入时剥离），fees 单独存、screener 强制 veto=False。"""
+        return create_preset(
+            request.name, request.config, request.fees, request.screener,
+        )
+
+    @application.post("/api/backtest/config-presets/from-report", status_code=201)
+    def create_backtest_config_preset_from_report(request: BacktestConfigPresetFromReport):
+        """从已有回测报告的配置快照创建预设（资金/日期/账户等实验字段不进预设）。"""
+        report = storage.get_backtest(request.report_id)
+        if report is None:
+            raise HTTPException(status_code=404, detail="回测报告不存在")
+        name = (request.name or "").strip() or f"基于{request.report_id[:8]}"
+        payload = preset_payload_from_report(report, name, request.report_id)
+        try:
+            return create_preset(
+                payload["name"], payload["config"], payload["fees"],
+                payload["screener"], source_report_id=request.report_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/backtest/config-presets/{preset_id}")
+    def get_backtest_config_preset(preset_id: str):
+        return normalized_preset_response(preset_or_404(preset_id))
+
+    @application.put("/api/backtest/config-presets/{preset_id}")
+    def update_backtest_config_preset(preset_id: str, request: BacktestConfigPresetUpdate):
+        """整套覆盖（PUT）：name/config/fees/screener 全量替换，created_at 不变。"""
+        existing = preset_or_404(preset_id)
+        normalized = normalize_preset_payload(request.config, request.fees, request.screener)
+        updated = make_backtest_preset({
+            **normalized,
+            "name": request.name,
+            "source_report_id": existing.get("source_report_id"),
+        })
+        updated["id"] = preset_id
+        updated["created_at"] = existing["created_at"]
+        updated["updated_at"] = next_updated_at(existing.get("updated_at"))
+        try:
+            found = storage.update_backtest_config_preset(preset_id, updated)
+        except BacktestPresetNameConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not found:
+            raise HTTPException(status_code=404, detail="回测配置预设不存在")
+        return normalized_preset_response(
+            storage.get_backtest_config_preset(preset_id) or updated
+        )
+
+    @application.patch("/api/backtest/config-presets/{preset_id}")
+    def rename_backtest_config_preset(preset_id: str, request: BacktestConfigPresetRename):
+        """仅改名（PATCH）；重名 409，不存在 404。"""
+        existing = preset_or_404(preset_id)
+        name = request.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="配置名称不能为空")
+        try:
+            found = storage.rename_backtest_config_preset(preset_id, name)
+        except BacktestPresetNameConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not found:
+            raise HTTPException(status_code=404, detail="回测配置预设不存在")
+        # 改名后 updated_at 至少前进 1 秒，保持「最近更新的在前」与 dirty 判断可读。
+        bumped = next_updated_at(existing.get("updated_at"))
+        storage.update_backtest_config_preset(
+            preset_id, {**preset_or_404(preset_id), "updated_at": bumped},
+        )
+        return normalized_preset_response(storage.get_backtest_config_preset(preset_id))
+
+    @application.delete("/api/backtest/config-presets/{preset_id}")
+    def delete_backtest_config_preset(preset_id: str):
+        preset_or_404(preset_id)
+        if not storage.delete_backtest_config_preset(preset_id):
+            raise HTTPException(status_code=404, detail="回测配置预设不存在")
+        return {"deleted": True, "id": preset_id}
 
     @application.get("/api/fees")
     def get_fees():
@@ -2171,6 +2530,65 @@ def create_app() -> FastAPI:
             "datasets": saved, "account": save_paper(account),
         }
 
+    # -- 标的档案 / 搜索：手工选股回测的代码→名称/板块/数据可用性回显 ----------
+
+    @application.get("/api/symbols/{symbol}/profile")
+    def symbol_profile(
+        symbol: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        include_quote: bool = False,
+    ):
+        """单标的档案：代码规范化、名称/板块、日线/指数/5分钟覆盖与可回测性。
+
+        ``include_quote=true`` 时才联网取腾讯实时快照（默认 false，离线可用）。
+        档案组装逻辑在 ``app.symbols.build_symbol_profile``（T1 实现），这里只做
+        参数透传与异常→HTTP 码映射：非法代码/非双创 400，无任何本地记录 404。
+        延迟导入：模块由 T1 并行提供，避免 app 导入期硬依赖造成循环/时序问题。
+        """
+        from .symbols import build_symbol_profile  # noqa: PLC0415
+
+        try:
+            return build_symbol_profile(
+                screener_service().store, application.state.market_service, symbol,
+                start_date=start_date, end_date=end_date, include_quote=include_quote,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/symbols/search")
+    def search_symbols(
+        q: str = Query(..., min_length=1, max_length=40),
+        params: tuple[int, int] = Depends(page_params),
+    ):
+        """标的模糊搜索：6 位代码前缀 或 名称子串，服务端分页（page_size 上限 200）。
+
+        数据源是本地双创代码表（store.list_codes()），内存过滤后走统一 paginate 信封；
+        不做模糊拼音/跨市场搜索——手工回测只支持创业板/科创板。
+        """
+        keyword = q.strip()
+        if not keyword:
+            raise HTTPException(status_code=400, detail="请输入代码或名称关键字")
+        lowered = keyword.lower()
+        rows = screener_service().store.list_codes()
+        items: list[dict] = []
+        for row in rows:
+            code = str(row.code)
+            pure = code.split(".", 1)[-1]
+            if pure.startswith(keyword) or code.lower().startswith(lowered) \
+                    or lowered in str(row.name or "").lower():
+                items.append({
+                    "symbol": code,
+                    "code": pure,
+                    "name": row.name,
+                    "board": row.board,
+                    "exchange": code.split(".", 1)[0],
+                })
+        page, page_size = params
+        return paginate(items, page=page, page_size=page_size)
+
     @application.post("/api/datasets/demo")
     def demo_datasets():
         daily, intraday, index = save_demo_datasets(data_dir)
@@ -2203,7 +2621,16 @@ def create_app() -> FastAPI:
 
     @application.post("/api/backtests/funnel")
     def create_funnel_backtest(request: FunnelBacktestRequest):
-        """选股漏斗轮动回测：每次清仓后重跑 L0→L4 取当时第一名换票（不联网）。"""
+        """选股漏斗轮动回测：每次清仓后重跑 L0→L4 取当时第一名换票（不联网）。
+
+        同步端点只跑漏斗轮动；手工标的请走 ``POST /api/backtests/jobs``（mode=manual），
+        这里显式拒绝 symbols，避免前端把手工请求误投到同步端点后静默忽略标的。
+        """
+        if request.symbols:
+            raise HTTPException(
+                status_code=400,
+                detail="同步漏斗回测不支持手工指定标的；请使用后台任务模式 manual。",
+            )
         config = resolve_config(request.config, request.fees)
         screener = ScreenerConfig.from_dict({
             **(request.screener or {}), "enable_fundamental_veto": False,
@@ -2229,16 +2656,76 @@ def create_app() -> FastAPI:
 
     # -- 后台回测任务：进度可见 / 可停止 / 断点续传 ----------------------
 
+    def normalize_manual_symbols(raw_symbols: list[str] | None) -> list[str]:
+        """手工标的校验与规范化（供 /api/backtests/jobs 复用）。
+
+        逐码 normalize_symbol（格式错→ValueError→400）→ 标准代码 → 去重保序；
+        再校验本地代码表存在且属双创（手工回测只支持创业板/科创板）、有日线。
+        数据集层面无代码 → 400，不把「未知标的」放进作业参数。
+        """
+        raw = [str(item).strip() for item in (raw_symbols or []) if str(item).strip()]
+        if not raw:
+            raise HTTPException(status_code=400, detail="手工回测至少需要选择 1 只标的。")
+        symbols: list[str] = []
+        for item in raw:
+            standard = normalize_symbol(item).standard
+            if standard not in symbols:
+                symbols.append(standard)
+        if len(symbols) > 10:
+            raise HTTPException(status_code=400, detail="手工回测最多支持 10 只标的。")
+        store = screener_service().store
+        for standard in symbols:
+            row = store.get_code(standard)
+            board = getattr(row, "board", "") if row is not None else board_of(standard)
+            if row is None or board not in SUPPORTED_BOARDS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"手工回测仅支持创业板/科创板标的：{standard}（{board or '未知板块'}）",
+                )
+        # 逐只校验日线覆盖：只校验「合计 > 0」会放过「2 只里 1 只无数据」的情况，
+        # 引擎构造期才炸成 FAILED 作业；这里提前 400 并点名缺数据的标的。
+        missing = [code for code in symbols if store.count_codes_with_daily([code]) <= 0]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"标的 {', '.join(missing)} 在本地日线库中没有可用数据，无法回测。",
+            )
+        return symbols
+
     @application.post("/api/backtests/jobs", status_code=202)
     def create_backtest_job(request: BacktestJobRequest):
         """提交后台回测任务，立即返回 job_id；串行不排队，忙时返回 409。
 
+        两种模式共用一套作业/断点/报告链路：
+        - funnel：必须选板块，symbols 必须为空；
+        - manual：手工标的 1–10 只（规范化+去重+双创+有日线校验），不要求板块，
+          每账户 pick_index 不能超过标的数量（pick_index=第几只手工标的）。
         ``accounts`` 非空时逐账户并行跑（1–5 个），每账户一份独立报告；
         为空则按顶层 ``initial_cash`` 跑单账户（旧口径，job_id 即报告 id）。
         """
-        if not (request.screener or {}).get("boards"):
-            raise HTTPException(status_code=400, detail="漏斗轮动模式必须至少选择一个板块。")
         params = request.model_dump()
+        if request.mode == "manual":
+            symbols = normalize_manual_symbols(request.symbols)
+            for account in params.get("accounts") or []:
+                if int(account.get("pick_index") or 1) > len(symbols):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"账户「{account.get('name') or '账户'}」的选股名次 "
+                            f"{account.get('pick_index')} 超过手工标的数量 {len(symbols)}。"
+                        ),
+                    )
+            # 规范化后的标准代码回写 params：引擎/断点续传/报告都以这份为准。
+            params["symbols"] = symbols
+        else:
+            if request.symbols:
+                raise HTTPException(
+                    status_code=400,
+                    detail="漏斗轮动模式不支持手工指定标的（symbols 必须为空）。",
+                )
+            params["symbols"] = []
+            if not (request.screener or {}).get("boards"):
+                raise HTTPException(status_code=400, detail="漏斗轮动模式必须至少选择一个板块。")
         # 账户名留空的补默认（账户1…账户N），避免报告名出现空串
         params["accounts"] = [
             {**account, "name": account["name"].strip() or f"账户{index + 1}"}

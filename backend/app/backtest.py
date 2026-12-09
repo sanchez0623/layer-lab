@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import mean, stdev
-from typing import Any, Callable
+from typing import Any, Callable, Literal, Sequence
 
 from .beta_sleeve import entry_allowed, exit_reason, reentry_cooldown_ready, target_quantity
 from .broker import BrokerAccount, add_position_buy_cost, allocate_ledger_on_sell
@@ -18,11 +18,12 @@ from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, price, utc_n
 from .etf_data import cache_path as etf_cache_path
 from .etf_data import ensure_etf_bars
 from .l1_metrics import build_l1_metrics_cache, resolve_l1_cache_enabled
+from .market import normalize_symbol
 from .perf_timing import PerfTimingsCollector
 from .screener import ScreenerConfig, run_screener
-from .strategy import LayeredTStrategy
-from .trading_rules import rules_for
-from .universe import BOARD_INDEX, UniverseStore
+from .strategy import LayeredTStrategy, board_buy_quantity
+from .trading_rules import board_of, rules_for
+from .universe import BOARD_GEM, BOARD_INDEX, SUPPORTED_BOARDS, UniverseRow, UniverseStore
 
 
 # 跨基准一致性闸门：日线开盘价 vs 当日首个 5 分钟 bar 开盘价的相对偏差上限。
@@ -1107,9 +1108,30 @@ class FunnelRotationBacktest:
         screen_cache: "ScreenCache | None" = None,
         l1_metrics_slot: "L1MetricsCacheSlot | None" = None,
         l1_cache_concurrent_caches: int = 1,
+        *,
+        symbols: Sequence[str] | None = None,
+        index_gate: Literal["auto", "off"] = "auto",
+        first_day_entry: bool = True,
     ) -> None:
         self.store = store
         self.market = market
+        # -- 手工选股模式（symbols 非空即手工；None/空 = 原漏斗轮动行为） ------
+        # 手工模式候选来源 = 用户指定代码（已规范化），不跑 L0→L4；其余撮合/策略/
+        # 加仓/做T/止盈/ETF beta/费用/逆回购全部复用同一份引擎逻辑（架构原则 1）。
+        self.manual_symbols: list[str] = self._normalize_manual_symbols(symbols)
+        self.manual = bool(self.manual_symbols)
+        if index_gate not in ("auto", "off"):
+            raise ValueError(f"index_gate 只能是 auto/off，收到 {index_gate!r}")
+        # 大盘门策略：auto = 复刻 strategy.on_daily 的板块指数 20 日收益门；
+        # off = 完全关闭（首仓/清仓后重建仓都不看指数）。首日强制建仓永远不过门。
+        self.index_gate_policy = str(index_gate)
+        self.first_day_entry = bool(first_day_entry)
+        # ETF beta 腿的趋势信号指数（默认创业板指）：无论大盘门开关，都必须先载入
+        # 指数日线，否则 beta 腿会静默失效（见 _beta_index_history）。
+        self._beta_index_board = BOARD_GEM
+        # 手工模式首日强制建仓的当日成交校验标记（见 run()）。
+        self._manual_first_entry_check = False
+        self._manual_first_entry_target: str | None = None
         # 作业级按日选股共享缓存（多账户并行时传入，单账户/同步调用为 None = 原行为）。
         self.screen_cache = screen_cache
         # 作业级 L1 向量化指标表共享槽（多账户线程模式由 builder 注入；单账户/直接构造
@@ -1184,6 +1206,33 @@ class FunnelRotationBacktest:
             self._prepare_etf()
 
     # -- ETF beta 腿数据 --------------------------------------------------
+
+    @staticmethod
+    def _normalize_manual_symbols(symbols: Sequence[str] | None) -> list[str]:
+        """手工标的规范化：去空/去重保序 + 引擎侧校验（格式/交易所/双创）。
+
+        异常语义与 API 层一致：非法代码、北交所、非双创（主板/ETF/B 股）都在**引擎侧**
+        直接 ``raise ValueError``（中文原因），保证脚本/子进程直连引擎时也不会静默
+        跑到「无候选」而不是报错。
+        """
+        result: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols or []:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            info = normalize_symbol(text)
+            board = board_of(info.standard)
+            if board not in SUPPORTED_BOARDS:
+                raise ValueError(
+                    f"手工选股回测仅支持创业板/科创板标的：{info.standard} 属于"
+                    f"{board or '未知板块'}"
+                )
+            if info.standard in seen:
+                continue
+            seen.add(info.standard)
+            result.append(info.standard)
+        return result
 
     @staticmethod
     def _data_dir() -> Path:
@@ -1269,14 +1318,23 @@ class FunnelRotationBacktest:
     def _etf_bar_for(self, day: str) -> Bar | None:
         return self.etf_bars_by_date.get(day)
 
+    def _beta_index_bars(self) -> list[Bar]:
+        """ETF beta 腿趋势信号用的板块指数日线（默认创业板指，口径与 funnel 一致）。
+
+        ⚠️ 必须走独立方法、不能就地读 ``self.index_history["创业板"]``：手工模式在
+        ``index_gate="off"`` 时不再需要拉大盘门指数，但 beta 腿的趋势信号仍然需要
+        指数日线——直接读 index_history 会在 gate=off 时静默拿到空列表，ETF 腿永不
+        建仓（且没有任何报错）。_prepare_data 已保证该板块指数一定预载。
+        """
+        return self.index_history.get(self._beta_index_board) or []
+
     def _beta_index_history(self, day: str) -> list[Bar]:
         """ETF 对应的板块指数日线（截至 day 收盘，含当日）。创业板 ETF → 创业板指。
 
         用 ETF 跟踪指数做趋势信号，而不是用 ETF 自身价格算均线：指数不受 ETF
         折溢价/分红影响，信号更稳；成交与止损仍用 ETF 真实价格。
         """
-        bars = self.index_history.get("创业板") or []
-        return [bar for bar in bars if bar.date <= day]
+        return [bar for bar in self._beta_index_bars() if bar.date <= day]
 
     def _has_pending_beta(self, side: str) -> bool:
         return any(
@@ -1526,7 +1584,13 @@ class FunnelRotationBacktest:
         52 万根 Bar 会 OOM）。选股由 run_screener 自己按需 load；持仓标的与
         buy_hold 参照改为用时单标的 load（见 _bars_for / _load_bars）。这里只
         保留候选元数据、指数日线与 distinct 交易日时间线，均为轻量对象。
+
+        手工模式（``symbols`` 非空）走 ``_prepare_manual_data``：候选=用户指定代码，
+        不预载 DailyPanel、不构建 L1 向量化指标表（选股漏斗整段被跳过）。
         """
+        if self.manual:
+            self._prepare_manual_data()
+            return
         if self.store.latest_trade_date() is None:
             raise ValueError("universe 日线缓存为空，请先在选股页刷新数据")
         self.candidates = self.store.list_codes(self.screener_config.boards)
@@ -1645,6 +1709,133 @@ class FunnelRotationBacktest:
                     # 单账户 / 直接构造引擎（单测、脚本）：与原接线行为一致，各建各的。
                     self._l1_metrics = self._build_l1_metrics()
 
+    def _prepare_manual_data(self) -> None:
+        """手工选股模式的数据准备：固定候选池 + 单标的日线预载 + 板块指数 + 数据提示。
+
+        与漏斗模式的区别只有「候选从哪来」：
+        - 候选 = 用户指定的 ``symbols``（已规范化、双创校验过），不读 ``list_codes``；
+        - 不预载 DailyPanel、不构建 L1 向量化指标表（L0→L4 整段被跳过）；
+        - 交易日时间线仍是这些标的的 distinct 交易日 ∩ [start, end]（与漏斗同口径）；
+        - 指数日线仍要载入：大盘门（index_gate=auto）与 ETF beta 腿趋势信号都要用，
+          gate=off 时也载入（beta 腿不能因此静默失效）。
+        """
+        if self.store.latest_trade_date() is None:
+            raise ValueError("universe 日线缓存为空，请先在选股页刷新数据")
+        # -- 候选：固定手工标的（缺失代码表记录时用标准代码兜底，不阻断回测） ------
+        candidates: list[UniverseRow] = []
+        for code in self.manual_symbols:
+            row = self.store.get_code(code)
+            board = board_of(code)
+            if row is not None:
+                name = (row.name or "").strip() or code
+            else:
+                name = code
+            candidates.append(UniverseRow(code=code, board=board, name=name))
+        self.candidates = candidates
+        self.name_by_code = {row.code: row.name for row in self.candidates}
+        self.board_by_code = {row.code: row.board for row in self.candidates}
+        codes = [row.code for row in self.candidates]
+        # -- 交易日时间线：这批标的出现日线的 distinct 日期 ∩ [start, end] ----------
+        timeline = self.store.list_trade_dates(
+            codes, start=self.start_date.isoformat() if self.start_date else None,
+            end=self.end_date.isoformat() if self.end_date else None,
+        )
+        self.timeline = sorted(set(timeline))
+        if not self.timeline:
+            raise ValueError(
+                "所选手工标的在回测区间内没有日线数据，请检查代码与起止日期"
+            )
+        # 手工模式不做全池向量化：DailyPanel/L1 指标表都跳过（候选只有 1~10 只，
+        # 但 L1 表是按全池构建的，没必要构建）。
+        self._daily_panel = None
+        self._l1_metrics = None
+        self._turnover_cache = None
+        # -- 单标的日线预载（与 _load_bars 同窗口口径：回测起点前推缓冲，保证指标历史够）
+        self._manual_bars: dict[str, list[Bar]] = {}
+        for code in codes:
+            bars = self._load_bars(code)
+            if not bars:
+                raise ValueError(
+                    f"手工标的 {code} 在回测区间内没有日线数据，请检查代码与起止日期"
+                )
+            self._manual_bars[code] = bars
+        self.codes_with_daily = len(self._manual_bars)
+        self._manual_dates: dict[str, list[str]] = {
+            code: [bar.date for bar in bars] for code, bars in self._manual_bars.items()
+        }
+        self._manual_bar_by_date: dict[str, dict[str, Bar]] = {
+            code: {bar.date: bar for bar in bars} for code, bars in self._manual_bars.items()
+        }
+        self._held_code = None
+        self._held_bars = []
+        self._held_dates: list[str] = []
+        self._held_bar_by_date: dict[str, Bar] = {}
+        # -- 板块指数：候选涉及板块 + ETF beta 腿固定创业板块指 -------------------
+        index_start = (
+            datetime.fromisoformat(self.timeline[0]).date()
+            - timedelta(days=_INDEX_LOOKBACK_BUFFER_DAYS)
+        ).isoformat()
+        index_end = self.timeline[-1]
+        boards = sorted({self.board_by_code.get(code, "") for code in codes})
+        boards = [board for board in boards if board]
+        if self.etf_enabled and self._beta_index_board not in boards:
+            boards.append(self._beta_index_board)
+        self.index_history: dict[str, list[Bar]] = {}
+        with self.perf.record("prepare_index_history"):
+            for board in boards:
+                index_code = BOARD_INDEX.get(board)
+                if not index_code:
+                    continue
+                self.index_history[board] = self.store.load_index(
+                    index_code, max_rows=4000, start=index_start, end=index_end,
+                )
+        self._index_dates: dict[str, list[str]] = {
+            board: [item.date for item in bars]
+            for board, bars in self.index_history.items()
+        }
+        # -- 三基准「买入持有」指数（与漏斗同口径；缺失时占位 0.0，不抛错） --------
+        self._benchmark_bars: dict[str, list[Bar]] = {}
+        for code in _BENCHMARK_INDEX_CODES:
+            self._benchmark_bars[code] = self._load_index_series(code, index_start, index_end)
+        # -- 数据覆盖提示（只加文案，不改行为） ---------------------------------
+        self._warn_manual_data_coverage()
+
+    def _warn_manual_data_coverage(self) -> None:
+        """手工模式数据覆盖提示：无换手率 / 指数滞后 / 指数不足 21 根。
+
+        「只加文案不改行为」：这些数据缺陷本身已由各消费方优雅降级（做 T 准入自然
+        不通过、大盘门按既有口径保守关门），这里只是把「为什么没做 T / 为什么没建仓」
+        显式写进报告，避免用户以为策略失效。
+        """
+        missing_turnover = [
+            code for code in self.manual_symbols
+            if not (self.store.turnover_summary(code) or {}).get("last_date")
+        ]
+        if missing_turnover:
+            self.warnings.append(
+                f"手工标的无日线换手率数据（{len(missing_turnover)}/{len(self.manual_symbols)} 只）："
+                "做 T 准入的换手条件无法满足，T 交易不会触发"
+            )
+        last_day = self.timeline[-1]
+        for board, bars in self.index_history.items():
+            index_code = BOARD_INDEX.get(board) or ""
+            if not bars:
+                self.warnings.append(
+                    f"板块指数 {index_code}（{board}）无日线数据：大盘门降级为开门"
+                    + ("；ETF beta 腿趋势信号同样无数据" if self.etf_enabled else "")
+                )
+                continue
+            if bars[-1].date < last_day:
+                self.warnings.append(
+                    f"板块指数 {index_code}（{board}）日线仅到 {bars[-1].date}"
+                    f"（回测末日 {last_day}）：大盘门沿用截至该日的指数数据"
+                )
+            if len(bars) < 21:
+                self.warnings.append(
+                    f"板块指数 {index_code}（{board}）可用日线不足 21 根（当前 {len(bars)} 根）："
+                    "大盘门按保守关门处理"
+                )
+
     def _load_index_series(self, code: str, index_start: str, index_end: str) -> list[Bar]:
         """加载指定指数日线：优先 store（universe.db / quan parquet），空时回退 market。
 
@@ -1679,6 +1870,10 @@ class FunnelRotationBacktest:
         这里从 turnover_daily.parquet（BaoStock 日线 turn，见 gen_turnover_parquet.py）
         按日期填充——与模拟盘实时快照换手同口径（架构原则 1）。
         """
+        # 手工模式的数据准备阶段已按同一窗口预载过日线，直接复用（避免同一只标的重读）。
+        manual_bars = getattr(self, "_manual_bars", None)
+        if manual_bars and code in manual_bars:
+            return manual_bars[code]
         with self.perf.record("load_bars", detail={"code": code}):
             start = end = None
             if self.timeline:
@@ -1961,8 +2156,157 @@ class FunnelRotationBacktest:
 
     # -- 选股 ------------------------------------------------------------
 
+    def _manual_gate_for_board(
+        self, board: str, as_of: str,
+    ) -> tuple[bool, str | None, dict[str, Any]]:
+        """手工模式复刻 strategy.on_daily 的大盘门判定（单一真相源：同一口径）。
+
+        与 ``LayeredTStrategy.on_daily`` 首仓判定逐字对齐：
+        - 指数历史为空 → 开门（降级，不阻断建仓）；
+        - 非空但不足 21 根 → 关门（保守）；
+        - ≥21 根 → 20 日收益 ``last / [-21] - 1 < 0`` 才开门。
+
+        ``index_gate="off"`` 时不看指数直接开门（但 ret20 仍算出来供报告展示）。
+        返回 ``(gate_open, wait_reason, gate_detail)``。
+        """
+        index_code = BOARD_INDEX.get(board) or ""
+        bars = self.index_history.get(board) or []
+        dates = self._index_dates.get(board) or []
+        upto = bars[: bisect_right(dates, as_of)]
+        ret20: float | None = None
+        if upto:
+            if len(upto) >= 21 and upto[-21].close > 0:
+                ret20 = upto[-1].close / upto[-21].close - 1
+            elif len(upto) >= 21:
+                ret20 = None
+        policy_off = self.index_gate_policy == "off"
+        if policy_off:
+            return True, None, {"ret20": ret20, "open": True, "bypass": False, "policy": "off"}
+        if not upto:
+            return True, None, {"ret20": None, "open": True, "bypass": False}
+        if len(upto) < 21:
+            reason = (
+                f"板块指数 {index_code}（{board}）日线不足 21 根（当前 {len(upto)} 根），"
+                "大盘门保守关门"
+            )
+            return False, reason, {"ret20": None, "open": False, "bypass": False}
+        if ret20 is not None and ret20 < 0:
+            return True, None, {"ret20": ret20, "open": True, "bypass": False}
+        reason = (
+            f"板块指数 {index_code}（{board}）20 日收益 "
+            f"{ret20 * 100:.2f}% ≥ 0，大盘门关闭" if ret20 is not None
+            else f"板块指数 {index_code}（{board}）20 日收益无法计算，大盘门关闭"
+        )
+        return False, reason, {"ret20": ret20, "open": False, "bypass": False}
+
+    def _manual_chg20d_asof(self, code: str, as_of: str) -> float | None:
+        """手工标的截至 as_of 的 20 日收益（用预载日线，不足 21 根返回 None）。"""
+        bars = self._manual_bars.get(code) or []
+        dates = self._manual_dates.get(code) or []
+        index = bisect_right(dates, as_of) - 1
+        if index < 20:
+            return None
+        base = bars[index - 20].close
+        if base <= 0:
+            return None
+        return bars[index].close / base - 1
+
+    def _manual_candidate_snapshot(
+        self, codes: list[str], as_of: str,
+    ) -> list[dict[str, Any]]:
+        """轨迹里的候选快照：手工标的不跑 L1-L4，字段与漏斗候选保持同构（前端兼容）。"""
+        return [
+            {
+                "code": code,
+                "name": self.name_by_code.get(code, ""),
+                "board": self.board_by_code.get(code, ""),
+                "chg20d": self._manual_chg20d_asof(code, as_of),
+                "score": None,
+                "deep_checked": False,
+            }
+            for code in codes
+        ]
+
+    def _screen_manual(self, as_of: str) -> dict[str, Any]:
+        """手工模式「选股」：不跑 L0→L4，只做大盘门放行判定 + 取第 pick_index 只标的。
+
+        返回键与 ``_screen`` 完全一致（``as_of/gate_open/gate/funnel/first_*/
+        candidates/pick_index/pick_rank/screen_warnings``），额外 ``mode`` /
+        ``wait_reason``：前者供轨迹标注来源，后者供 run() 的 WAIT 事件说明原因。
+        """
+        as_of_text = str(as_of)[:10]
+        boards = sorted({
+            self.board_by_code.get(code, "") for code in self.manual_symbols
+            if self.board_by_code.get(code, "")
+        })
+        gate_boards: dict[str, dict[str, Any]] = {}
+        gate_reasons: list[str] = []
+        for board in boards:
+            gate_open, reason, detail = self._manual_gate_for_board(board, as_of_text)
+            gate_boards[board] = detail
+            if not gate_open and reason:
+                gate_reasons.append(reason)
+        gate_is_open = any(entry.get("open") for entry in gate_boards.values()) if gate_boards else True
+        # eligible = 大盘门放行的板块里的手工标的（保持用户输入顺序）；pick_index 在
+        # eligible 内取名次，不足回退第 1 只（与漏斗的 pick_rank 语义一致）。
+        eligible = [
+            code for code in self.manual_symbols
+            if (gate_boards.get(self.board_by_code.get(code, "")) or {}).get("open", False)
+        ]
+        picked_rank: int | None = None
+        if eligible:
+            picked_rank = self.pick_index if len(eligible) >= self.pick_index else 1
+        first_code = eligible[picked_rank - 1] if picked_rank else ""
+        first_chg20d = self._manual_chg20d_asof(first_code, as_of_text) if first_code else None
+        wait_reason: str | None = None
+        if not eligible:
+            wait_reason = (
+                "大盘门关闭：" + "；".join(gate_reasons)
+                if gate_reasons else "大盘门关闭，手工标的暂不建仓"
+            )
+        funnel = {
+            "universe": len(self.manual_symbols),
+            "after_l0": len(eligible),
+            "after_l1": len(eligible),
+            "after_l2": len(eligible),
+            "after_l3": len(eligible),
+            "eligible": len(eligible),
+            "deep_checked": 0,
+            "manual": True,
+        }
+        candidates = self._manual_candidate_snapshot(
+            eligible[: max(3, picked_rank or 0)], as_of_text,
+        )
+        snapshot: dict[str, Any] = {
+            "as_of": as_of_text,
+            "gate_open": bool(gate_is_open),
+            "gate": {"open": bool(gate_is_open), "boards": gate_boards},
+            "funnel": funnel,
+            "first_code": first_code,
+            "first_name": self.name_by_code.get(first_code, "") if first_code else "",
+            "first_chg20d": first_chg20d,
+            "pick_index": self.pick_index,
+            "pick_rank": picked_rank,
+            "candidates": candidates,
+            "screen_warnings": list(gate_reasons),
+            "mode": "manual_symbols",
+            "wait_reason": wait_reason,
+        }
+        self.events.append({
+            "date": as_of_text, "type": "SCREEN", "as_of": as_of_text,
+            "mode": "manual_symbols",
+            "gate_open": snapshot["gate_open"], "first_code": snapshot["first_code"],
+            "first_name": snapshot["first_name"], "funnel": dict(funnel),
+            "eligible_count": len(eligible),
+            "pick_index": self.pick_index, "pick_rank": picked_rank,
+            "screen_warnings": list(gate_reasons),
+        })
+        return snapshot
+
     def _screen(self, as_of: str) -> dict[str, Any]:
         """在 as_of 时点跑一次 L0→L4（不联网），返回轻量快照。"""
+        if self.manual:
+            return self._screen_manual(as_of)
         # 选股名次：eligible 是 L0→L4 通过者按 (Chg20D, code) 升序的列表，
         # 取第 pick_index 名；eligible 不足该名次时回退第一名（记录实际名次 pick_rank）。
         def _compute() -> Any:
@@ -2045,10 +2389,12 @@ class FunnelRotationBacktest:
 
     def run(self, resume_state: dict[str, Any] | None = None) -> dict[str, Any]:
         has_quan = self.quan is not None
+        # 口径声明按模式命名：手工回测复用同一引擎，不能沿用「漏斗轮动回测」文案。
+        mode_prefix = "手工回测" if self.manual else "漏斗轮动回测"
         if has_quan:
-            self.warnings.append("漏斗轮动回测启用5分钟做T：持仓期逐根处理5分钟bar，准入换手/盘口用日线turn+代理盘口")
+            self.warnings.append(f"{mode_prefix}启用5分钟做T：持仓期逐根处理5分钟bar，准入换手/盘口用日线turn+代理盘口")
         else:
-            self.warnings.append("漏斗轮动回测为日线口径（无5分钟数据源），T交易与tick级风控降级")
+            self.warnings.append(f"{mode_prefix}为日线口径（无5分钟数据源），T交易与tick级风控降级")
         self.warnings.append("财务深筛已强制关闭（enable_fundamental_veto=False）：避免联网财务与未来数据")
         # 断点续传：还原引擎可变状态 + 已跑完的进度边界，跳到 cursor 之后继续。
         resume_state = resume_state or {}
@@ -2106,6 +2452,12 @@ class FunnelRotationBacktest:
                     beta_fills = self.account.process_bar(etf_bar, modes={"NEXT_OPEN"})
                     self._handle_beta_fills(beta_fills, etf_bar)
                     self.account.mark(self.etf_symbol, etf_bar.close)
+            # 手工模式首日强制建仓：起始日提交首仓委托，随后本日 process_bar(NEXT_OPEN)
+            # 以起始日开盘价成交（该笔不过大盘门）。必须在 ETF 隔夜撮合之后、持仓分支之前。
+            if self.manual and self.first_day_entry and current_symbol is None:
+                forced = self._manual_first_entry(date_str, intraday_by_date)
+                if forced is not None:
+                    current_symbol = forced
             self._current_symbol = current_symbol
             submitted_signal = False
             if self._round_just_closed:
@@ -2165,7 +2517,13 @@ class FunnelRotationBacktest:
                     # 因 Bar.date 即 timestamp.date().isoformat() 的缓存值）。
                     index_dates = self._index_dates.get(board, [])
                     index_bars = self.index_history.get(board, [])
-                    index_history = index_bars[: bisect_right(index_dates, date_str)]
+                    # 手工模式 index_gate=off：策略大盘门完全关闭 → 传空指数历史给
+                    # strategy（on_daily 的「无指数数据即开门」分支），日线与 5 分钟
+                    # 两条路径同口径。ETF beta 腿走 _beta_index_bars，不受此影响。
+                    if self.manual and self.index_gate_policy == "off":
+                        index_history: list[Bar] = []
+                    else:
+                        index_history = index_bars[: bisect_right(index_dates, date_str)]
                     # 5 分钟做 T：逐根喂 on_intraday（信号下一 5 分钟 bar 开盘撮合）。
                     if m5_today:
                         # 做 T 准入的振幅/换手：用「当日至今累计」而非当日全天值，避免未来函数。
@@ -2236,6 +2594,21 @@ class FunnelRotationBacktest:
                         if entry["symbol"] == current_symbol and entry["round"] is None:
                             entry["round"] = round_id
                             break
+            # 手工首日强制建仓的成交校验：委托已提交但开盘价涨跌停/跨基准异常等导致
+            # 未成交时，写一条 warning（随后回落正常建仓流程，逐日重试）。
+            if self._manual_first_entry_check:
+                self._manual_first_entry_check = False
+                target = self._manual_first_entry_target or ""
+                filled = any(
+                    trade.side == "BUY" and trade.purpose == "PERMANENT"
+                    and trade.symbol == target and str(trade.timestamp)[:10] == date_str
+                    for trade in self.account.trades
+                )
+                if not filled:
+                    self.warnings.append(
+                        f"手工首日建仓：{date_str} {target} 开盘价触及涨跌停/跨基准异常/"
+                        "成交量不足，首仓未成交，已回落正常建仓流程"
+                    )
             # 清仓后（无持仓）重新选股；与 rotation v2「清仓后重新选股」一致
             # 个股空仓（不含 ETF beta 腿）：ETF 持有期间仍要每天跑筛选，选到个股后换仓。
             flat = not self.account.has_stock_position
@@ -2311,9 +2684,12 @@ class FunnelRotationBacktest:
                         "reason": "个股空仓、ETF beta 腿持有（不算空仓）",
                     })
                 else:
+                    wait_reason = snapshot.get("wait_reason") or (
+                        "L0 大盘门关闭" if not snapshot["gate_open"]
+                        else "L0–L4 后无候选，空仓等待"
+                    )
                     self.events.append({
-                        "date": date_str, "type": "WAIT",
-                        "reason": "L0 大盘门关闭" if not snapshot["gate_open"] else "L0–L4 后无候选，空仓等待",
+                        "date": date_str, "type": "WAIT", "reason": wait_reason,
                     })
             # ETF beta 腿收盘决策：指数趋势向上→持有/建仓；互斥模式下选到个股→卖 ETF 换股，
             # 并存模式（etf_beta_coexist）下 ETF 与个股同存，只按可用现金封顶建仓额度。
@@ -2379,6 +2755,102 @@ class FunnelRotationBacktest:
                 ))
 
         return self._finalize(equity_curve, used_dates, status="COMPLETED")
+
+    def _manual_first_entry(
+        self, date_str: str, intraday_by_date: dict[str, list[Bar]],
+    ) -> str | None:
+        """手工模式首日强制建仓：起始日收盘后提交首仓委托（该笔不过大盘门）。
+
+        时序：本日 ``account.new_day`` + ETF 隔夜撮合之后调用；提交的 NEXT_OPEN 市价单
+        随后由本日持仓分支的 ``process_bar(bar, NEXT_OPEN)`` 以起始日开盘价成交
+        （broker 的 NEXT_OPEN 不校验委托时间戳，只按 bar 撮合）。
+
+        幂等：检查 ``events`` 里是否已有 ``MANUAL_FIRST_ENTRY``（断点续传时事件随
+        engine_state 恢复），保证续跑不会重复建首仓。只在「回测时间线第一个交易日」
+        尝试一次；首日无 bar（停牌/未上市）则写 warning 并回落正常选股流程。
+
+        返回今日持仓标的（成功提交 = 目标代码；跳过 = None）。
+        """
+        if not self.manual or not self.first_day_entry:
+            return None
+        if not self.timeline or date_str != self.timeline[0]:
+            return None
+        if any(event.get("type") == "MANUAL_FIRST_ENTRY" for event in self.events):
+            return None
+        # 首仓目标 = 手工标的名次（pick_index 语义与后续重选一致，不足回退第 1 只）。
+        pick_rank = self.pick_index if len(self.manual_symbols) >= self.pick_index else 1
+        target = self.manual_symbols[pick_rank - 1]
+        bar = (self._manual_bar_by_date.get(target) or {}).get(date_str)
+        if bar is None:
+            self.warnings.append(
+                f"手工首日建仓：{date_str} {target} 无日线（停牌/未上市？），"
+                "跳过强制建仓，回落正常选股流程"
+            )
+            return None
+        board = self.board_by_code.get(target, "")
+        gate_open, _, gate_detail = self._manual_gate_for_board(board, date_str)
+        chg20d = self._manual_chg20d_asof(target, date_str)
+        snapshot: dict[str, Any] = {
+            "as_of": date_str,
+            "gate_open": True,
+            "gate": {
+                "open": True,
+                "boards": {board: {**gate_detail, "bypass": True}},
+            },
+            "funnel": {
+                "universe": len(self.manual_symbols), "after_l0": len(self.manual_symbols),
+                "after_l1": len(self.manual_symbols), "after_l2": len(self.manual_symbols),
+                "after_l3": len(self.manual_symbols), "eligible": len(self.manual_symbols),
+                "deep_checked": 0, "manual": True,
+            },
+            "first_code": target,
+            "first_name": self.name_by_code.get(target, ""),
+            "first_chg20d": chg20d,
+            "pick_index": self.pick_index,
+            "pick_rank": pick_rank,
+            "candidates": self._manual_candidate_snapshot([target], date_str),
+            "screen_warnings": [],
+            "mode": "manual_symbols",
+            "wait_reason": None,
+            "first_day_entry": True,
+        }
+        self._screen_by_symbol[target] = snapshot
+        self._chg20d_at_select[target] = chg20d
+        self._trail.append({
+            "round": None, "symbol": target, "name": self.name_by_code.get(target, ""),
+            "board": board, "select_date": date_str, "entry_date": None,
+            "exit_date": None, "pnl": None, "chg20d_at_select": chg20d,
+            "gate_open": True, "status": "OPEN",
+            "pick_index": self.pick_index, "pick_rank": pick_rank,
+            "screen_warnings": [], "funnel": snapshot["funnel"],
+            "gate": snapshot["gate"], "candidates": snapshot["candidates"],
+            "first_day_entry": True,
+        })
+        self.events.append({
+            "date": date_str, "type": "MANUAL_FIRST_ENTRY", "symbol": target,
+            # price_mode="open"：成交口径 = 起始日开盘价（NEXT_OPEN 市价单按 bar.open 成交）。
+            "price_mode": "open", "gate_bypassed": True,
+            "gate_open": bool(gate_open),
+            "note": "回测起始日开盘价建首仓（该笔不过大盘门）",
+        })
+        amount = self.strategy._installment_amount(self.account, 0)
+        # 数量按「起始日开盘价」定量：成交价也是开盘价。若沿用 _buy_request 的
+        # bar.close 定量（策略日线口径），等于用当日收盘价（未来信息）决定仓位规模，
+        # 属回测前视偏差；这里显式用 open 定量。
+        quantity = board_buy_quantity(target, amount, bar.open)
+        self._submit(
+            [OrderRequest(
+                symbol=target, side="BUY", quantity=max(0, quantity),
+                execution_mode="NEXT_OPEN", reason="回测起始日建首仓（手工）",
+            )],
+            bar.timestamp,
+        )
+        # 成交校验标记：本日持仓分支撮合后检查是否真的成交（涨跌停/数据异常会失败）。
+        self._manual_first_entry_check = True
+        self._manual_first_entry_target = target
+        # 首日建仓同样要载入 5 分钟序列，否则建仓当日做 T 无法逐根处理。
+        intraday_by_date.update(self._intraday_by_date(target))
+        return target
 
     def _collect_perf_timings(self) -> dict[str, Any]:
         """报告用耗时聚合：本段 collector + 续传前各段已落检查点的累计聚合。
@@ -2450,6 +2922,125 @@ class FunnelRotationBacktest:
         if summary not in self.warnings:
             self.warnings.insert(0, summary)
 
+    # -- 报告 data_info 新字段（手工模式的「数据血缘」） --------------------
+
+    def _first_entry_info(self) -> dict[str, Any]:
+        """首日强制建仓的最终结果（有事件即 forced=True；无则全 None/false）。
+
+        ``forced`` 表示「发起过强制首仓」，``filled`` 才表示「真的成交了」：
+        起始日开盘涨跌停 / 跨基准拒单 / 资金不足等会导致 forced=True 但 filled=False，
+        run() 另外写一条「首仓未成交」warning。成交反推自 ``account.trades``，而账户
+        状态随断点续传恢复，所以续跑后的报告同样准确。
+        """
+        event = next(
+            (item for item in self.events if item.get("type") == "MANUAL_FIRST_ENTRY"),
+            None,
+        )
+        filled = False
+        fill_date: str | None = None
+        fill_price: float | None = None
+        if event is not None:
+            for trade in self.account.trades:
+                if (
+                    trade.side == "BUY" and trade.purpose == "PERMANENT"
+                    and trade.symbol == event.get("symbol")
+                    and str(trade.timestamp)[:10] == str(event.get("date"))[:10]
+                ):
+                    filled = True
+                    fill_date = str(trade.timestamp)[:10]
+                    fill_price = price(trade.price)
+                    break
+        return {
+            "forced": event is not None,
+            "filled": filled,
+            "symbol": event.get("symbol") if event else None,
+            "date": event.get("date") if event else None,
+            "price_mode": event.get("price_mode") if event else None,
+            "fill_date": fill_date,
+            "fill_price": fill_price,
+            "gate_bypassed": bool(event.get("gate_bypassed")) if event else False,
+        }
+
+    def _index_gate_info(self) -> dict[str, Any]:
+        """大盘门策略与各板块指数覆盖（data_info.index_gate）。"""
+        boards = self.boards_in_scope()
+        index_codes: dict[str, str] = {}
+        index_last_dates: dict[str, str | None] = {}
+        for board in boards:
+            index_code = BOARD_INDEX.get(board)
+            if index_code:
+                index_codes[board] = index_code
+            bars = self.index_history.get(board) or []
+            index_last_dates[board] = bars[-1].date if bars else None
+        return {
+            "policy": self.index_gate_policy,
+            "enabled": self.index_gate_policy != "off",
+            "index_codes": index_codes,
+            "index_last_dates": index_last_dates,
+            "source": "board_index",
+        }
+
+    def boards_in_scope(self) -> list[str]:
+        """本报告涉及的板块：手工模式=候选标的的板块；漏斗模式=选股配置板块。"""
+        if self.manual:
+            return sorted({board for board in self.board_by_code.values() if board})
+        return list(self.screener_config.boards)
+
+    def _data_coverage_info(self) -> dict[str, Any]:
+        """换手率 / 指数数据覆盖（data_info.data_coverage）。
+
+        手工模式按候选逐只查 turnover 摘要；漏斗模式候选可能上千只，只按数据源
+        是否具备换手 parquet 判断（避免 2000 次聚合查询拖慢收尾）。
+        """
+        index_last_dates = {
+            board: (bars[-1].date if bars else None)
+            for board, bars in self.index_history.items()
+        }
+        has_turnover = False
+        turnover_last_date: str | None = None
+        if self.manual:
+            for code in self.manual_symbols:
+                summary = self.store.turnover_summary(code) or {}
+                last = str(summary.get("last_date") or "")[:10]
+                if last:
+                    has_turnover = True
+                    turnover_last_date = max(turnover_last_date or "", last)
+        elif getattr(self.store, "provider", "") == "quan_parquet":
+            turn_path = getattr(self.store, "turnover_path", None)
+            has_turnover = bool(turn_path and Path(turn_path).exists())
+        else:
+            # UniverseStore（baostock 旧链路）的日线自带 turnover 列。
+            has_turnover = True
+        return {
+            "has_turnover": has_turnover,
+            "turnover_last_date": turnover_last_date,
+            "index_last_dates": index_last_dates,
+        }
+
+    def _selection_info(self) -> dict[str, Any]:
+        """候选来源 / 名次策略（data_info.selection）。"""
+        if self.manual:
+            return {
+                "policy": "manual_symbols",
+                "screener": "skipped",
+                "pick_index": self.pick_index,
+                "pick_rank_rule": "第 pick_index 只手工标的（不足时回退第 1 只）",
+            }
+        return {
+            "policy": "funnel_rotation",
+            "screener": "L0-L4",
+            "pick_index": self.pick_index,
+            "pick_rank_rule": "eligible 按 Chg20D 升序取第 pick_index 名（不足回退第 1 名）",
+        }
+
+    def _reentry_policy_text(self) -> str:
+        """清仓后重建仓的规则文案（data_info.reentry_policy）。"""
+        if not self.manual:
+            return "清仓后次日收盘重跑 L0–L4 选股，选中标的次一交易日开盘建仓"
+        if self.index_gate_policy == "off":
+            return "清仓后次日收盘直接重建首仓（大盘门关闭，不校验板块指数）"
+        return "清仓后次日收盘先校验板块指数大盘门，放行才重建首仓（首日强制建仓除外）"
+
     def _finalize(self, equity_curve: list[dict[str, Any]], used_dates: list[str],
                   status: str) -> dict[str, Any]:
         """收尾并生成报告。CANCELLED 保留未闭合轮次为 OPEN、不强行结束，用于断点续传。"""
@@ -2493,15 +3084,19 @@ class FunnelRotationBacktest:
             if bars:
                 reference_symbol = reference
                 buy_hold_return = bars[-1].close / bars[0].close - 1
-        elif self.rounds:
-            # 首轮标的日线缺失（罕见）：回退到其所属板块指数全程，仍给出可复核参照。
-            board = self.board_by_code.get(self.rounds[0]["symbol"], "")
+        elif self.rounds or (self.manual and self.manual_symbols):
+            # 首轮标的日线缺失（罕见）/ 手工模式从未建仓：回退到其所属板块指数全程，
+            # 仍给出可复核参照（板块→指数映射沿用 BOARD_INDEX）。
+            source_symbol = (
+                self.rounds[0]["symbol"] if self.rounds else self.manual_symbols[0]
+            )
+            board = self.board_by_code.get(source_symbol, "")
             index_bars = [
                 item for item in self.index_history.get(board, [])
                 if self.timeline[0] <= item.date <= self.timeline[-1]
             ]
             if len(index_bars) >= 2 and index_bars[0].close > 0:
-                reference_symbol = self.index_history and BOARD_INDEX.get(board)
+                reference_symbol = BOARD_INDEX.get(board)
                 buy_hold_return = index_bars[-1].close / index_bars[0].close - 1
         # 业绩指标计算单独计时（finalize_metrics），含 buy_hold 基准重算。
         with self.perf.record("finalize_metrics"):
@@ -2519,6 +3114,15 @@ class FunnelRotationBacktest:
         beta = self._beta_summary()
         # 数据异常汇总：有跨基准异常时在 warnings 顶部加一条总提示（去重）。
         self._summarize_data_anomalies()
+        # 手工模式 0 轮次（有过选股/首日尝试）：说明是「大盘门未放行首仓」而不是
+        # 策略无声失效，给出可操作的重跑提示。
+        if self.manual and not self.rounds and self._trail:
+            no_round_note = (
+                "手工回测未产生任何轮次：大盘门未放行首仓（可把大盘门切到"
+                "「关闭」或检查标的行情后重跑对照）；首日强制建仓若未成交也会在此列明原因"
+            )
+            if no_round_note not in self.warnings:
+                self.warnings.append(no_round_note)
         if beta["enabled"]:
             metrics["beta_pnl"] = beta["pnl"]
             metrics["beta_trade_count"] = beta["trade_count"]
@@ -2527,13 +3131,27 @@ class FunnelRotationBacktest:
             metrics["beta_win_rate"] = beta.get("win_rate")
             metrics["beta_sell_rounds"] = beta.get("sell_count")
             metrics["beta_sell_wins"] = beta.get("sell_wins")
+        # 手工模式：候选来源/大盘门策略/首日建仓/数据覆盖等「数据血缘」字段。
+        manual_mode = self.manual
         data_info = {
-            "mode": "funnel_rotation", "boards": list(self.screener_config.boards),
+            "mode": "manual_symbols" if manual_mode else "funnel_rotation",
+            "boards": self.boards_in_scope(),
+            "symbols": list(self.manual_symbols) if manual_mode else [],
+            "selection": self._selection_info(),
+            "first_entry": self._first_entry_info(),
+            "index_gate": self._index_gate_info(),
+            "data_coverage": self._data_coverage_info(),
+            "reentry_policy": self._reentry_policy_text(),
             "universe_codes": len(self.candidates), "codes_with_daily": self.codes_with_daily,
             "daily_timeframe": "daily", "intraday_rows": 0, "index_rows": sum(
                 len(item) for item in self.index_history.values()
             ),
-            "execution": "T日收盘选股/T+1开盘建仓；T日收盘信号/T+1开盘；无未来价",
+            "execution": (
+                "T日收盘选股/T+1开盘建仓；手工模式起始日开盘价强制建首仓（不过大盘门）；"
+                "T日收盘信号/T+1开盘；无未来价"
+                if manual_mode else
+                "T日收盘选股/T+1开盘建仓；T日收盘信号/T+1开盘；无未来价"
+            ),
             # 选股名次：本账户每次重筛取 eligible（按 Chg20D 升序）的第几个。
             # 放 data_info 而非 config：report.config 的键会被 StrategyConfig.from_dict 严格校验。
             "pick_index": self.pick_index,

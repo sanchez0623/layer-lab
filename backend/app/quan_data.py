@@ -683,6 +683,115 @@ class QuanStore:
         )
         return int(frame.height)
 
+    # -- 单标的摘要（符号档案 / 手工选股回测数据覆盖） -------------------
+
+    @staticmethod
+    def _summary_from_frame(frame: Any) -> dict[str, Any] | None:
+        """把 ``min/max/len`` 聚合 DataFrame 转成统一摘要 dict；0 行返回 None。"""
+        if frame is None or frame.height == 0:
+            return None
+        count = int(frame["bar_count"][0] or 0)
+        if count <= 0:
+            return None
+        first = frame["first_date"][0]
+        last = frame["last_date"][0]
+        return {
+            "first_date": str(first)[:10] if first else None,
+            "last_date": str(last)[:10] if last else None,
+            "bar_count": count,
+        }
+
+    def _scan_summary(self, path: Path, predicate: Any) -> dict[str, Any] | None:
+        """对单个 parquet 文件按谓词过滤后做 ``min/max/count`` 聚合（只读列存）。"""
+        if not path.exists():
+            return None
+        pl = self._pl
+        frame = (
+            pl.scan_parquet(path)
+            .filter(predicate)
+            .select(
+                pl.col("date").min().alias("first_date"),
+                pl.col("date").max().alias("last_date"),
+                pl.len().alias("bar_count"),
+            )
+            .collect()
+        )
+        return self._summary_from_frame(frame)
+
+    def daily_summary(self, code: str) -> dict[str, Any] | None:
+        """某标的全部日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
+        try:
+            pure = pure_code(code)
+        except ValueError:
+            return None
+        return self._scan_summary(self.daily_path, self._pl.col("code") == pure)
+
+    def daily_summary_in_range(
+        self, code: str, start: str | None = None, end: str | None = None,
+    ) -> dict[str, Any] | None:
+        """某标的在 ``[start, end]`` 内的日线摘要（口径同 ``daily_summary``）。"""
+        try:
+            pure = pure_code(code)
+        except ValueError:
+            return None
+        if not start and not end:
+            return self.daily_summary(code)
+        pl = self._pl
+        predicate = pl.col("code") == pure
+        if start:
+            predicate = predicate & (pl.col("date") >= str(start)[:10])
+        if end:
+            predicate = predicate & (pl.col("date") <= str(end)[:10])
+        return self._scan_summary(self.daily_path, predicate)
+
+    def minute5_summary(self, code: str) -> dict[str, Any] | None:
+        """某标的 5 分钟数据的 ``{first_date, last_date, bar_count}``；无文件返回 None。"""
+        try:
+            path = self.minute5_path(code)
+        except ValueError:
+            return None
+        if not path.exists():
+            return None
+        return self._scan_summary(path, self._pl.lit(True))
+
+    def turnover_summary(self, code: str) -> dict[str, Any] | None:
+        """某标的日线换手率覆盖摘要；turnover parquet 缺失 / 无该代码返回 None。"""
+        try:
+            pure = pure_code(code)
+        except ValueError:
+            return None
+        return self._scan_summary(self.turnover_path, self._pl.col("code") == pure)
+
+    def index_summary(self, index_code: str) -> dict[str, Any] | None:
+        """某指数日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
+        if not self.index_path.exists():
+            return None
+        try:
+            key = pure_code(index_code)
+        except ValueError:
+            return None
+        return self._scan_summary(self.index_path, self._pl.col("index_key") == key)
+
+    def has_adj_factor(self, code: str) -> bool:
+        """该标的是否有 adj_factor（前复权因子）记录。"""
+        try:
+            pure = pure_code(code)
+        except ValueError:
+            return False
+        if not self.adj_path.exists():
+            return False
+        frame = (
+            self._pl.scan_parquet(self.adj_path)
+            .filter(self._pl.col("code") == pure)
+            .select(self._pl.len().alias("bar_count"))
+            .collect()
+        )
+        return bool(int(frame["bar_count"][0] or 0)) if frame.height else False
+
+    def adjustment_for(self, code: str) -> str:
+        """复权口径标签：quan 日线为前复权，因子回退的标的按原始价（raw fallback）。"""
+        return "qfq_with_raw_fallback" if self.has_adj_factor(code) else "raw"
+
     def chg20d_asof(
         self, codes: Sequence[str], *, as_of: str, window: int = 20,
     ) -> dict[str, float]:
