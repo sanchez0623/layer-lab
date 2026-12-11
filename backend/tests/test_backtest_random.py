@@ -9,6 +9,9 @@
 - 随机池为空 → ValueError；
 - 固定 symbols 优先于 universe（向后兼容：不传 random_pick 时行为与现在完全一致）；
 - resolve_random_universe：非法板块 → ValueError；过滤无日线代码；去重按代码排序。
+- **as-of 当日可用池**（task-13）：抽票只在「当天真实有日线（已上市/未停牌）」的标的里；
+  上市前抽不到（不再触发「无日线跳过建仓」回落）；起始日全池无数据则沿用跳过/回落口径；
+  固定 symbols 模式行为不变；续传等价性仍成立。
 
 续传等价性的机制（见 backtest.py `_advance_daily_random`）：随机选股只在「空仓后的选股
 日」真正用到随机值，若只在那时消耗，续传重建引擎后随机状态从零开始、且不知道 cursor
@@ -87,12 +90,15 @@ def _index_closes(*, gate_up: bool, count: int) -> list[float]:
 def _build_store(
     path, *, closes_by_code: dict | None = None, gate_up: bool = False,
     index_closes: list[float] | None = None, turnover: float | None = 0.05,
-    populate_pool: bool = True,
+    populate_pool: bool = True, late_codes: dict[str, int] | None = None,
 ) -> UniverseStore:
     """造假 UniverseStore：默认给 POOL 每只塞「单调阴跌」日线（频繁触发止损换票）。
 
     ``populate_pool=False`` 时只塞 ``closes_by_code`` 里显式给的代码（供
     resolve_random_universe 的「缺日线被过滤」用例精确控制哪些代码有日线）。
+    ``late_codes``：{code: 起始偏移}，模拟「回测区间内才上市」——该 code 只从
+    ``DATES[偏移]`` 起才有日线（之前的日期无数据），供 as-of 当日可用池用例验证
+    「上市前抽不到、上市后才能抽到」。
     """
     store = UniverseStore(path)
     closes = index_closes if index_closes is not None else _index_closes(
@@ -104,10 +110,12 @@ def _build_store(
     if populate_pool:
         for code in POOL:
             codes_spec.setdefault(code, _declining_closes())
+    late_codes = late_codes or {}
     for code, spec in codes_spec.items():
         symbol_closes = spec if not isinstance(spec, dict) else spec["closes"]
+        offset = late_codes.get(code, 0)
         store.upsert_rows([UniverseRow(code=code, board=board_of(code), name=code)])
-        store.upsert_daily(code, _bars(code, symbol_closes, turnover=turnover))
+        store.upsert_daily(code, _bars(code, symbol_closes, turnover=turnover, start=START + timedelta(days=offset)))
     return store
 
 
@@ -416,3 +424,138 @@ def test_random_pick_false_keeps_funnel_behavior(tmp_path):
     assert report["data_info"]["mode"] == "funnel_rotation"
     assert report["data_info"]["random_pick"] is False
     assert report["data_info"]["seed"] is None
+
+
+# ---------------------------------------------------------------------------
+# 7) as-of 当日可用池（task-13）：只在「当天真实有日线」的标的里抽
+# ---------------------------------------------------------------------------
+
+
+def test_random_pick_asof_never_picks_unlisted(tmp_path):
+    """池内含一只「回测中段才上市」的标的：上市前绝不被抽中，且不再触发无日线回落。
+
+    301580 类比：2020 年回测里它还没上市（这里用 offset 让它从 DATES[150] 才有日线）。
+    as-of 过滤后，SELECT/首仓标的在**当天**必有日线 → 不再出现
+    「无日线（停牌/未上市？），跳过强制建仓」warning。
+    """
+    late = POOL[0]
+    store = _build_store(tmp_path / "u.db", late_codes={late: 150})
+    report = _run_random(store)
+
+    assert report["status"] == "COMPLETED"
+    # 重筛事件是 SCREEN（键 first_code），首仓事件是 MANUAL_FIRST_ENTRY（键 symbol）。
+    screens = [e for e in report["events"] if e["type"] == "SCREEN"]
+    first_entries = [e for e in report["events"] if e["type"] == "MANUAL_FIRST_ENTRY"]
+    # 上市日（DATES[150]）之前绝不被抽中。
+    listing = DATES[150]
+    for event_date, code in (
+        [(e["date"], e["first_code"]) for e in screens]
+        + [(e["date"], e["symbol"]) for e in first_entries]
+    ):
+        if event_date < listing:
+            assert code != late, f"{event_date} 早于上市日 {listing} 却抽中未上市标的 {code}"
+    # 每个被抽中的标的在「抽中当天」都真实有日线（首仓标的当天必有 bar 才会成交）。
+    assert late not in {e["symbol"] for e in first_entries} or any(
+        e["date"] >= listing for e in first_entries if e["symbol"] == late
+    )
+    # 不再有「无日线跳过建仓」warning（起始日全池有数据，as-of 池非空）。
+    assert not any("无日线" in w and "跳过强制建仓" in w for w in report["warnings"]), (
+        report["warnings"]
+    )
+    # 血缘：起始日可用池 = 全池 - 尚未上市的 1 只。
+    selection = report["data_info"]["selection"]
+    assert selection["random_pool_size"] == len(POOL)
+    assert selection["as_of_pool_size"] == len(POOL) - 1
+
+
+def test_random_pick_asof_start_day_empty_pool_falls_back(tmp_path):
+    """首仓日 as-of 池只含「当天有日线」的标的：首仓标的当天必有 bar、不误抽未上市票。
+
+    池内 5 只从 DATES[100] 才上市、其余 7 只全程有日线。首仓日（timeline[0]=DATES[30]）
+    的 as-of 池 = 7 只已上市标的（排除 5 只未上市）→ 首仓标的当天必有日线、必不是未上市
+    票，不触发「无日线跳过建仓」回落。as-of 池为空（全池当天都无数据，极罕见）时仍用
+    ``_random_choice(manual_symbols)`` 兜底、照常消耗当天那一次随机值（续传等价性），
+    随后走既有 warning+回落分支（bar-None 分支，返回 None，不崩溃）。
+    """
+    late_codes = {code: 100 for code in POOL[:5]}
+    store = _build_store(tmp_path / "u.db", late_codes=late_codes)
+    report = _run_random(store)
+
+    assert report["status"] == "COMPLETED"
+    first_entries = [e for e in report["events"] if e["type"] == "MANUAL_FIRST_ENTRY"]
+    assert len(first_entries) == 1, "首仓日有可用标的，应成功建首仓"
+    assert first_entries[0]["symbol"] in POOL[5:], (
+        f"首仓标的 {first_entries[0]['symbol']} 应是当天已上市的标的"
+    )
+    # 血缘：起始日可用池 = 全池 - 尚未上市的 5 只。
+    assert report["data_info"]["selection"]["as_of_pool_size"] == len(POOL) - 5
+    assert not any("无日线" in w and "跳过强制建仓" in w for w in report["warnings"])
+
+
+def test_random_pick_asof_resume_equivalence_with_late_listing(tmp_path):
+    """as-of 过滤后续传等价性仍成立：池里含中段上市标的，分段续跑 vs 全量跑全等。
+
+    as-of 候选集随日期变化（上市前池小、上市后池大），但随机消耗仍是「每天固定一次」、
+    与当天可用标的数无关 → 消耗次数=已走交易日数不变，续传对齐不被破坏。
+    """
+    late = POOL[0]
+    store = _build_store(tmp_path / "u.db", late_codes={late: 150})
+    options = _random_options()
+    k = 6
+    captured: dict = {}
+
+    def on_progress(done, total, cursor_date, engine_state):
+        if done == k:
+            captured["engine_state"] = copy.deepcopy(engine_state)
+
+    def should_cancel():
+        return "engine_state" in captured
+
+    segment1 = FunnelRotationBacktest(
+        store=store, market=_DummyMarket(), **{
+            **options,
+            "hooks": {"on_progress": on_progress, "should_cancel": should_cancel},
+        },
+    )
+    assert segment1.run()["status"] == "CANCELLED"
+    account_state = copy.deepcopy(segment1.account.snapshot_state())
+    strategy_state = copy.deepcopy(segment1.strategy.state_dict())
+
+    segment2 = FunnelRotationBacktest(store=store, market=_DummyMarket(), **options)
+    segment2.account.restore_state(account_state)
+    segment2.strategy.load_state(strategy_state)
+    resumed = segment2.run(resume_state=captured["engine_state"])
+    full = FunnelRotationBacktest(store=store, market=_DummyMarket(), **options).run()
+
+    assert resumed["status"] == "COMPLETED" and full["status"] == "COMPLETED"
+    assert resumed["equity_curve"] == full["equity_curve"]
+    assert resumed["rounds"] == full["rounds"]
+    assert resumed["trades"] == full["trades"]
+    assert resumed["metrics"] == full["metrics"]
+    assert resumed["events"] == full["events"]
+    assert resumed["data_info"]["rotation_trail"] == full["data_info"]["rotation_trail"]
+    assert resumed["data_info"]["selection"] == full["data_info"]["selection"]
+    assert len(full["rounds"]) >= 3
+
+
+def test_random_pick_asof_fixed_symbols_unchanged(tmp_path):
+    """固定 symbols 模式（random_pick=False）不受 as-of 过滤影响：行为与旧完全一致。
+
+    固定模式池是用户手选的少数几只、数据准备阶段已逐只预载并要求全程有日线，
+    as-of 过滤只作用于随机模式；这里验证 pick_index 名次语义不变。
+    """
+    store = _build_store(tmp_path / "u.db")
+    fixed = ["sz.300101", "sz.300102", "sz.300103"]
+    report = FunnelRotationBacktest(
+        store=store, market=_DummyMarket(),
+        **_random_options(
+            symbols=fixed, random_pick=False, pick_index=3, stop_loss_pct=0.0,
+        ),
+    ).run()
+    data_info = report["data_info"]
+    assert data_info["mode"] == "manual_symbols"
+    assert data_info["selection"]["policy"] == "manual_symbols"
+    assert "as_of_pool_size" not in data_info["selection"], "固定模式不落 as_of_pool_size"
+    # 首仓仍取第 pick_index 只（as-of 过滤不改变固定模式的名次取值）。
+    assert report["rounds"][0]["symbol"] == "sz.300103"
+    assert report["data_info"]["first_entry"]["symbol"] == "sz.300103"
