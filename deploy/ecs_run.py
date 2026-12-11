@@ -149,31 +149,46 @@ def main() -> int:
         r = run_and_wait(
             "rm -f /root/.ll_upload.b64", ak_id, secret, name="ll-up-init")
         assert r["exit_code"] == 0, r
-        CH = 22000
+        CH = 12000
         n = (len(chunks) + CH - 1) // CH
         print(f"  分块: {n} 块 × {CH} chars")
         i = 0
+        expected_len = 0
         while i < n:
             part = chunks[i * CH:(i + 1) * CH].decode()
-            try:
+            expected_len += len(part)
+            ok = False
+            for attempt in range(1, 4):
                 r = run_and_wait(
                     f"printf '%s' '{part}' >> /root/.ll_upload.b64",
                     ak_id, secret, name=f"ll-up-{i+1}/{n}")
-            except RuntimeError as e:
-                if "ExceedLimit" in str(e) and CH > 5000:
+                if r["exit_code"] == 0:
+                    # 追加后校验累计长度：云助手可能静默截断超大命令（exit 0 但内容
+                    # 被切），导致重组文件变短。这里逐块确认，截断就重试该块。
+                    v = run_and_wait("stat -c %s /root/.ll_upload.b64",
+                                     ak_id, secret, name="ll-up-verify")
+                    got = (v.get("output") or "").strip()
+                    if got.isdigit() and int(got) == expected_len:
+                        ok = True
+                        break
+                    print(f"  块 {i+1}/{n} 长度不符（期望 {expected_len}，实际 {got}），"
+                          f"第 {attempt} 次重试")
+                else:
+                    print(f"  块 {i+1}/{n} exit={r['exit_code']}，第 {attempt} 次重试")
+            if not ok:
+                if CH > 4000:
                     CH //= 2
                     n = (len(chunks) + CH - 1) // CH
-                    print(f"  超限，降为 {CH} 重来")
+                    print(f"  多次重试仍失败，降为 {CH} chars 从头重来")
                     run_and_wait("rm -f /root/.ll_upload.b64",
                                  ak_id, secret, name="ll-up-reinit")
                     i = 0
+                    expected_len = 0
                     continue
-                raise
-            if r["exit_code"] != 0:
-                print(f"块 {i+1}/{n} 失败:", r["output"][:200])
+                print(f"  块 {i+1}/{n} 重试耗尽，放弃")
                 return 1
             i += 1
-            if i % 10 == 0 or i == n:
+            if i % 20 == 0 or i == n:
                 print(f"  {i}/{n} 块")
         r = run_and_wait(
             f"base64 -d /root/.ll_upload.b64 > '{remote}' && "
