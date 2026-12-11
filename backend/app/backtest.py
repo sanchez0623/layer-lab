@@ -1870,6 +1870,18 @@ class FunnelRotationBacktest:
         self._held_bars = []
         self._held_dates: list[str] = []
         self._held_bar_by_date: dict[str, Bar] = {}
+        # as-of 当日可用池：``_manual_available_codes`` 按 as_of 日期 memoize 的结果，
+        # 以及「起始日可用标的数」（报告血缘 as_of_pool_size）。起始日池子在数据准备阶段
+        # 一次性算好——``_prepare_manual_data`` 无论全量跑还是续传重建引擎都会执行，保证
+        # 两边 data_info.selection.as_of_pool_size 一致（续传等价性比对 selection 用）。
+        # 这里只做**一次**单日批量查询（as_of=timeline[0]，只碰单日 Bar、用完即弃），
+        # 不预载全池多年历史（随机模式 lazy-load 刻意避免的 OOM 不因此回归）。
+        self._asof_pool_cache: dict[str, list[str]] = {}
+        self._asof_start_pool_size: int | None = None
+        if self.random_pick and self.timeline:
+            self._asof_start_pool_size = len(
+                self._manual_available_codes(self.timeline[0])
+            )
         # -- 板块指数：候选涉及板块 + ETF beta 腿固定创业板块指 -------------------
         index_start = (
             datetime.fromisoformat(self.timeline[0]).date()
@@ -2302,6 +2314,66 @@ class FunnelRotationBacktest:
         )
         return False, reason, {"ret20": ret20, "open": False, "bypass": False}
 
+    def _manual_available_codes(self, as_of: str) -> list[str]:
+        """随机池里「as_of 当天真实有日线」的标的（已上市、未停牌），保持输入顺序。
+
+        随机选股的轻量 as-of 过滤：默认静态池是「当前有日线的全部标的」，跑到早期年份
+        会抽中「当天还没上市/停牌」的票（如 301580 在 2020-01-02 无日线），触发
+        「无日线跳过建仓」warning 并回落。这里把候选收窄到**当天真实有日线**的子集，
+        使抽样符合历史真实、那条 warning 自然消失。
+
+        性能（随机池上千只，绝不做「逐只全历史」的昂贵查询/加载）：
+        - **一次**批量查询只取 as_of **当天**的日线（``_load_bars_window`` 传
+          start=end=as_of），返回「当天有数据的 code 集合」——只碰 ~池大小 根单日 Bar
+          （约 MB 级、用完即弃），**不**把全池多年历史请回内存（那是随机模式 lazy-load
+          刻意避免的 OOM）。
+        - 已被持仓/chg20d 按需载入缓存的 code 仍优先走内存（``_manual_bar_by_date``），
+          批量查询覆盖剩下的，避免重复加载已驻留的标的。
+        - 结果按 as_of 日期 memoize（``_asof_pool_cache``），同一天重入直接命中；
+          只在「首仓日 / 每轮平仓后的选股日」调用（随机模式每天最多一次），非逐日调用。
+        - 输入顺序严格等于 ``manual_symbols``：同参数同 as_of 结果确定，续传对齐依赖它。
+        """
+        as_of_text = str(as_of)[:10]
+        cache = self._asof_pool_cache
+        cached = cache.get(as_of_text)
+        if cached is not None:
+            return cached
+        # 已驻留缓存（持仓/chg20d 之前按需载入过）的 code：纯内存判断。
+        available_set: set[str] = {
+            code for code, by_date in self._manual_bar_by_date.items()
+            if as_of_text in by_date
+        }
+        # 剩下的 code 一次性批量取「as_of 当天」的单日日线（start=end=as_of → 每只最多
+        # 1 根），只碰单日 Bar、不加载多年历史。_load_bars_window 返回 {code: [Bar]}，
+        # 空列表 = 当天无数据（未上市/停牌）→ 排除。
+        rest = [code for code in self.manual_symbols if code not in available_set]
+        if rest:
+            day_bars = self._load_bars_window(rest, as_of_text, as_of_text)
+            available_set.update(
+                code for code, bars in day_bars.items() if bars
+            )
+        # 严格按 manual_symbols 顺序输出（确定性，供续传对齐）。
+        available = [code for code in self.manual_symbols if code in available_set]
+        cache[as_of_text] = available
+        return available
+
+    def _load_bars_window(
+        self, codes: list[str], start: str, end: str,
+    ) -> dict[str, list[Bar]]:
+        """批量取这批标的 [start, end] 窗口的日线（随机模式 as-of 当天可用池专用）。
+
+        与 ``_load_bars``（单标的、回测全窗口、填换手、驻留缓存）不同：这里是一次轻量
+        批量查询、**不**填换手（as-of 只判当天有无数据，不用换手）、**不**驻留全池缓存
+        （否则上千只多年历史 = 把 lazy-load 避免的 OOM 请回来）。窗口内无数据的 code
+        不出现在返回里。
+        """
+        if not codes:
+            return {}
+        with self.perf.record("load_bars_window", detail={"codes": len(codes), "end": end}):
+            return self.store.load_history(
+                codes, max_rows=max(1, len(codes)), start=start, end=end,
+            )
+
     def _manual_bar_on(self, code: str, date_str: str) -> Bar | None:
         """取手工/随机标的「某日」日线，按需加载并缓存（随机模式不预载全池日线）。
 
@@ -2379,10 +2451,15 @@ class FunnelRotationBacktest:
         gate_is_open = any(entry.get("open") for entry in gate_boards.values()) if gate_boards else True
         # eligible = 大盘门放行的板块里的手工标的（保持用户输入顺序）；pick_index 在
         # eligible 内取名次，不足回退第 1 只（与漏斗的 pick_rank 语义一致）。
-        # 随机模式：eligible = 「大盘门放行板块 ∩ 随机池」，从里头**随机抽一只**（不取
-        # 名次）。每轮平仓后重新进到这里 → 天然「每轮随机一只」，且不缓存上次结果。
+        # 随机模式：eligible = 「大盘门放行板块 ∩ 随机池 ∩ as-of 当天有日线」，从里头
+        # **随机抽一只**（不取名次）。每轮平仓后重新进到这里 → 天然「每轮随机一只」，
+        # 且不缓存上次结果。as-of 过滤把「当天还没上市/停牌」的票排除在抽样外（固定模式
+        # 不动：它的池是用户手选的少数几只、已在数据准备阶段逐只预载并要求全程有日线）。
+        candidate_pool = (
+            self._manual_available_codes(as_of_text) if self.random_pick else self.manual_symbols
+        )
         eligible = [
-            code for code in self.manual_symbols
+            code for code in candidate_pool
             if (gate_boards.get(self.board_by_code.get(code, "")) or {}).get("open", False)
         ]
         picked_rank: int | None = None
@@ -2922,9 +2999,15 @@ class FunnelRotationBacktest:
         # 首仓目标：固定模式取第 pick_index 只；随机模式从随机池抽一只（该笔不过大盘门，
         # 与后续每轮随机一只同语义）。两者都用「当天已消耗的那一次随机值」（随机模式），
         # 不额外消耗 rng（续传等价性，见 _advance_daily_random）。
+        # 随机模式只在「当天真实有日线」的标的里抽（as-of 池）：起始日就抽不到未上市/停牌
+        # 的票 → 不再触发「无日线跳过建仓」回落。as-of 池为空（全池当天都无数据，极罕见）
+        # 时仍用 `_random_choice(self.manual_symbols)` 抽一只，**保证每天恰好消耗一次随机值**
+        # （续传等价性的硬约束，见 _advance_daily_random），随后照旧因无日线跳过建仓回落。
+        # 固定模式行为不变（用户手选少数几只，数据准备已预载并要求全程有日线）。
         if self.random_pick:
-            pick_rank: int | None = None
-            target = self._random_choice(self.manual_symbols)
+            pick_rank = None
+            asof_pool = self._manual_available_codes(date_str)
+            target = self._random_choice(asof_pool or self.manual_symbols)
         else:
             pick_rank = self.pick_index if len(self.manual_symbols) >= self.pick_index else 1
             target = self.manual_symbols[pick_rank - 1]
@@ -3179,6 +3262,9 @@ class FunnelRotationBacktest:
                 "screener": "skipped",
                 "pick_index": None,
                 "random_pool_size": self.random_pool_size,
+                # as-of 当日可用标的数：起始日「真实有日线（已上市/未停牌）」的池子大小，
+                # 与 random_pool_size（静态全池）对比可看出早期年份有多少新股尚未上市。
+                "as_of_pool_size": self._asof_start_pool_size,
                 "seed": self._seed_used,
                 "pick_rank_rule": "每轮平仓后从板块随机池抽一只（seed 固定则可复现）",
             }
