@@ -579,6 +579,25 @@ class AccountConfigRequest(BaseModel):
     idle_cash_repo_enabled: bool | None = None
     repo_yield_min: float | None = Field(default=None, ge=0, le=0.1)
     repo_yield_max: float | None = Field(default=None, ge=0, le=0.1)
+    # 逆T（先卖后买）：总开关 + 参数。准入复用正T四阈值/底仓笔数（不另设独立阈值）。
+    # 各字段约束与 StrategyConfig.__post_init__ 同口径，非法值在后端 400（前端 tips 先提示）。
+    enable_reverse_t: bool | None = None
+    # 逆T净利回补阈值：(0,1) 小数（严格大于0且小于1）。
+    reverse_t_target_net_spread: float | None = Field(default=None, gt=0, lt=1)
+    # 逆T缺口腿止损：[-1,0]，0 = 关闭，负值 = 启用（如 -0.015 = -1.5%）。
+    reverse_t_stop_loss_pct: float | None = Field(default=None, ge=-1, le=0)
+    # 逆T尾盘硬截止时刻（HH:MM）：到点无条件回补还原底仓，不留隔夜裸缺口。
+    reverse_t_exit_cutoff: str | None = Field(default=None, pattern=r"^\d{1,2}:\d{2}$")
+    # 逆T高抛入场窗口下限（HH:MM 或 null = 不限制）；上界硬编码 14:00。
+    reverse_t_entry_start: str | None = Field(default=None, pattern=r"^\d{1,2}:\d{2}$")
+    # 高位触发阈值：0 = 关闭，开启时 (0,1]（当日涨幅 bar.close/prev_close − 1 ≥ 此值时高抛）。
+    reverse_t_rally_pct: float | None = Field(default=None, ge=0, le=1)
+    # 逆T每日次数上限：一个交易日内最多逆T完整回合数（1~20，默认 1）。
+    reverse_t_daily_count: int | None = Field(default=None, ge=1, le=20)
+    # 单次缺口体量封顶比例：(0,1] 小数，缺口股数 ≤ permanent_sellable_qty × 此比例（默认 0.5）。
+    reverse_t_max_gap_ratio: float | None = Field(default=None, gt=0, le=1)
+    # 逆T当日已实现亏损熔断线：null/0 = 关闭；[-1,0) 负值 = 启用（如 -0.02）。
+    reverse_t_daily_loss_cap: float | None = Field(default=None, ge=-1, le=0)
 
 
 class ApplyConfigRequest(BaseModel):
@@ -855,11 +874,12 @@ def _decompose_report_rounds(report: dict) -> list[dict]:
 
 
 # 用途（purpose）的中文展示标签，与前端 lib/format.ts purposeLabel 口径一致；
-# 用途过滤既接受原始枚举值（PERMANENT/T/BETA，大小写不敏感），也接受这里的中文标签。
+# 用途过滤既接受原始枚举值（PERMANENT/T/BETA/RT，大小写不敏感），也接受这里的中文标签。
 _PURPOSE_LABELS: dict[str, str] = {
     "permanent": "永久仓",
     "t": "t仓",
     "beta": "etf对冲",
+    "rt": "逆t",
     "t_buy": "t仓买入",
     "t_sell": "t仓卖出",
     "open": "建仓",
@@ -867,8 +887,8 @@ _PURPOSE_LABELS: dict[str, str] = {
     "take_profit": "止盈",
 }
 
-# 回测成交实际出现的用途枚举（小写）；purpose 过滤只认这三种，避免 't' 误命中 permanent/beta。
-_PURPOSE_ENUMS = {"permanent", "t", "beta"}
+# 回测成交实际出现的用途枚举（小写）；purpose 过滤只认这四种，避免 't' 误命中 permanent/beta/rt。
+_PURPOSE_ENUMS = {"permanent", "t", "beta", "rt"}
 
 # 标签 → 枚举（小写）反查表：把「永久仓 / T仓 / ETF对冲」规范化为枚举值。
 _PURPOSE_LABEL_TO_ENUM = {label: enum for enum, label in _PURPOSE_LABELS.items()}
@@ -1013,7 +1033,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.16.1",
+        version="3.17.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -3064,7 +3084,7 @@ def create_app() -> FastAPI:
         kind: Literal["trades", "orders", "rounds", "events", "withdrawals"],
         params: tuple[int, int] = Depends(page_params),
         symbol: str | None = Query(None, description="按标的过滤：子串匹配，如 688200 / sh.688200"),
-        purpose: str | None = Query(None, description="按用途过滤：枚举（PERMANENT/T/BETA）或中文标签（永久仓/T仓/ETF对冲），全等匹配"),
+        purpose: str | None = Query(None, description="按用途过滤：枚举（PERMANENT/T/BETA/RT）或中文标签（永久仓/T仓/ETF对冲/逆T），全等匹配"),
         side: str | None = Query(None, description="按方向过滤：BUY / SELL（大小写不敏感）"),
         round: str | None = Query(None, description="按轮次过滤：成交行 round_id 全等匹配，如 R001"),
         reason: str | None = Query(None, description="按退出/操作原因过滤：子串匹配，如 最大持仓 / 止盈降至"),
@@ -3097,7 +3117,7 @@ def create_app() -> FastAPI:
             if normalized_purpose is None:
                 raise HTTPException(
                     status_code=422,
-                    detail="purpose 需为 PERMANENT/T/BETA 或中文标签（永久仓/T仓/ETF对冲）",
+                    detail="purpose 需为 PERMANENT/T/BETA/RT 或中文标签（永久仓/T仓/ETF对冲/逆T）",
                 )
             purpose_q = normalized_purpose
         side_q = ""

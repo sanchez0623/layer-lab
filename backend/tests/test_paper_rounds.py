@@ -46,6 +46,8 @@ STRATEGY_METRIC_KEYS = {
     "beta_pnl", "beta_trade_count", "max_invested", "avg_max_invested",
     "installment_avg", "installment_max", "installment_histogram",
     "close_reason_distribution",
+    # 逆T（3.17.0）：单独归因的逆T完整笔数与净利（t_net_profit/t_trade_count 已含逆T）。
+    "reverse_t_trade_count", "reverse_t_net_profit",
 }
 SWITCH_ITEM_KEYS = {"key", "label", "enabled", "value", "group", "hint"}
 SWITCH_GROUPS = ["止盈/风控", "做T", "加仓", "持仓/退出", "ETF beta"]

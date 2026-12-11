@@ -1071,6 +1071,109 @@ export default function PaperPage() {
     }
   };
 
+  // 逆 T（先卖后买）：高位高抛一笔可卖底仓、价格回落到回补阈值再买回；与正 T 相互独立。
+  const [savingReverseT, setSavingReverseT] = useState(false);
+  const enableReverseT = account?.config?.enable_reverse_t ?? false;
+  const rtNetSpread = account?.config?.reverse_t_target_net_spread ?? 0.012;
+  const rtStopLoss = account?.config?.reverse_t_stop_loss_pct ?? -0.015;
+  const rtExitCutoff = account?.config?.reverse_t_exit_cutoff ?? '14:50';
+  const rtEntryStart = account?.config?.reverse_t_entry_start ?? null;
+  const rtRally = account?.config?.reverse_t_rally_pct ?? 0.02;
+  const rtDailyCount = account?.config?.reverse_t_daily_count ?? 1;
+  const rtGapRatio = account?.config?.reverse_t_max_gap_ratio ?? 0.5;
+  const rtLossCap = account?.config?.reverse_t_daily_loss_cap ?? null;
+  const [rtSpreadInput, setRtSpreadInput] = useState('');
+  const [rtStopInput, setRtStopInput] = useState('');
+  const [rtCutoffInput, setRtCutoffInput] = useState('');
+  const [rtEntryInput, setRtEntryInput] = useState('');
+  const [rtRallyInput, setRtRallyInput] = useState('');
+  const [rtCountInput, setRtCountInput] = useState('');
+  const [rtGapInput, setRtGapInput] = useState('');
+  const [rtLossCapInput, setRtLossCapInput] = useState('');
+  // 统一的类型安全 PATCH：入参为 Partial<StrategyConfig>（受 api.ts Pick 白名单约束），不绕过类型。
+  const patchReverseT = async (patch: Partial<StrategyConfig>, successMsg: string) => {
+    if (!account) return;
+    setSavingReverseT(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, patch);
+      setAccount(next);
+      toast.success(successMsg);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '逆T配置更新失败。');
+    } finally {
+      setSavingReverseT(false);
+    }
+  };
+  const toggleEnableReverseT = (checked: boolean) => {
+    void patchReverseT({ enable_reverse_t: checked }, checked ? '逆 T 已开启：满足条件时先卖后买。' : '逆 T 已关闭：不再新开逆T回合，当前持仓不受影响。');
+  };
+  const saveReverseTNetSpread = () => {
+    const pct = Number(rtSpreadInput);
+    if (!Number.isFinite(pct) || pct <= 0 || pct >= 100) { setError('逆T净利回补阈值需为 0–100 之间的百分数（不含两端）。'); return; }
+    setRtSpreadInput('');
+    void patchReverseT({ reverse_t_target_net_spread: pct / 100 }, `逆T净利回补阈值已更新为 ${number(pct, 2)}%，下一根K线起生效。`);
+  };
+  const saveReverseTStop = () => {
+    const pct = Number(rtStopInput);
+    if (!Number.isFinite(pct) || pct > 0 || pct < -100) { setError('逆T缺口腿止损需为 -100~0 之间的百分数（0 = 关闭，负值 = 止损比例）。'); return; }
+    setRtStopInput('');
+    void patchReverseT({ reverse_t_stop_loss_pct: pct / 100 }, `逆T缺口腿止损已更新为 ${number(pct, 2)}%，下一根K线起生效。`);
+  };
+  const saveReverseTCutoff = () => {
+    const value = rtCutoffInput.trim();
+    if (!/^\d{1,2}:\d{2}$/.test(value)) { setError('逆T尾盘截止需为 HH:MM 格式，如 14:50。'); return; }
+    const [hh, mm] = value.split(':').map(Number);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) { setError('逆T尾盘截止需为合法的 24 小时制时间。'); return; }
+    setRtCutoffInput('');
+    void patchReverseT({ reverse_t_exit_cutoff: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` }, `逆T尾盘截止已更新为 ${value}，下一根K线起生效。`);
+  };
+  const saveReverseTEntryStart = () => {
+    const value = rtEntryInput.trim();
+    if (value === '') {
+      setRtEntryInput('');
+      void patchReverseT({ reverse_t_entry_start: null }, '逆T入场窗口下限已清空：不再限制高抛入场时间。');
+      return;
+    }
+    if (!/^\d{1,2}:\d{2}$/.test(value)) { setError('逆T入场窗口下限需为 HH:MM 格式，如 09:40；留空 = 不限制。'); return; }
+    const [hh, mm] = value.split(':').map(Number);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) { setError('逆T入场窗口下限需为合法的 24 小时制时间。'); return; }
+    setRtEntryInput('');
+    void patchReverseT({ reverse_t_entry_start: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}` }, `逆T入场窗口下限已更新为 ${value}，下一根K线起生效。`);
+  };
+  const saveReverseTTriggers = () => {
+    const patch: Partial<StrategyConfig> = {};
+    if (rtRallyInput !== '') {
+      const rally = Number(rtRallyInput);
+      if (!Number.isFinite(rally) || rally < 0 || rally > 100) { setError('逆T高位触发涨幅需为 0–100 之间的百分数（0 = 关闭该项）。'); return; }
+      patch.reverse_t_rally_pct = rally / 100;
+    }
+    if (rtCountInput !== '') {
+      const cnt = Number(rtCountInput);
+      if (!Number.isInteger(cnt) || cnt < 1 || cnt > 20) { setError('逆T每日次数需为 1–20 的整数。'); return; }
+      patch.reverse_t_daily_count = cnt;
+    }
+    if (rtGapInput !== '') {
+      const gap = Number(rtGapInput);
+      if (!Number.isFinite(gap) || gap <= 0 || gap > 100) { setError('逆T缺口比例上限需为 0–100 之间的百分数（不含 0）。'); return; }
+      patch.reverse_t_max_gap_ratio = gap / 100;
+    }
+    if (Object.keys(patch).length === 0) { setError('没有需要保存的改动（触发涨幅 / 每日次数 / 缺口比例均留空）。'); return; }
+    setRtRallyInput(''); setRtCountInput(''); setRtGapInput('');
+    void patchReverseT(patch, '逆T触发与限额已更新，下一根K线起生效。');
+  };
+  const saveReverseTLossCap = () => {
+    const value = rtLossCapInput.trim();
+    if (value === '') {
+      setRtLossCapInput('');
+      void patchReverseT({ reverse_t_daily_loss_cap: null }, '逆T当日亏损熔断已关闭。');
+      return;
+    }
+    const pct = Number(value);
+    if (!Number.isFinite(pct) || pct >= 0 || pct < -100) { setError('逆T当日亏损熔断需为 -100~0 之间且不为 0 的负百分数；留空 = 关闭。'); return; }
+    setRtLossCapInput('');
+    void patchReverseT({ reverse_t_daily_loss_cap: pct / 100 }, `逆T当日亏损熔断已更新为 ${number(pct, 2)}%，下一根K线起生效。`);
+  };
+
   // ATR 自适应止损：模式 + 倍数 / 幅度下限 / 幅度上限（floor/cap 存小数，UI 用 % 换算）。
   const [slModeInput, setSlModeInput] = useState('');
   const [slAtrMultInput, setSlAtrMultInput] = useState('');
@@ -1623,6 +1726,14 @@ export default function PaperPage() {
               value={integer(accountMetrics?.t_trade_count)}
               sub={`做 T 净贡献 ${signedMoney(accountMetrics?.t_net_profit ?? account.t_net_profit)}`}
             />
+            {/* 逆T（先卖后买）：仅当开关开启或已有逆T数据时展示，避免旧后端/未开逆T显示 0 干扰 */}
+            {(enableReverseT || (accountMetrics?.reverse_t_trade_count ?? 0) > 0 || (accountMetrics?.reverse_t_net_profit ?? 0) !== 0) && (
+              <Metric
+                label="逆 T 笔数"
+                value={integer(accountMetrics?.reverse_t_trade_count)}
+                sub={`逆 T 净贡献 ${signedMoney(accountMetrics?.reverse_t_net_profit)}`}
+              />
+            )}
             <Metric
               label="本轮持有"
               value={roundHoldingDays === null ? '—' : `${integer(roundHoldingDays)} 天`}
@@ -1673,6 +1784,7 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
+            <>
             <Panel className="mb-3" collapsible title="做 T 止盈与截止" description="T 仓扣完成本后净利达到该幅度即平 T（T0 当天满足就当天做完）；截止日到截止时间（默认 T+1 14:50）仍未止盈则无条件强平。改动保存后下一根 K 线起生效。" action={<Badge tone="indigo">即时生效</Badge>}>
               <SwitchRow className="mb-2 border-b pb-2" label="启用做 T" description={`${enableT ? '已开启' : '已关闭'}；关闭后不再新开做T回合，当前持仓与轮动不受影响，下一根 K 线起生效。`} checked={enableT} onCheckedChange={(checked) => void toggleEnableT(checked)} disabled={savingEnableT} />
               <div className="grid gap-2 lg:grid-cols-2">
@@ -1772,6 +1884,46 @@ export default function PaperPage() {
               </div>
               <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值（止盈 {number(tNetSpread * 100, 2)}%、截止 {tCutoffDay} {tCutoff}）；填入新值后点保存。做 T 为正 T，卖出走可卖底仓份额、不裸卖。</p>
             </Panel>
+
+            <Panel className="mb-3" collapsible title="逆 T · 先卖后买" description="高位高抛一笔可卖底仓、价格回落到回补阈值再买回；与正 T 相互独立。改动保存后下一根 K 线起生效。" action={<Badge tone="indigo">即时生效</Badge>}>
+              <SwitchRow className="mb-2 border-b pb-2" label="启用逆 T" description={`${enableReverseT ? '已开启' : '已关闭'}；关闭后不再新开逆T回合，当前持仓不受影响，下一根 K 线起生效。`} checked={enableReverseT} onCheckedChange={toggleEnableReverseT} disabled={savingReverseT} />
+              {enableReverseT && (
+                <>
+                  <div className="grid gap-2 lg:grid-cols-2">
+                    <div className="flex items-start gap-2">
+                      <Field label="净利回补阈值（%）" hint={`当前 ${number(rtNetSpread * 100, 2)}%（高抛后回落该幅度即买回）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtNetSpread * 100, 2)} value={rtSpreadInput} onChange={setRtSpreadInput} disabled={savingReverseT} /></Field>
+                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTNetSpread} disabled={savingReverseT || rtSpreadInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存回补'}</Button>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <Field label="缺口腿止损（%）" hint={`当前 ${number(rtStopLoss * 100, 2)}%（0 = 关闭，负值 = 止损比例）`} className="flex-1"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={number(rtStopLoss * 100, 2)} value={rtStopInput} onChange={setRtStopInput} disabled={savingReverseT} /></Field>
+                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTStop} disabled={savingReverseT || rtStopInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存止损'}</Button>
+                    </div>
+                  </div>
+                  <div className="mt-2 grid gap-2 border-t pt-2 lg:grid-cols-2">
+                    <div className="flex items-start gap-2">
+                      <Field label="尾盘截止时间" hint={`当前 ${rtExitCutoff}（HH:MM，到点未买回则尾盘买回）`} className="flex-1"><Input type="time" step={300} value={rtCutoffInput} onChange={(event) => setRtCutoffInput(event.target.value)} disabled={savingReverseT} /></Field>
+                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTCutoff} disabled={savingReverseT || rtCutoffInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存截止'}</Button>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <Field label="入场窗口下限" hint={`当前 ${rtEntryStart ?? '不限制'}（HH:MM，上界固定 14:00；留空 = 不限制）`} className="flex-1"><Input type="time" step={300} value={rtEntryInput} onChange={(event) => setRtEntryInput(event.target.value)} disabled={savingReverseT} /></Field>
+                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTEntryStart} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存窗口'}</Button>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
+                    <Field label="高位触发涨幅（%）" hint="当日涨幅达到该幅度才高抛（0~100%，0 = 关闭该项）" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtRally * 100, 2)} value={rtRallyInput} onChange={setRtRallyInput} disabled={savingReverseT} /></Field>
+                    <Field label="每日次数上限（次）" hint="日内最多逆T回合数（1~20，默认1）" className="w-40"><NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(rtDailyCount)} value={rtCountInput} onChange={setRtCountInput} disabled={savingReverseT} /></Field>
+                    <Field label="缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" className="w-40"><NumberInput unit="%" min={0} max={100} step={5} allowEmpty placeholder={number(rtGapRatio * 100, 0)} value={rtGapInput} onChange={setRtGapInput} disabled={savingReverseT} /></Field>
+                    <Button size="sm" className="h-8" onClick={saveReverseTTriggers} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存触发与限额'}</Button>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
+                    <Field label="当日亏损熔断（%）" hint={`当前 ${rtLossCap != null ? `${number(rtLossCap * 100, 2)}%` : '关闭'}（-100~0 且不为 0 的负值；留空 = 关闭）`} className="w-44"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={rtLossCap != null ? number(rtLossCap * 100, 2) : '留空=关闭'} value={rtLossCapInput} onChange={setRtLossCapInput} disabled={savingReverseT} /></Field>
+                    <Button size="sm" className="h-8" onClick={saveReverseTLossCap} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存熔断'}</Button>
+                  </div>
+                  <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；逆 T 为先卖后买，高抛走可卖底仓份额、不裸卖，回补阈值到位再买回。对应配置字段 enable_reverse_t / reverse_t_*（回测页同步可调，可先回测验证）。</p>
+                </>
+              )}
+            </Panel>
+            </>
           )}
 
           {account.auto_strategy && (
@@ -2075,11 +2227,11 @@ export default function PaperPage() {
 
           <Panel className="mb-3" title="持仓与双账本" description="永久仓和 T 仓分账记录，可卖数量遵循 T+1 约束；平均成本已含买入手续费；ETF 列为 beta 腿独立账本" action={<span className="text-[10px] text-muted-foreground" title="佣金 + 印花税 + 经手费 + 证管费 + 过户费；滑点体现在成交价，不计入费用">累计费用 <b className="font-mono text-foreground">{money(account.total_fees)}</b>（五项合计）</span>} flush>
             <Table>
-              <TableHeader><TableRow><TableHead>标的</TableHead><TableHead className="text-right">最新价</TableHead><TableHead className="text-right">总持仓</TableHead><TableHead className="text-right">可卖数量</TableHead><TableHead className="text-right">永久仓</TableHead><TableHead className="text-right">永久仓成本</TableHead><TableHead className="text-right" title="ETF beta 腿持仓份数（与个股永久仓/T 仓互不影响）">ETF 持仓</TableHead><TableHead className="text-right" title="ETF beta 腿成本（含买入费用）">ETF 成本</TableHead><TableHead className="text-right" title="平均成本 = 总成本 / 总持仓，已包含买入手续费">平均成本（含费）</TableHead><TableHead className="text-right" title="当前持仓成本中仍包含的买入手续费；卖出费用计入已实现盈亏">买入费用</TableHead><TableHead className="text-right">T 仓在途</TableHead><TableHead className="text-right">持仓市值</TableHead><TableHead className="text-right">浮动盈亏</TableHead></TableRow></TableHeader>
+              <TableHeader><TableRow><TableHead>标的</TableHead><TableHead className="text-right">最新价</TableHead><TableHead className="text-right">总持仓</TableHead><TableHead className="text-right">可卖数量</TableHead><TableHead className="text-right">永久仓</TableHead><TableHead className="text-right">永久仓成本</TableHead><TableHead className="text-right" title="ETF beta 腿持仓份数（与个股永久仓/T 仓互不影响）">ETF 持仓</TableHead><TableHead className="text-right" title="ETF beta 腿成本（含买入费用）">ETF 成本</TableHead><TableHead className="text-right" title="平均成本 = 总成本 / 总持仓，已包含买入手续费">平均成本（含费）</TableHead><TableHead className="text-right" title="当前持仓成本中仍包含的买入手续费；卖出费用计入已实现盈亏">买入费用</TableHead><TableHead className="text-right">T 仓在途</TableHead><TableHead className="text-right" title="逆T缺口腿股数（高抛后待回补的缺口，与永久仓/T 仓独立）">逆T缺口</TableHead><TableHead className="text-right">持仓市值</TableHead><TableHead className="text-right">浮动盈亏</TableHead></TableRow></TableHeader>
               <TableBody>
-                {holdingPositions.length === 0 ? <TableEmpty colSpan={13} message="暂无持仓，提交买入委托并推送行情后查看" /> : holdingPositions.map((position) => {
+                {holdingPositions.length === 0 ? <TableEmpty colSpan={14} message="暂无持仓，提交买入委托并推送行情后查看" /> : holdingPositions.map((position) => {
                   const floatPnl = position.float_pnl;
-                  return <TableRow key={position.symbol}><TableCell><strong className="font-mono text-[12px]" title={position.symbol}>{displaySymbol(position.symbol)}</strong></TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.last_price)}</TableCell><TableCell className="text-right font-mono text-[12px]"><strong>{integer(position.total_qty)}</strong></TableCell><TableCell className="text-right font-mono text-[12px]">{integer(position.sellable_qty)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(position.permanent_qty)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.permanent_cost)}</TableCell><TableCell className="text-right font-mono text-[12px]">{(position.beta_qty ?? 0) > 0 ? <Badge tone="indigo">{integer(position.beta_qty)}</Badge> : '0'}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.beta_cost ?? 0)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.average_cost)}</TableCell><TableCell className="text-right font-mono text-[12px]" title="已包含在平均成本内">{money(position.buy_fee ?? 0)}</TableCell><TableCell className="text-right font-mono text-[12px]">{position.t_active_qty > 0 ? <Badge tone="indigo">{integer(position.t_active_qty)}</Badge> : '0'}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.market_value)}</TableCell><TableCell className={cn('text-right font-mono text-[12px]', floatPnl >= 0 ? 'text-destructive' : 'text-success')}>{signedMoney(floatPnl)}</TableCell></TableRow>;
+                  return <TableRow key={position.symbol}><TableCell><strong className="font-mono text-[12px]" title={position.symbol}>{displaySymbol(position.symbol)}</strong></TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.last_price)}</TableCell><TableCell className="text-right font-mono text-[12px]"><strong>{integer(position.total_qty)}</strong></TableCell><TableCell className="text-right font-mono text-[12px]">{integer(position.sellable_qty)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(position.permanent_qty)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.permanent_cost)}</TableCell><TableCell className="text-right font-mono text-[12px]">{(position.beta_qty ?? 0) > 0 ? <Badge tone="indigo">{integer(position.beta_qty)}</Badge> : '0'}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.beta_cost ?? 0)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.average_cost)}</TableCell><TableCell className="text-right font-mono text-[12px]" title="已包含在平均成本内">{money(position.buy_fee ?? 0)}</TableCell><TableCell className="text-right font-mono text-[12px]">{position.t_active_qty > 0 ? <Badge tone="indigo">{integer(position.t_active_qty)}</Badge> : '0'}</TableCell><TableCell className="text-right font-mono text-[12px]">{(position.reverse_t_qty ?? 0) > 0 ? <Badge tone="amber">{integer(position.reverse_t_qty)}</Badge> : '0'}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(position.market_value)}</TableCell><TableCell className={cn('text-right font-mono text-[12px]', floatPnl >= 0 ? 'text-destructive' : 'text-success')}>{signedMoney(floatPnl)}</TableCell></TableRow>;
                 })}
               </TableBody>
             </Table>
@@ -2100,6 +2252,8 @@ export default function PaperPage() {
                 <span>平均单轮 <b className={cn('font-mono', strategyMetrics.avg_round_return == null ? 'text-foreground' : strategyMetrics.avg_round_return >= 0 ? 'text-destructive' : 'text-success')}>{strategyMetrics.avg_round_return != null ? signedPercent(strategyMetrics.avg_round_return) : '—'}</b></span>
                 <span>平均持有 <b className="font-mono text-foreground">{strategyMetrics.avg_holding_days != null ? `${number(strategyMetrics.avg_holding_days, 1)} 日` : '—'}</b></span>
                 <span>做 T 净贡献 <b className="font-mono text-foreground">{signedMoney(strategyMetrics.t_net_profit)}</b></span>
+                {/* 逆T净贡献：仅当已有逆T数据时展示，避免旧后端/未开逆T显示 0 干扰 */}
+                {((strategyMetrics.reverse_t_trade_count ?? 0) > 0 || (strategyMetrics.reverse_t_net_profit ?? 0) !== 0) && <span>逆 T 净贡献 <b className="font-mono text-foreground">{signedMoney(strategyMetrics.reverse_t_net_profit)}</b></span>}
                 <span>平均建仓 <b className="font-mono text-foreground">{strategyMetrics.installment_avg != null ? `${number(strategyMetrics.installment_avg, 1)} 笔` : '—'}</b></span>
                 <span>退出原因 <b className="font-mono text-foreground">{Object.entries(strategyMetrics.close_reason_distribution).map(([reason, count]) => `${reason}×${count}`).join(' / ') || '—'}</b></span>
               </div>

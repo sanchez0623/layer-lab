@@ -2,8 +2,8 @@ export type PageKey = 'backtest' | 'paper' | 'data' | 'strategy' | 'screener';
 export type Timeframe = 'daily' | 'tick' | '1m' | '5m';
 export type OrderSide = 'buy' | 'sell';
 export type OrderType = 'market' | 'limit';
-/** 委托用途：PERMANENT 计入 16 笔金额序列（买入），T 为做T仓，不占笔位。 */
-export type OrderPurpose = 'PERMANENT' | 'T';
+/** 委托用途：PERMANENT 计入 16 笔金额序列（买入），T 为做T仓（正T，不占笔位），RT 为逆T仓（先卖后买，不占笔位）。 */
+export type OrderPurpose = 'PERMANENT' | 'T' | 'RT';
 
 export interface Dataset {
   id: string;
@@ -103,6 +103,24 @@ export interface StrategyConfig {
   t_min_base_entries?: number;
   /** 做T每日次数上限：一个交易日内最多允许的做T完整回合数（1~20，默认 1 = 旧行为每日一次） */
   t_daily_count?: number;
+  /** 逆T总开关：先卖后买（高位高抛一笔、价格回补到位再买回）；默认关闭 */
+  enable_reverse_t?: boolean;
+  /** 逆T净利回补阈值（小数，0.012 = 高抛后价格回落 1.2% 即买回）；校验 0 < x < 1（严格） */
+  reverse_t_target_net_spread?: number;
+  /** 逆T缺口腿止损（小数，0 = 关闭，-0.015 = -1.5% 止损）；校验 -1 <= x <= 0 */
+  reverse_t_stop_loss_pct?: number;
+  /** 逆T尾盘硬截止时刻（HH:MM，默认 14:50），到点仍未买回则无条件买回 */
+  reverse_t_exit_cutoff?: string;
+  /** 逆T高抛入场窗口下限（HH:MM；null = 不限制）；上界硬编码 14:00 */
+  reverse_t_entry_start?: string | null;
+  /** 逆T高位触发涨幅阈值（小数，0.02 = 当日涨 2% 触发高抛；0 = 关闭该项）；校验 0 <= x <= 1 */
+  reverse_t_rally_pct?: number;
+  /** 逆T每日回合上限（整数，1~20，默认 1） */
+  reverse_t_daily_count?: number;
+  /** 单次缺口上限：缺口 ≤ 可卖底仓 × 该比例（小数，0.5 = 50%）；校验 0 < x <= 1 */
+  reverse_t_max_gap_ratio?: number;
+  /** 当日逆T亏损熔断线（小数；null = 关闭，负值如 -0.02 = -2%）；校验 null 或 -1 <= x < 0 */
+  reverse_t_daily_loss_cap?: number | null;
   /** 指数 beta 腿：空仓期间持有创业板 ETF，选到个股后卖出换股 */
   etf_beta_enabled?: boolean;
   etf_symbol?: string;
@@ -692,6 +710,10 @@ export interface ReportMetrics {
   total_fees: number;
   t_net_profit: number;
   t_trade_count: number;
+  /** 逆T（先卖后买）净贡献；旧报告/未开逆T时可能缺省，前端降级隐藏。 */
+  reverse_t_net_profit?: number;
+  /** 逆T成交笔数；旧报告/未开逆T时可能缺省，前端降级隐藏。 */
+  reverse_t_trade_count?: number;
   max_invested: number;
   exposure: number;
   max_float_loss: number;
@@ -973,6 +995,8 @@ export interface Position {
   /** 当前持仓成本中包含的买入手续费（卖出费用计入已实现盈亏）。 */
   buy_fee: number;
   t_active_qty: number;
+  /** 逆T缺口腿股数（高抛后待回补的缺口）；旧后端不返回时为 undefined。 */
+  reverse_t_qty?: number;
   last_price: number;
   market_value: number;
   float_pnl: number;
@@ -1068,6 +1092,9 @@ export interface PaperMetrics {
   total_return: number;
   total_trades: number;
   t_trade_count: number;
+  /** 逆T（先卖后买）已实现盈亏与成交笔数；旧后端不返回时为 undefined。 */
+  reverse_t_net_profit?: number;
+  reverse_t_trade_count?: number;
   /** ETF beta 腿已实现盈亏（BETA 卖出 realized_pnl 求和）。 */
   beta_pnl: number;
   beta_trade_count: number;
@@ -1183,6 +1210,9 @@ export interface PaperStrategyMetrics {
   avg_holding_days: number | null;
   t_net_profit: number;
   t_trade_count: number;
+  /** 逆T（先卖后买）净贡献与成交笔数；旧后端不返回时为 undefined。 */
+  reverse_t_net_profit?: number;
+  reverse_t_trade_count?: number;
   beta_pnl: number;
   beta_trade_count: number;
   max_invested: number;

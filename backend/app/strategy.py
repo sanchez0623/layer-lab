@@ -128,6 +128,15 @@ STRATEGY_STATE_FIELDS: list[tuple[str, str, object]] = [
     # 当日已成交的做T BUY 回合计数（int）：_t_eligible 以「已达 t_daily_count 上限」拦截，
     # 取代旧 bool t_traded_today（仅能表达 0/1 次/天）。start_day 清零；T BUY 成交时 +1。
     ("t_traded_today_count", "int", 0),
+    # ---- 逆T（先卖后买）运行态：与正T独立，互不复用 t_* 字段。----
+    # reverse_t_order_submitted：逆T高抛（SELL RT）委托已提交/成交，正在一轮逆T中（防重复建缺口）。
+    # reverse_t_exit_submitted：逆T回补（BUY RT）委托已提交，防重复回补。
+    # reverse_t_traded_today_count：当日已成交逆T完整回合数（_t_eligible_reverse 每日次数闸）。
+    # reverse_t_realized_today：当日逆T已实现盈亏累计（BUY RT 成交时累加，亏损熔断闸用）。
+    ("reverse_t_order_submitted", "bool", False),
+    ("reverse_t_exit_submitted", "bool", False),
+    ("reverse_t_traded_today_count", "int", 0),
+    ("reverse_t_realized_today", "float", 0.0),
     ("recent_long_upper", "bool", False),
     ("event_halt", "bool", False),
     # 方案A 两段式止盈（达标转 trailing）运行态：浮盈达到激活点（price_take_profit）后
@@ -278,6 +287,11 @@ class LayeredTStrategy(Strategy):
         self.t_order_submitted = False
         self.t_exit_submitted = False
         self.t_traded_today_count = 0
+        # 逆T（先卖后买）运行态，见 STRATEGY_STATE_FIELDS 注释。与正T独立账本/状态。
+        self.reverse_t_order_submitted = False
+        self.reverse_t_exit_submitted = False
+        self.reverse_t_traded_today_count = 0
+        self.reverse_t_realized_today = 0.0
         self.recent_long_upper = False
         self.event_halt = False
         # 方案A 两段式止盈（达标转 trailing）运行态，见 STRATEGY_STATE_FIELDS 注释。
@@ -357,6 +371,12 @@ class LayeredTStrategy(Strategy):
         self.t_order_submitted = False
         self.t_exit_submitted = False
         self.t_traded_today_count = 0
+        # 逆T每日运行态清零（缺口 position.reverse_t_qty 由尾盘硬截止回补，正常不留隔夜；
+        # 若因故残留，次日退出分支仍会看到 reverse_t_qty>0 并继续回补）。
+        self.reverse_t_order_submitted = False
+        self.reverse_t_exit_submitted = False
+        self.reverse_t_traded_today_count = 0
+        self.reverse_t_realized_today = 0.0
         self.recent_long_upper = False
         # 新交易日：昨日未成交的首仓委托已在日切取消，允许今天重新发尾盘首仓。
         self.entry_submitted_date = None
@@ -382,6 +402,11 @@ class LayeredTStrategy(Strategy):
         self.round_t_start = account.t_net_profit
         self.t_order_submitted = False
         self.t_exit_submitted = False
+        # 轮次闭合：清逆T运行态（清仓守卫已确保清仓前回补缺口，position.reverse_t_qty 归 0）。
+        self.reverse_t_order_submitted = False
+        self.reverse_t_exit_submitted = False
+        self.reverse_t_traded_today_count = 0
+        self.reverse_t_realized_today = 0.0
         self.event_halt = False
         self.entry_submitted_date = None
         self.add_submitted_date = None
@@ -455,6 +480,18 @@ class LayeredTStrategy(Strategy):
                 # t_qty 已归零（position.t_qty 在 _t_eligible 里天然互斥），下一根 bar 即可再评估。
                 self.t_exit_submitted = True
                 self.t_order_submitted = False
+        if fill.purpose == "RT":
+            if fill.side == "SELL":
+                # 逆T高抛建缺口成交：标记一轮逆T进行中（防重复建缺口），复位回补标记。
+                self.reverse_t_order_submitted = True
+                self.reverse_t_exit_submitted = False
+            else:
+                # 逆T回补完成：当日完整回合 +1、复位入场标记、累加当日已实现盈亏（熔断闸用）。
+                # realized 由 broker 记在 fill.realized_pnl（= 卖出净所得基数 − 回补成本）。
+                self.reverse_t_traded_today_count += 1
+                self.reverse_t_exit_submitted = True
+                self.reverse_t_order_submitted = False
+                self.reverse_t_realized_today += float(fill.realized_pnl or 0.0)
 
     def _returns(self, account: BrokerAccount, symbol: str, current_price: float,
                  round_t_start: float) -> tuple[float, float]:
@@ -526,6 +563,16 @@ class LayeredTStrategy(Strategy):
         # 卖出阈值按板块口径：科创板最小申报 200 股，创业板/主板 100 股整手。
         # 低于阈值的零头不单独发单（清仓走 broker 零股整笔卖出通道）。
         min_sell = board_sell_threshold(position.symbol)
+        # 清仓守卫：有未回补逆T缺口时，**先**发 BUY RT 回补还原底仓，再清仓——否则永久仓
+        # 卖出后会留下永久裸缺口（卖飞的份额再也无法通过轮动买回）。回补单排在清仓卖单之前，
+        # 撮合时先成交 BUY RT 还原 permanent_qty（回补不占 T+1 锁定，可卖数量即时恢复），
+        # 随后 PERMANENT 清仓卖单即可卖全部还原后的底仓。
+        rt_quantity = position.reverse_t_qty
+        if rt_quantity > 0 and rt_quantity >= min_sell:
+            requests.append(OrderRequest(
+                symbol=position.symbol, side="BUY", quantity=rt_quantity,
+                purpose="RT", execution_mode=mode, reason="清仓前回补逆T缺口",
+            ))
         t_quantity = min(position.t_qty, position.permanent_sellable_qty)
         if t_quantity >= min_sell:
             requests.append(OrderRequest(
@@ -1296,6 +1343,9 @@ class LayeredTStrategy(Strategy):
             # 当日做T回合已达上限（t_daily_count 可配置，默认 1 = 旧行为每日一次）。
             or self.t_traded_today_count >= self.config.t_daily_count
             or self.t_order_submitted
+            # 正逆T同日互斥：当日已有未回补逆T缺口（reverse_t_qty>0）时不再做正T
+            # （做了逆T当天不再做正T，反之亦然）。
+            or position.reverse_t_qty > 0
             or position.t_qty or len(history) < 5
         ):
             return False
@@ -1338,6 +1388,161 @@ class LayeredTStrategy(Strategy):
             and (closes[-1] < closes[-3] * 0.97 or closes[-1] < closes[0] * 0.95)
         )
         return not one_sided_down
+
+    def _t_eligible_reverse(self, history: list[Bar], bar: Bar, account: BrokerAccount,
+                            live_turnover: float | None = None,
+                            live_bid: float | None = None, live_ask: float | None = None,
+                            daily_amplitude: float | None = None,
+                            daily_turnover_rate: float | None = None) -> bool:
+        """逆T（先卖后买）准入：复用正T四阈值/往返成本/振幅/换手/盘口口径 + 逆T专属闸。
+
+        ⚠️ 振幅/换手/盘口必须从 ``apply_bar`` 同样接线（与 ``_t_eligible`` 逐字一致），
+        否则会重蹈「准入恒 False」事故（40f24d6 教训，见 docs/agents/domain-trading.md）。
+        只判「准入」，不判「触发」——高位涨幅触发在 ``_reverse_t_entry_requests``。
+        """
+        if not self.config.enable_reverse_t:
+            return False
+        position = account.position(bar.symbol)
+        if (
+            # 与正T互斥：正T仓在途 / 逆T缺口在途 / 逆T高抛委托在途时不再新开逆T。
+            position.t_qty > 0
+            or position.reverse_t_qty > 0
+            or self.reverse_t_order_submitted
+            # 永久仓优先：当日已发永久仓加仓/首仓则不做逆T（与 _t_eligible 同一道 defense-in-depth）。
+            or self.add_submitted_date == bar.date
+            # Armed/清仓中、当日逆T回合已达上限、正T委托在途、历史不足——均不做逆T。
+            or self.armed
+            or self.liquidating
+            or self.reverse_t_traded_today_count >= self.config.reverse_t_daily_count
+            or self.t_order_submitted
+            or len(history) < 5
+        ):
+            return False
+        # 当日逆T已实现亏损熔断：累计达 reverse_t_daily_loss_cap（负值）即停止新开逆T。
+        cap = self.config.reverse_t_daily_loss_cap
+        if cap is not None and float(cap) < 0 and self.reverse_t_realized_today <= float(cap):
+            return False
+        # 硬前置：底仓可卖数量须达板块最小申报（逆T卖的是底仓，卖不出无从建缺口）。
+        if position.permanent_sellable_qty < board_sell_threshold(bar.symbol):
+            return False
+        recent = history[-5:]
+        # 振幅/换手/盘口：与 _t_eligible 逐字一致（调用方经 apply_bar 同样接线，防恒 False）。
+        if daily_amplitude is not None:
+            average_amplitude = daily_amplitude
+        else:
+            average_amplitude = mean(
+                (item.high - item.low) / (item.prev_close or item.open) for item in recent
+            )
+        turnover = daily_turnover_rate if daily_turnover_rate is not None else recent[-1].turnover_rate
+        if turnover is None and live_turnover is not None:
+            turnover = live_turnover
+        if average_amplitude < self.config.t_min_amplitude or turnover is None:
+            return False
+        if not self.config.t_min_turnover <= turnover <= self.config.t_max_turnover:
+            return False
+        bid = bar.bid if bar.bid is not None else live_bid
+        ask = bar.ask if bar.ask is not None else live_ask
+        if bid is None or ask is None or ask <= bid or bar.volume < 100:
+            return False
+        estimated_cost = self._t_roundtrip_cost()
+        if average_amplitude - estimated_cost < self.config.t_min_expected_net_spread:
+            return False
+        # one_sided_up 过滤：连续 3 根收涨且涨幅达标时不做逆T（防在单边上涨里卖飞踏空）。
+        closes = [item.close for item in recent]
+        one_sided_up = (
+            closes[-1] > closes[-2] > closes[-3]
+            and (closes[-1] > closes[-3] * 1.03 or closes[-1] > closes[0] * 1.05)
+        )
+        return not one_sided_up
+
+    def _reverse_t_exit_requests(self, bar: Bar, account: BrokerAccount, position: Position,
+                                 current_time: dtime) -> list[OrderRequest]:
+        """逆T缺口退出：尾盘硬截止（无条件回补）> 止损（卖飞强制回补）> 净利回补。
+
+        优先级与正T退出一致（硬截止最优先，保证不留隔夜裸缺口）。每股净卖价基准
+        ``sell_net = reverse_t_cost / reverse_t_qty``（reverse_t_cost 是高抛净所得总额，
+        开仓即定格，改配置不回填在途缺口，架构原则 3）。
+        """
+        if self.reverse_t_exit_submitted:
+            return []
+        quantity = position.reverse_t_qty
+        if quantity < board_sell_threshold(bar.symbol):
+            # 缺口低于板块最小申报（极端零头），无法单独回补，交由清仓守卫兜底。
+            return []
+        sell_net = position.reverse_t_cost / quantity if quantity > 0 else 0.0
+        # 1) 尾盘硬截止：到 reverse_t_exit_cutoff 无条件回补还原底仓，不留隔夜裸缺口。
+        cutoff = datetime.strptime(self.config.reverse_t_exit_cutoff, "%H:%M").time()
+        if current_time >= cutoff:
+            self.reverse_t_exit_submitted = True
+            return [OrderRequest(
+                symbol=bar.symbol, side="BUY", quantity=quantity, purpose="RT",
+                execution_mode="NEXT_BAR", reason="逆T尾盘截止回补",
+            )]
+        # 2) 止损（卖飞）：当前价 ≥ 每股净卖价 ×(1 + |stop_loss|) 即回补（买贵 = 亏），砍断卖飞。
+        #    0 = 关闭。
+        if self.config.reverse_t_stop_loss_pct < 0:
+            stop_price = sell_net * (1 + abs(self.config.reverse_t_stop_loss_pct))
+            if bar.close >= stop_price:
+                self.reverse_t_exit_submitted = True
+                return [OrderRequest(
+                    symbol=bar.symbol, side="BUY", quantity=quantity, purpose="RT",
+                    execution_mode="NEXT_BAR",
+                    reason=f"逆T止损卖飞{abs(self.config.reverse_t_stop_loss_pct) * 100:.1f}%",
+                )]
+        # 3) 净利回补：当前价 ≤ 每股净卖价 ×(1 − 净目标 − 往返成本) 即回补锁定利润。
+        target = sell_net * (1 - self.config.reverse_t_target_net_spread - self._t_roundtrip_cost())
+        if bar.close <= target:
+            self.reverse_t_exit_submitted = True
+            return [OrderRequest(
+                symbol=bar.symbol, side="BUY", quantity=quantity, purpose="RT",
+                execution_mode="NEXT_BAR", reason="逆T净利回补",
+            )]
+        return []
+
+    def _reverse_t_entry_requests(self, history: list[Bar], bar: Bar, account: BrokerAccount,
+                                  position: Position, current_time: dtime,
+                                  live_turnover: float | None, live_bid: float | None,
+                                  live_ask: float | None, daily_amplitude: float | None,
+                                  daily_turnover_rate: float | None) -> list[OrderRequest]:
+        """逆T高抛入场：涨幅触发 + 时间窗 [entry_start,14:00) + 体量封顶（max_gap_ratio）。
+
+        股数 = min(目标金额折股, permanent_sellable_qty × max_gap_ratio)，且 ≥ 板块最小申报。
+        """
+        # 时间窗：下限 reverse_t_entry_start（None = 不限制），上界硬编码 14:00（同正T）。
+        if self.config.reverse_t_entry_start is not None:
+            entry_start = datetime.strptime(self.config.reverse_t_entry_start, "%H:%M").time()
+            if current_time < entry_start:
+                return []
+        if current_time >= datetime.strptime("14:00", "%H:%M").time():
+            return []
+        # 高位触发（v1 只做当日涨幅触发，VWAP 偏离触发留 v2）：0 = 关闭。
+        rally = self.config.reverse_t_rally_pct
+        if rally <= 0 or not bar.prev_close or bar.prev_close <= 0:
+            return []
+        if bar.close / bar.prev_close - 1 < rally:
+            return []
+        # 准入各闸（复用正T四阈值/盘口/振幅/换手 + 逆T专属闸 + one_sided_up 过滤）。
+        if not self._t_eligible_reverse(history, bar, account, live_turnover=live_turnover,
+                                        live_bid=live_bid, live_ask=live_ask,
+                                        daily_amplitude=daily_amplitude,
+                                        daily_turnover_rate=daily_turnover_rate):
+            return []
+        # 体量：目标金额折股 与 可卖底仓×max_gap_ratio 取小（缺口封顶防卖飞），≥ 板块最小申报。
+        rules = rules_for(bar.symbol)
+        step = max(1, rules.step)
+        gap_cap = (int(position.permanent_sellable_qty * self.config.reverse_t_max_gap_ratio) // step) * step
+        quantity = min(
+            board_buy_quantity(bar.symbol, self._t_order_amount(account), bar.close),
+            gap_cap,
+            position.permanent_sellable_qty,
+        )
+        if quantity < board_sell_threshold(bar.symbol):
+            return []
+        self.reverse_t_order_submitted = True
+        return [OrderRequest(
+            symbol=bar.symbol, side="SELL", quantity=quantity, purpose="RT",
+            execution_mode="NEXT_BAR", reason="逆T高抛_涨幅触发",
+        )]
 
     def on_intraday(
         self, history: list[Bar], recent_bars: list[Bar], bar: Bar,
@@ -1426,6 +1631,22 @@ class LayeredTStrategy(Strategy):
                     execution_mode="NEXT_BAR", reason="T净利止盈",
                 )]
             return []
+        # ---- 逆T（先卖后买）：与正T互斥，t_qty==0 时才评估 ----
+        # 有未回补缺口：优先处理退出（尾盘硬截止 > 止损卖飞 > 净利回补）。
+        if position.reverse_t_qty > 0:
+            exit_req = self._reverse_t_exit_requests(bar, account, position, current_time)
+            if exit_req:
+                return exit_req
+            # 缺口仍在（回补委托已提交未成交，或尚未到回补条件）→ 本根不再走入场逻辑。
+            return []
+        # 无缺口且开启逆T：涨幅触发高抛建缺口；未触发则回落到下方正T入场。
+        if self.config.enable_reverse_t:
+            entry_req = self._reverse_t_entry_requests(
+                history, bar, account, position, current_time,
+                live_turnover, live_bid, live_ask, daily_amplitude, daily_turnover_rate,
+            )
+            if entry_req:
+                return entry_req
         # 做T入场窗口：下限 t_entry_start（默认 None = 不限制入场时间，向后兼容旧行为）、
         # 上界 14:00。t_entry_start 可配置（设 "11:00" 可启用入场窗口下限）。
         if self.config.t_entry_start is not None:

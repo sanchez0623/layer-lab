@@ -28,6 +28,15 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   t_min_expected_net_spread: '做 T 最小期望净利',
   t_min_base_entries: '做 T 底仓笔数门槛',
   t_daily_count: '做 T 每日次数',
+  enable_reverse_t: '逆T开关',
+  reverse_t_target_net_spread: '逆T净利回补阈值',
+  reverse_t_stop_loss_pct: '逆T缺口腿止损',
+  reverse_t_exit_cutoff: '逆T尾盘截止时间',
+  reverse_t_entry_start: '逆T入场窗口下限',
+  reverse_t_rally_pct: '逆T高位触发涨幅',
+  reverse_t_daily_count: '逆T每日次数',
+  reverse_t_max_gap_ratio: '逆T缺口比例上限',
+  reverse_t_daily_loss_cap: '逆T当日亏损熔断',
   max_holding_days: '超期未 arm 天数',
   max_holding_mode: '超期未 arm 模式',
   holding_tp_override: '降阈后止盈',
@@ -138,6 +147,48 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
   const dailyCount = config.t_daily_count;
   if (dailyCount !== undefined && !(isNum(dailyCount) && Number.isInteger(dailyCount) && dailyCount >= 1 && dailyCount <= 20)) {
     issue('t_daily_count', '做T每日次数需为 1–20 的整数');
+  }
+
+  // ---- 逆 T（先卖后买）相关：与后端 __post_init__ 同口径 ----------------------
+  // 净利回补阈值：严格 (0, 1)。
+  const rtNetSpread = config.reverse_t_target_net_spread;
+  if (isNum(rtNetSpread) && !(rtNetSpread > 0 && rtNetSpread < 1)) {
+    issue('reverse_t_target_net_spread', '须为大于 0 且小于 100% 的百分数');
+  }
+  // 缺口腿止损：[-1, 0]（0 = 关闭，负值 = 止损比例）。
+  const rtStop = config.reverse_t_stop_loss_pct;
+  if (rtStop !== undefined && !(isNum(rtStop) && rtStop >= -1 && rtStop <= 0)) {
+    issue('reverse_t_stop_loss_pct', '须为 -100%~0 之间（0 = 关闭，负值 = 止损比例）');
+  }
+  // 尾盘硬截止时刻：合法 HH:MM。
+  const rtCutoff = config.reverse_t_exit_cutoff;
+  if (rtCutoff !== undefined && !isTimeOfDay(rtCutoff)) {
+    issue('reverse_t_exit_cutoff', '须为合法的 HH:MM 时间（如 14:50）');
+  }
+  // 高抛入场窗口下限：null（不限制）或合法 HH:MM。
+  const rtEntryStart = config.reverse_t_entry_start;
+  if (rtEntryStart !== null && rtEntryStart !== undefined && !isTimeOfDay(rtEntryStart)) {
+    issue('reverse_t_entry_start', '须为合法的 HH:MM 时间（如 09:40），或留空表示不限制');
+  }
+  // 高位触发涨幅阈值：[0, 1]（0 = 关闭该项，开启须在 (0, 1]）。
+  const rtRally = config.reverse_t_rally_pct;
+  if (rtRally !== undefined && !(isNum(rtRally) && rtRally >= 0 && rtRally <= 1)) {
+    issue('reverse_t_rally_pct', '须为 0~100% 的百分数（0 = 关闭该项）');
+  }
+  // 每日逆T回合上限：1~20 整数。
+  const rtDailyCount = config.reverse_t_daily_count;
+  if (rtDailyCount !== undefined && !(isNum(rtDailyCount) && Number.isInteger(rtDailyCount) && rtDailyCount >= 1 && rtDailyCount <= 20)) {
+    issue('reverse_t_daily_count', '逆T每日次数需为 1–20 的整数');
+  }
+  // 单次缺口比例上限：(0, 1]。
+  const rtGapRatio = config.reverse_t_max_gap_ratio;
+  if (rtGapRatio !== undefined && !(isNum(rtGapRatio) && rtGapRatio > 0 && rtGapRatio <= 1)) {
+    issue('reverse_t_max_gap_ratio', '须为 0~100%（不含 0）的百分数');
+  }
+  // 当日亏损熔断线：null（关闭）或 -1 <= x < 0（负值，不含 0）。
+  const rtLossCap = config.reverse_t_daily_loss_cap;
+  if (rtLossCap !== null && rtLossCap !== undefined && !(isNum(rtLossCap) && rtLossCap >= -1 && rtLossCap < 0)) {
+    issue('reverse_t_daily_loss_cap', '须为 -100%~0 之间且不为 0 的负小数（留空 = 关闭熔断）');
   }
   // 硬性最大持仓天数：0~250 交易日整数（0 = 不限）。
   const forceDays = config.force_exit_holding_days;

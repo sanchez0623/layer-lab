@@ -601,6 +601,7 @@ def performance_metrics(
     total_withdrawn: float = 0.0, withdrawn_count: int = 0,
     withdrawals: list[dict[str, Any]] | None = None,
     buy_hold_benchmarks: list[dict[str, Any]] | None = None,
+    reverse_t_net_profit: float = 0.0,
 ) -> dict[str, Any]:
     if not equity_curve:
         raise ValueError("净值曲线为空")
@@ -710,7 +711,11 @@ def performance_metrics(
         "closed_rounds": len(closed), "total_trades": len(trades),
         "total_fees": money(total_fees), "t_net_profit": money(t_net_profit),
         "repo_income_total": repo_income_total,
-        "t_trade_count": sum(1 for item in trades if item["purpose"] == "T"),
+        # t_trade_count 含逆T（RT）：t_net_profit/t_trade_count 是统一「做T净贡献」口径。
+        "t_trade_count": sum(1 for item in trades if item["purpose"] in ("T", "RT")),
+        # 逆T归因：单独列出（是上面 t_* 的逆T子集，不额外计入权益，避免双重计算）。
+        "reverse_t_trade_count": sum(1 for item in trades if item["purpose"] == "RT"),
+        "reverse_t_net_profit": money(reverse_t_net_profit),
         "total_withdrawn": money(total_withdrawn), "withdrawn_count": withdrawn_count,
         "profit_withdrawn": money(profit_withdrawn),
         "max_invested": money(max_invested), "exposure": exposure,
@@ -3358,6 +3363,7 @@ class FunnelRotationBacktest:
                 withdrawn_count=len(self.account.withdrawals),
                 withdrawals=[item.to_dict() for item in self.account.withdrawals],
                 buy_hold_benchmarks=self._compute_buy_hold_benchmarks(),
+                reverse_t_net_profit=self.account.reverse_t_net_profit,
             )
         screening_count = len(self._trail)
         beta = self._beta_summary()

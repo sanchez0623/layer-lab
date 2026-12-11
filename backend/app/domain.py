@@ -8,8 +8,9 @@ from typing import Any, ClassVar, Literal
 
 Side = Literal["BUY", "SELL"]
 OrderType = Literal["MARKET", "LIMIT"]
-# PERMANENT=永久仓（轮动个股），T=做T仓，BETA=指数 beta 腿（ETF，独立于个股轮动）
-Purpose = Literal["PERMANENT", "T", "BETA"]
+# PERMANENT=永久仓（轮动个股），T=做T仓（正T：先买后卖），BETA=指数 beta 腿（ETF，独立于个股轮动），
+# RT=逆T仓（Reverse-T：先卖后买——高位高抛底仓建缺口，低位/尾盘回补还原底仓）
+Purpose = Literal["PERMANENT", "T", "BETA", "RT"]
 
 
 def daily_close_timestamp(value: str | datetime) -> datetime:
@@ -365,6 +366,40 @@ class StrategyConfig:
     # （年化最多 10%，防误填成 1% 之类的小数口径错误），且 min <= max。
     repo_yield_min: float = 0.010
     repo_yield_max: float = 0.015
+    # ---- 逆T（Reverse-T，先卖后买）-----------------------------------------
+    # 与正T（先买后卖）方向相反：高位高抛部分底仓建「缺口」，低位/尾盘回补还原底仓，
+    # 赚「高抛低吸」的价差。独立账本（Position.reverse_t_qty/cost），不复用 t_qty。
+    # 准入复用正T的四阈值（t_min_amplitude/t_min_turnover/t_max_turnover/
+    # t_min_expected_net_spread）、底仓笔数 t_min_base_entries、_t_roundtrip_cost()、
+    # _t_order_amount()，不另设独立阈值（v1 口径）。
+    # 逆T净利同时累加进统一 t_net_profit（一个「做T净贡献」）与 broker.reverse_t_net_profit
+    # （单独归因），注意不要双重计入权益。
+    # 总开关：False = 关闭逆T（向后兼容旧行为）。
+    enable_reverse_t: bool = False
+    # 逆T净利回补阈值：扣掉往返成本后净赚该比例即回补还原底仓（(0,1) 小数）。
+    # 回补目标价 = 卖出净价 ×(1 − reverse_t_target_net_spread − _t_roundtrip_cost())。
+    reverse_t_target_net_spread: float = 0.012
+    # 逆T缺口腿专属止损（开关：0 = 关闭，负值 = 启用）。高抛后价格继续涨、浮亏达此比例
+    # 即强制回补（砍断「卖飞」亏损）。校验见 __post_init__（[-1,0]，仿 t_stop_loss_pct）。
+    reverse_t_stop_loss_pct: float = -0.015
+    # 逆T尾盘硬截止时刻（HH:MM，24小时制）：到点仍有缺口则无条件回补还原底仓，
+    # 不留隔夜裸缺口。校验见 __post_init__（合法 HH:MM）。
+    reverse_t_exit_cutoff: str = "14:50"
+    # 逆T高抛入场窗口下限（HH:MM 或 None）：该时刻之前不建缺口，避开开盘高波动。
+    # 上界硬编码 14:00（on_intraday）。None = 不限制入场时间（向后兼容）。
+    reverse_t_entry_start: str | None = None
+    # 高位触发阈值（(0,1] 小数，0 = 关闭）：当日涨幅 bar.close/bar.prev_close − 1 ≥ 此值时
+    # 高抛建缺口（v1 只做「当日涨幅触发」，VWAP 偏离触发留 v2）。校验见 __post_init__。
+    reverse_t_rally_pct: float = 0.02
+    # 逆T每日次数上限：一个交易日内最多允许的逆T完整回合数（一次高抛→回补 = 1 回合）。
+    # 默认 1；可配置放大到每天多次（1~20）。校验见 __post_init__。
+    reverse_t_daily_count: int = 1
+    # 单次逆T缺口体量封顶比例（(0,1] 小数）：缺口股数 ≤ permanent_sellable_qty × 此比例。
+    # 默认 0.5 = 单次最多高抛一半可卖底仓，留一半缓冲防卖飞。校验见 __post_init__。
+    reverse_t_max_gap_ratio: float = 0.5
+    # 逆T当日已实现亏损熔断线（None/0 = 关闭；负值 = 启用，如 -0.02）：当日逆T已实现亏损
+    # 累计达此负值即停止新开逆T（_t_eligible_reverse 熔断闸）。校验见 __post_init__（[-1,0)）。
+    reverse_t_daily_loss_cap: float | None = None
 
     def __post_init__(self) -> None:
         if len(self.installment_amounts) != 16:
@@ -569,6 +604,51 @@ class StrategyConfig:
             raise ValueError("repo_yield_min 必须满足 0 <= repo_yield_min <= repo_yield_max（逆回购年化下限/上限）")
         if not 0 <= self.repo_yield_max <= 0.1:
             raise ValueError("repo_yield_max 必须在 [0, 0.1] 内（逆回购年化上限最多 10%，防误填）")
+        # ---- 逆T（Reverse-T）校验 -------------------------------------------
+        # 逆T净利回补阈值：须为 (0,1) 小数（严格大于0且小于1），0/1 无意义，源头拦下。
+        if not 0 < float(self.reverse_t_target_net_spread) < 1:
+            raise ValueError("reverse_t_target_net_spread 必须是大于0且小于1的小数（逆T净利回补阈值）")
+        self.reverse_t_target_net_spread = float(self.reverse_t_target_net_spread)
+        # 逆T止损：0 = 关闭；负值须在 [-1, 0) 内（如 -0.015 = -1.5%），仿 t_stop_loss_pct。
+        if not -1 <= float(self.reverse_t_stop_loss_pct) <= 0:
+            raise ValueError("reverse_t_stop_loss_pct 必须在 [-1, 0] 内（0 = 关闭，负值 = 逆T缺口腿止损比例）")
+        self.reverse_t_stop_loss_pct = float(self.reverse_t_stop_loss_pct)
+        # 逆T尾盘硬截止：合法 HH:MM。非法值在源头 400，而不是让尾盘回补悄悄失效。
+        try:
+            datetime.strptime(self.reverse_t_exit_cutoff, "%H:%M")
+        except (TypeError, ValueError):
+            raise ValueError("reverse_t_exit_cutoff 必须是合法的 HH:MM 时间（逆T尾盘强制回补截止点）")
+        # 逆T入场窗口下限：合法 HH:MM 或 None（=不限制，向后兼容）。
+        if self.reverse_t_entry_start is not None:
+            try:
+                datetime.strptime(self.reverse_t_entry_start, "%H:%M")
+            except (TypeError, ValueError):
+                raise ValueError("reverse_t_entry_start 必须是合法的 HH:MM 时间或 null（逆T高抛入场窗口下限）")
+        # 高位触发阈值：0 = 关闭（归一化），开启时须 (0,1]。
+        rally = float(self.reverse_t_rally_pct)
+        if rally == 0:
+            self.reverse_t_rally_pct = 0.0
+        elif not 0 < rally <= 1:
+            raise ValueError("reverse_t_rally_pct 必须在 (0,1] 内或为 0（逆T当日涨幅触发阈值，0 = 关闭）")
+        else:
+            self.reverse_t_rally_pct = rally
+        # 逆T每日次数上限：1~20 次/天。0/负值/过大值无意义，源头拦下。
+        if not 1 <= int(self.reverse_t_daily_count) <= 20:
+            raise ValueError("reverse_t_daily_count 必须在 1~20 次之间（逆T每日次数上限）")
+        self.reverse_t_daily_count = int(self.reverse_t_daily_count)
+        # 单次缺口体量封顶：须为 (0,1] 小数（占可卖底仓比例）。
+        if not 0 < float(self.reverse_t_max_gap_ratio) <= 1:
+            raise ValueError("reverse_t_max_gap_ratio 必须在 (0,1] 内（单次逆T缺口占可卖底仓比例上限）")
+        self.reverse_t_max_gap_ratio = float(self.reverse_t_max_gap_ratio)
+        # 当日已实现亏损熔断线：None/0 = 关闭；负值须在 [-1, 0) 内。
+        if self.reverse_t_daily_loss_cap is not None:
+            cap = float(self.reverse_t_daily_loss_cap)
+            if cap == 0:
+                self.reverse_t_daily_loss_cap = None
+            elif not -1 <= cap < 0:
+                raise ValueError("reverse_t_daily_loss_cap 必须是 [-1, 0) 内的负数或 null/0（逆T当日亏损熔断线，null = 关闭）")
+            else:
+                self.reverse_t_daily_loss_cap = cap
 
     @classmethod
     def from_dict(cls, value: dict[str, Any] | None) -> "StrategyConfig":
@@ -763,6 +843,16 @@ class Position:
     beta_cost: float = 0.0
     beta_fee: float = 0.0
     today_beta_buy_qty: int = 0
+    # 逆T（先卖后买）独立账本：高位高抛底仓时 permanent_qty 减少、reverse_t_qty 记「缺口」股数，
+    # reverse_t_cost 快照卖出净所得（作为回补的成本基数，开仓即定格，架构原则 3）。
+    # 回补时 permanent_qty 还原、reverse_t_qty 减少，realized = reverse_t_cost − 回补成本。
+    # 新增字段放末尾并带默认值，兼容旧账户 _positions_internal 反序列化。
+    # 注意：reverse_t_qty 是「待回补缺口」，不是实际持有股数，故不计入 total_qty / stock_qty /
+    # today_buy_qty / sellable_qty；today_reverse_t_buy_qty 也不加进 today_permanent_buy_qty
+    # （回补不占用 T+1 锁定，保证次日底仓可卖数量完全恢复）。
+    reverse_t_qty: int = 0
+    reverse_t_cost: float = 0.0
+    today_reverse_t_buy_qty: int = 0
 
     @property
     def total_qty(self) -> int:
@@ -817,6 +907,8 @@ class Position:
             "average_cost": self.average_cost,
             "buy_fee": self.buy_fee_in_cost,
             "t_active_qty": self.t_qty,
+            # 逆T缺口股数（待回补）：>0 表示当前有未回补的高抛缺口（先卖后买在途）。
+            "reverse_t_qty": self.reverse_t_qty,
             "last_price": price(self.last_price),
             "market_value": market_value,
             "float_pnl": money(market_value - total_cost),

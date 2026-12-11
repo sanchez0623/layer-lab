@@ -40,6 +40,19 @@
 - **深跌幅当日做T（`t_deep_drop_pct`，默认 0.10）**
   - 当日盘中跌幅（相对前收）**≥ 阈值**时绕过底仓笔数门槛（`sequence_index ≥ t_min_base_entries`，默认 1 笔 = 首笔建仓后即可做T）允许做T（20cm 板极端恐慌日抢反弹，退出仍走净利止盈 + T+1 尾盘强平）。
   - 阈值**大于 0 即可开启**（2026-11-22 起取消原「必须 ≥10%」下限，可设 10% 以下低门槛回测）；None/0 = 关闭；`__post_init__` 校验开启时须 (0,1]。模拟盘做T面板与回测页均可视化编辑。
+- **逆T（Reverse-T，先卖后买，3.17.0 起）**
+  - **方向**：与正T（先买后卖）相反——高位**高抛**部分底仓建「缺口」，低位/尾盘**回补**还原底仓，赚高抛低吸价差。独立账本（`Position.reverse_t_qty`/`reverse_t_cost`/`today_reverse_t_buy_qty`），**不复用** `t_qty`。
+  - **净利口径**：逆T realized 同时累加进统一 `t_net_profit`（一个「做T净贡献」）与独立 `BrokerAccount.reverse_t_net_profit`（单独归因）。回补（BUY RT）时才实现 `realized = reverse_t_cost − 回补成本`；高抛（SELL RT）只建缺口、`realized=0`，不重复计入。`t_net_profit`/`t_trade_count` 口径**已含逆T**（purpose ∈ {T, RT}）；`reverse_t_*` 是其子集，不额外计权益（避免双重计算）。
+  - **准入**：复用正T四阈值（`t_min_amplitude`/`t_min_turnover`/`t_max_turnover`/`t_min_expected_net_spread`）、底仓笔数 `t_min_base_entries`、`_t_roundtrip_cost()`、`_t_order_amount()`，**不设独立阈值**。`_t_eligible_reverse` 叠加逆T专属闸：`enable_reverse_t` 总开关、每日次数 `reverse_t_daily_count`、`add_submitted_date==bar.date→False`（永久仓优先）、硬前置 `permanent_sellable_qty ≥ board_sell_threshold`、`one_sided_up` 过滤（连续 3 收涨达标不做逆T防卖飞）、亏损熔断 `reverse_t_daily_loss_cap`。
+  - ⚠️ **振幅/换手/盘口必须从 `apply_bar` 同样接线**（与 `_t_eligible` 逐字一致），否则重蹈「准入恒 False」事故。单测 `test_reverse_t_eligibility_wiring_amplitude_turnover_from_apply_bar` 是逆T版回归防线。
+  - **高位触发（v1 只做当日涨幅）**：`bar.close/bar.prev_close − 1 ≥ reverse_t_rally_pct`（默认 2%，0 = 关闭）时高抛；VWAP 偏离触发留 v2。时间窗 `[reverse_t_entry_start, 14:00)`。缺口体量 `min(目标金额折股, permanent_sellable_qty × reverse_t_max_gap_ratio)`（默认 0.5 = 最多高抛一半可卖底仓防卖飞）且 ≥ 板块最小申报。
+  - **退出三档（优先级）**：尾盘硬截止 `reverse_t_exit_cutoff`（默认 14:50，无条件回补、**不留隔夜裸缺口**）> 止损卖飞 `reverse_t_stop_loss_pct`（默认 −1.5%，`bar.close ≥ 净卖价×(1+|stop|)` 强制回补）> 净利回补（`bar.close ≤ 净卖价×(1−spread−cost)`）。每股净卖价基准 `reverse_t_cost / reverse_t_qty`（开仓即定格，改配置不回填在途缺口，架构原则 3）。
+  - **正逆T同日互斥**：`reverse_t_qty>0 → _t_eligible False`（做了逆T当天不做正T）；`t_qty>0 → _t_eligible_reverse False`（反之亦然）。
+  - **清仓守卫**：`_liquidation_requests` 在有缺口（`reverse_t_qty>0`）时**先发 BUY RT 回补还原底仓**，再发清仓卖单——否则永久裸缺口无法通过轮动买回。回补不占 `today_permanent_buy_qty`，保证次日底仓可卖数量完全恢复（T+1 资金：卖出所得当日即可回补）。
+  - **状态字段**（`STRATEGY_STATE_FIELDS`，4 个）：`reverse_t_order_submitted`/`reverse_t_exit_submitted`/`reverse_t_traded_today_count`/`reverse_t_realized_today`，`start_day`/`reset_round` 清零。
+  - **手工下单不开放 RT**（`PaperOrderRequest.purpose` 仅 `PERMANENT`/`T`）——逆T 仅由自动策略驱动。
+  - **参数默认**：`enable_reverse_t=False` / `reverse_t_target_net_spread=0.012` / `reverse_t_stop_loss_pct=-0.015` / `reverse_t_exit_cutoff="14:50"` / `reverse_t_entry_start=None` / `reverse_t_rally_pct=0.02` / `reverse_t_daily_count=1` / `reverse_t_max_gap_ratio=0.5` / `reverse_t_daily_loss_cap=None`。均进 `AccountConfigRequest` + 前端做T分组（回测页 + 模拟盘做T面板）可视化编辑，`__post_init__` 与前端 `configValidation.ts` 两处同口径校验。
+  - 单测：`backend/tests/test_reverse_t.py`。
 
 ## 配置校验
 
