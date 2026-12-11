@@ -710,6 +710,10 @@ export interface ReportMetrics {
   total_fees: number;
   t_net_profit: number;
   t_trade_count: number;
+  /** 逆T（先卖后买）净贡献；旧报告/未开逆T时可能缺省，前端降级隐藏。 */
+  reverse_t_net_profit?: number;
+  /** 逆T成交笔数；旧报告/未开逆T时可能缺省，前端降级隐藏。 */
+  reverse_t_trade_count?: number;
   max_invested: number;
   exposure: number;
   max_float_loss: number;
@@ -991,6 +995,8 @@ export interface Position {
   /** 当前持仓成本中包含的买入手续费（卖出费用计入已实现盈亏）。 */
   buy_fee: number;
   t_active_qty: number;
+  /** 逆T缺口腿股数（高抛后待回补的缺口）；旧后端不返回时为 undefined。 */
+  reverse_t_qty?: number;
   last_price: number;
   market_value: number;
   float_pnl: number;
@@ -1086,6 +1092,9 @@ export interface PaperMetrics {
   total_return: number;
   total_trades: number;
   t_trade_count: number;
+  /** 逆T（先卖后买）已实现盈亏与成交笔数；旧后端不返回时为 undefined。 */
+  reverse_t_net_profit?: number;
+  reverse_t_trade_count?: number;
   /** ETF beta 腿已实现盈亏（BETA 卖出 realized_pnl 求和）。 */
   beta_pnl: number;
   beta_trade_count: number;
@@ -1201,6 +1210,9 @@ export interface PaperStrategyMetrics {
   avg_holding_days: number | null;
   t_net_profit: number;
   t_trade_count: number;
+  /** 逆T（先卖后买）净贡献与成交笔数；旧后端不返回时为 undefined。 */
+  reverse_t_net_profit?: number;
+  reverse_t_trade_count?: number;
   beta_pnl: number;
   beta_trade_count: number;
   max_invested: number;

@@ -5,7 +5,7 @@ import { lower, purposeLabel } from './format';
 export interface TradeFilters {
   /** 标的：trim 后子串匹配（如 688200 / sh.688200 / sz）。 */
   symbol: string;
-  /** 用途：原始枚举（PERMANENT/T/BETA）或中文标签（永久仓/T仓/ETF对冲），全等匹配。 */
+  /** 用途：原始枚举（PERMANENT/T/RT/BETA）或中文标签（永久仓/T仓/逆T/ETF对冲），全等匹配。 */
   purpose: string;
   /** 方向：BUY / SELL，全等匹配。 */
   side: string;
@@ -18,7 +18,7 @@ export interface TradeFilters {
 export const EMPTY_TRADE_FILTERS: TradeFilters = { symbol: '', purpose: '', side: '', round: '', reason: '' };
 
 /** 筛选用途选项（与后端 _PURPOSE_ENUMS 一致；展示名走 purposeLabel）。 */
-export const PURPOSE_FILTER_OPTIONS = ['PERMANENT', 'T', 'BETA'] as const;
+export const PURPOSE_FILTER_OPTIONS = ['PERMANENT', 'T', 'RT', 'BETA'] as const;
 
 /** 筛选方向选项。 */
 export const SIDE_FILTER_OPTIONS = ['BUY', 'SELL'] as const;
