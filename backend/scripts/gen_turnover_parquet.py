@@ -28,6 +28,7 @@ from baostock.util import socketutil as _su
 
 QUERY_TIMEOUT = 30          # 每只标的查询 socket 读超时（秒）
 CHECKPOINT_INTERVAL = 10    # 每拉取 N 只保存一次 checkpoint（小步进，减少卡死丢进度）
+MAX_QUERY_RETRIES = 3       # 单只标的瞬态失败（接收数据异常/socket 超时）的重试次数
 
 
 def _login():
@@ -76,10 +77,57 @@ def _save_checkpoint(path, results, start, end):
     os.replace(tmp, path)
 
 
+def _reconnect():
+    """瞬态失败后复位连接（logout 弄脏的连接 + 重新 login），失败不抛（下轮重试再试）。"""
+    try:
+        bs.logout()
+    except Exception:
+        pass
+    try:
+        _login()
+    except Exception:
+        pass
+
+
+def _fetch_one(code, start, end):
+    """单只标的拉日线 turn，带重试。返回 {date: turn小数}，重试耗尽返回 None。
+
+    覆盖两类瞬态失败，都重试：
+    - ``接收数据异常``：baostock 在 rs.next()/get_row_data() 迭代中抛的 RuntimeError，
+      不是 socket.timeout/OSError，旧逻辑抓不到 → 直接漏拉该票（本次修复的核心）。
+    - socket.timeout / OSError：读超时/网络抖动。
+    每次重试前 _reconnect() 复位被弄脏的连接。
+    """
+    for attempt in range(1, MAX_QUERY_RETRIES + 1):
+        try:
+            rs = bs.query_history_k_data_plus(
+                code,
+                "date,code,open,high,low,close,preclose,volume,amount,turn",
+                start_date=start, end_date=end, frequency="d", adjustflag="2",
+            )
+            if getattr(rs, "error_code", "0") != "0":
+                raise RuntimeError(f"error_code={rs.error_code} {getattr(rs, 'error_msg', '')}")
+            by_date = {}
+            while rs.next():
+                row = rs.get_row_data()
+                date, turn = row[0], row[9]
+                if turn not in ("", None):
+                    by_date[sys.intern(date)] = float(turn) / 100.0  # % -> 小数
+            return by_date
+        except Exception as e:
+            print(f"  {code} 第{attempt}/{MAX_QUERY_RETRIES}次失败({type(e).__name__}: {e})", flush=True)
+            if attempt < MAX_QUERY_RETRIES:
+                _reconnect()
+            else:
+                print(f"  {code} 重试耗尽 -> 跳过", flush=True)
+    return None
+
+
 def fetch_turn(codes, start, end, checkpoint=None):
     """串行拉每只标的的日线 (date, turn%)。返回 {code: {date: turn小数}}。
 
-    断点续传：checkpoint 中已完成的标的跳过；单只查询 socket 超时则跳过并重连。
+    断点续传：checkpoint 中已完成的标的跳过；单只查询瞬态失败（接收数据异常/
+    socket 超时）自动重试 MAX_QUERY_RETRIES 次，重试间复位连接，仍失败才跳过。
     """
     results = _load_checkpoint(checkpoint, start, end)
     if results:
@@ -105,34 +153,9 @@ def fetch_turn(codes, start, end, checkpoint=None):
         for i, code in enumerate(codes, 1):
             if code in results:
                 continue  # 已完成，跳过
-            timed_out = False
-            try:
-                rs = bs.query_history_k_data_plus(
-                    code,
-                    "date,code,open,high,low,close,preclose,volume,amount,turn",
-                    start_date=start, end_date=end, frequency="d", adjustflag="2",
-                )
-                by_date = {}
-                while rs.error_code == "0" and rs.next():
-                    row = rs.get_row_data()
-                    date, turn = row[0], row[9]
-                    if turn not in ("", None):
-                        by_date[sys.intern(date)] = float(turn) / 100.0  # % -> 小数
-                if by_date:
-                    results[code] = by_date
-            except (socket.timeout, OSError) as e:
-                timed_out = True
-                print(f"  TIMEOUT {code} -> 跳过 ({type(e).__name__})", flush=True)
-            if timed_out:
-                # 超时弄脏连接，重连复位。
-                try:
-                    bs.logout()
-                except Exception:
-                    pass
-                try:
-                    _login()
-                except Exception:
-                    pass
+            by_date = _fetch_one(code, start, end)
+            if by_date:
+                results[code] = by_date
             if i % 10 == 0:
                 print(f"  {i}/{len(codes)} ...", flush=True)
             if i % CHECKPOINT_INTERVAL == 0 or i == len(codes):
@@ -145,8 +168,12 @@ def fetch_turn(codes, start, end, checkpoint=None):
     return results
 
 
-def _write_parquet_stream(out: str, data: dict) -> int:
+def _write_parquet_stream(out: str, data: dict, *, append: bool = False) -> int:
     """分块流式写长表 parquet（code, date, turnover），返回总行数。
+
+    ``append=True``：保留目标文件已有的其它标的/区间数据，只新增/覆盖本次拉到的
+    标的（按 code 分组整体替换），避免跨区间补拉（先 2026 再补 2025）时把已有
+    数据整体冲掉。合并后按 code+date 去重（本次数据优先）。
 
     容器只有约 1.9GB 内存（应用常驻 ~1.3GB），一次性构造全量 rows 列表
     （274万+ 个 dict）会被 OOM SIGKILL。这里按 CHUNK_ROWS 分块写成临时
@@ -194,8 +221,18 @@ def _write_parquet_stream(out: str, data: dict) -> int:
     _flush()
 
     if part_files:
-        # 惰性合并 part 文件 → 最终文件（sink_parquet 流式，不整体载入内存）
-        pl.scan_parquet(os.path.join(tmpdir, "part_*.parquet")).sink_parquet(out)
+        new_lazy = pl.scan_parquet(os.path.join(tmpdir, "part_*.parquet"))
+        if append and os.path.exists(out):
+            # 保留旧文件里「本次未重拉」的标的；本次重拉的标的整段用新数据替换。
+            # code 分组整体替换：避免同一标的同一天出现两行（旧+新）。
+            old_lazy = pl.scan_parquet(out)
+            refetched = pl.Series("code", list(data.keys())).implode()
+            kept_old = old_lazy.filter(~pl.col("code").is_in(refetched))
+            merged = pl.concat([kept_old, new_lazy])
+            merged.select(pl.all()).unique(subset=["code", "date"], keep="first").sink_parquet(out)
+        else:
+            # 惰性合并 part 文件 → 最终文件（sink_parquet 流式，不整体载入内存）
+            new_lazy.sink_parquet(out)
     else:
         pl.DataFrame({
             "code": pl.Series("code", [], dtype=pl.String),
@@ -224,6 +261,9 @@ def main():
     ap.add_argument("--out", default=None, help="输出 parquet 路径")
     ap.add_argument("--checkpoint", default="/data/turnover_gen_progress.pkl",
                     help="断点续传 checkpoint 路径（--checkpoint= 传空关闭）")
+    ap.add_argument("--append", action="store_true",
+                    help="合并模式：保留目标 parquet 已有的其它标的/区间数据，只新增/覆盖本次拉到的标的，"
+                         "避免跨区间补拉（如先 2026 再补 2025）时把已有数据整体冲掉")
     args = ap.parse_args()
 
     # 默认双创全部标的（从 quan universe 取）
@@ -253,8 +293,8 @@ def main():
             out = "/data/quan/history/turnover_daily.parquet"
     os.makedirs(os.path.dirname(out), exist_ok=True)
     # 分块流式写：容器内存只有 ~1.9GB，一次性构造全量 rows 列表会被 OOM 杀掉。
-    n_rows = _write_parquet_stream(out, data)
-    print(f"写入 {out} ({n_rows} 行)", flush=True)
+    n_rows = _write_parquet_stream(out, data, append=args.append)
+    print(f"写入 {out} ({n_rows} 行, append={args.append})", flush=True)
 
 
 if __name__ == "__main__":
