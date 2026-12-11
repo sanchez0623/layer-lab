@@ -454,7 +454,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   } = useSymbolProfile(backtestMode === 'manual' ? manualSymbol : '', { startDate, endDate });
 
   // profile 就绪且起止日期为空时自动填入：end=min(last_date, 今天)，start=end 前推 3 年且不早于 first_date。
-  // 只在「日期为空」时填，不覆盖用户已选区间（换票时 changeManualSymbol 会先清空日期）。
+  // 只在「日期为空」时填（首次进手工模式 / 草稿没带日期）。换票保留用户已选区间，不重置。
   useEffect(() => {
     if (backtestMode !== 'manual') return;
     if (!symbolProfile?.first_date || !symbolProfile.last_date) return;
@@ -472,12 +472,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setDatesAutoFilled(true);
   }, [backtestMode, symbolProfile, startDate, endDate, manualSymbol]);
 
-  /** 手工选股换票：清空旧票的日期区间，等新票资料就绪后自动重新填入。 */
+  /** 手工选股换票：只换标的，保留用户已选的起止日期（新票数据区间不重叠时由提交校验提示）。 */
   const changeManualSymbol = (code: string) => {
     setManualSymbol(code);
-    setStartDate('');
-    setEndDate('');
-    setDatesAutoFilled(false);
   };
 
   /** 切换自动选股 / 手工选股（作业在途时禁用，避免中途改变回测语义）。 */
