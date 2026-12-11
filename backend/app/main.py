@@ -341,11 +341,14 @@ class BacktestJobRequest(BaseModel):
     - ``mode="manual"``：用户手工指定 1–10 只双创标的（按代码规范化+去重），策略/撮合/
       费用等其余逻辑与漏斗模式完全一致；``index_gate`` 控制大盘门（auto/off），
       ``first_day_entry`` 控制是否在回测起始日强制建首仓（该笔不过大盘门）。
+    - ``mode="random"``：随机选股——范围 = ``boards`` 多选（创业板/科创板），每次清仓后
+      从范围内随机选一只换票；``symbols`` 必须为空，``random_seed`` 可选（固定随机种子，
+      便于复现；不传则每次随机）。
     ``accounts`` 为空时用顶层 ``initial_cash`` 跑单账户（旧请求兼容）；
     非空时逐账户并行跑（最多 5 个），每账户一份独立报告 + 作业行留批次摘要。
     """
 
-    mode: Literal["funnel", "manual"] = "funnel"
+    mode: Literal["funnel", "manual", "random"] = "funnel"
     name: str = "选股漏斗轮动回测"
     initial_cash: float = Field(default=4_000_000.0, gt=0)
     start_date: str | None = None
@@ -355,6 +358,9 @@ class BacktestJobRequest(BaseModel):
     screener: dict | None = None
     accounts: list[BacktestAccountRequest] = Field(default_factory=list, max_length=5)
     symbols: list[str] = Field(default_factory=list, max_length=10)
+    # 随机选股（mode="random"）：板块多选（创业板/科创板）+ 可选随机种子（复现用）。
+    boards: list[str] = Field(default_factory=list)
+    random_seed: int | None = None
     index_gate: Literal["auto", "off"] = "auto"
     first_day_entry: bool = True
 
@@ -370,7 +376,7 @@ class BacktestConfigDraftRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["single", "funnel", "manual"] | None = None
+    mode: Literal["single", "funnel", "manual", "random"] | None = None
     name: str | None = Field(default=None, max_length=120)
     initial_cash: float | None = Field(default=None, gt=0)
     start_date: str | None = None
@@ -383,6 +389,9 @@ class BacktestConfigDraftRequest(BaseModel):
     screener: dict[str, Any] | None = None
     accounts: list[BacktestAccountRequest] | None = None
     symbols: list[str] | None = None
+    # 随机选股草稿字段：manual/random 允许为空（草稿只做「表单记忆」，不阻断）。
+    boards: list[str] | None = None
+    random_seed: int | None = None
     index_gate: Literal["auto", "off"] | None = None
     first_day_entry: bool | None = None
     preset_id: str | None = Field(default=None, max_length=64)
@@ -1004,7 +1013,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.15.0",
+        version="3.16.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1050,24 +1059,40 @@ def create_app() -> FastAPI:
         ``mode="manual"``：手工标的池随作业参数透传给引擎（symbols/index_gate/
         first_day_entry），并强制走线程路径 + 不建作业级选股/L1 缓存——手工模式
         不选股，缓存无意义，且避免多进程下重复加载（T1 引擎侧同样跳过 L1 指标表）。
+
+        ``mode="random"``：随机选股——API 层已按 boards 解析出随机池（universe），
+        这里把 random_pick/seed/universe 逐字透传给引擎；与手工模式一样不跑选股漏斗，
+        同样强制线程路径 + 不建 ScreenCache/L1 指标槽（无缓存收益）。
         """
         mode = params.get("mode", "funnel")
         manual = mode == "manual"
+        random_pick = mode == "random"
         config = resolve_config(params.get("config") or {}, params.get("fees"))
         name = params.get("name") or "回测"
-        if mode not in {"funnel", "manual"}:
+        if mode not in {"funnel", "manual", "random"}:
             raise ValueError(f"不支持的回测模式: {mode}")
         # 手工标的池（API 层已规范化/去重）；漏斗模式必须为 None，保持引擎旧分支。
         symbols = [str(item) for item in (params.get("symbols") or [])] if manual else None
         index_gate = params.get("index_gate") or "auto"
         first_day_entry = bool(params.get("first_day_entry", True))
+        # 随机选股种子（开关/随机池在 service 就绪后解析）：逐字透传给引擎。
+        seed = params.get("random_seed") if random_pick else None
         screener = ScreenerConfig.from_dict({**(params.get("screener") or {}), "enable_fundamental_veto": False})
         service = screener_service()
+        universe: list[str] | None = None
+        if random_pick:
+            from .symbols import resolve_random_universe  # noqa: PLC0415
+            # 随机池按 boards 现场解析（与提交时同口径，断点续传也一致）。
+            universe = resolve_random_universe(service.store, [
+                str(item) for item in (params.get("boards") or [])
+            ])
+            if not universe:
+                raise ValueError("所选板块在本地日线库中没有可用标的。")
         accounts = params.get("accounts") or [
             {"name": name, "initial_cash": params["initial_cash"], "pick_index": 1}
         ]
-        # 各账户统一注入作业级日期区间 + 手工模式三参数（进程级并行时子进程从 spec 取）；
-        # 多账户共享按日选股缓存（同交易日 L0→L4 只算一次，仅漏斗模式）。
+        # 各账户统一注入作业级日期区间 + 手工模式三参数 + 随机模式三参数
+        # （进程级并行时子进程从 spec 取）；多账户共享按日选股缓存（仅漏斗模式）。
         account_specs = [
             {
                 **account,
@@ -1076,15 +1101,18 @@ def create_app() -> FastAPI:
                 "symbols": symbols,
                 "index_gate": index_gate,
                 "first_day_entry": first_day_entry,
+                "random_pick": random_pick,
+                "seed": seed,
+                "universe": universe,
             }
             for account in accounts
         ]
         # 进程级并行开关：默认关闭（服务器无资源，走线程路径）。仅当数据源为 quan
         # parquet 只读源时启用——UniverseStore 是 sqlite + WAL，多子进程同时初始化会
         # 在 Windows 上锁死（DDL 跨进程争锁），而 quan 主链路是 parquet 只读，无此问题。
-        # 手工模式强制 0（不选股，无 L1 大表收益，且标的池小，进程启动开销不划算）。
+        # 手工/随机模式强制 0（不选股，无 L1 大表收益，且标的池小，进程启动开销不划算）。
         process_specs: list[dict] = []
-        _process_workers = 0 if manual else process_workers(len(account_specs))
+        _process_workers = 0 if (manual or random_pick) else process_workers(len(account_specs))
         if _process_workers > 0 and getattr(service.store, "provider", "") == "quan_parquet":
             resume_slots = multi_states(resume_state)
             process_specs = [
@@ -1095,6 +1123,10 @@ def create_app() -> FastAPI:
                     "symbols": symbols,
                     "index_gate": index_gate,
                     "first_day_entry": first_day_entry,
+                    # 随机模式契约参数（随机模式不走进程路径，但保持 spec 契约一致）。
+                    "random_pick": random_pick,
+                    "seed": seed,
+                    "universe": universe,
                     "resume_slot": (
                         resume_slots[index]
                         if resume_slots and index < len(resume_slots) else None
@@ -1114,9 +1146,9 @@ def create_app() -> FastAPI:
             # 线程路径：作业级共享按日选股缓存（同交易日 L0→L4 只算一次）与 L1 向量化
             # 指标表（同源同区间只构建/驻留一份，内存不随账户数放大；5 账户不 OOM）。
             # 槽的生命周期挂在本 builder 的闭包上，作业结束引擎释放即被 GC，不跨作业泄漏。
-            # 手工模式不选股、不建 L1 指标表 → 显式传 None，避免白白建一份大缓存。
-            screen_cache = None if manual else ScreenCache()
-            l1_cache_slot = None if manual else L1MetricsCacheSlot()
+            # 手工/随机模式不选股、不建 L1 指标表 → 显式传 None，避免白白建一份大缓存。
+            screen_cache = None if (manual or random_pick) else ScreenCache()
+            l1_cache_slot = None if (manual or random_pick) else L1MetricsCacheSlot()
             engines = [
                 build_funnel_engine(
                     service.store, application.state.market_service, screener, config,
@@ -1125,6 +1157,9 @@ def create_app() -> FastAPI:
                     symbols=symbols,
                     index_gate=index_gate,
                     first_day_entry=first_day_entry,
+                    random_pick=random_pick,
+                    seed=seed,
+                    universe=universe,
                 )
                 for spec in account_specs
             ]
@@ -2692,6 +2727,37 @@ def create_app() -> FastAPI:
             )
         return symbols
 
+    def resolve_random_universe_or_400(raw_boards: list[str] | None) -> list[str]:
+        """随机选股：板块多选校验 + 解析随机池（供 /api/backtests/jobs 复用）。
+
+        去重保序 → 逐板块校验在 SUPPORTED_BOARDS（非法 → 400）→ 解析板块内有日线的
+        标准代码列表（空 → 400）。返回随机池（去重保序，作为引擎 universe）。
+        """
+        from .symbols import resolve_random_universe  # noqa: PLC0415
+
+        boards: list[str] = []
+        for item in (raw_boards or []):
+            board = str(item).strip()
+            if board and board not in boards:
+                boards.append(board)
+        if not boards:
+            raise HTTPException(status_code=400, detail="随机选股至少需要选择一个板块。")
+        invalid = [board for board in boards if board not in SUPPORTED_BOARDS]
+        if invalid:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "随机选股仅支持板块："
+                    f"{'、'.join(SUPPORTED_BOARDS)}；收到非法板块：{'、'.join(invalid)}"
+                ),
+            )
+        universe = resolve_random_universe(screener_service().store, boards)
+        if not universe:
+            raise HTTPException(
+                status_code=400, detail="所选板块在本地日线库中没有可用标的。",
+            )
+        return universe
+
     @application.post("/api/backtests/jobs", status_code=202)
     def create_backtest_job(request: BacktestJobRequest):
         """提交后台回测任务，立即返回 job_id；串行不排队，忙时返回 409。
@@ -2699,7 +2765,9 @@ def create_app() -> FastAPI:
         两种模式共用一套作业/断点/报告链路：
         - funnel：必须选板块，symbols 必须为空；
         - manual：手工标的 1–10 只（规范化+去重+双创+有日线校验），不要求板块，
-          每账户 pick_index 不能超过标的数量（pick_index=第几只手工标的）。
+          每账户 pick_index 不能超过标的数量（pick_index=第几只手工标的）；
+        - random：随机选股，范围 = boards 多选（创业板/科创板），symbols 必须为空，
+          每轮平仓后从随机池随机选一只；pick_index 不适用（≠1 → 400）。
         ``accounts`` 非空时逐账户并行跑（1–5 个），每账户一份独立报告；
         为空则按顶层 ``initial_cash`` 跑单账户（旧口径，job_id 即报告 id）。
         """
@@ -2717,6 +2785,27 @@ def create_app() -> FastAPI:
                     )
             # 规范化后的标准代码回写 params：引擎/断点续传/报告都以这份为准。
             params["symbols"] = symbols
+        elif request.mode == "random":
+            if request.symbols:
+                raise HTTPException(
+                    status_code=400,
+                    detail="随机选股模式不支持手工指定标的（symbols 必须为空）。",
+                )
+            # pick_index 是漏斗重筛/手工池的名次，随机模式每轮只随机取一只，名次无意义。
+            for account in params.get("accounts") or []:
+                if int(account.get("pick_index") or 1) != 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"账户「{account.get('name') or '账户'}」传了 pick_index="
+                            f"{account.get('pick_index')}，随机选股每轮只随机取一只，"
+                            "选股名次不适用（请去掉或保持为 1）。"
+                        ),
+                    )
+            params["symbols"] = []
+            # 提交期校验板块合法性与随机池非空（非法板块/空池 → 400）；
+            # 随机池本身由 build_backtest_execution 按 boards 现场解析（断点续传也一致）。
+            resolve_random_universe_or_400(request.boards)
         else:
             if request.symbols:
                 raise HTTPException(

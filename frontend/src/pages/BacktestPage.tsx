@@ -19,7 +19,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
 import BatchResultsPanel from '../components/BatchResultsPanel';
-import ManualSymbolCard from '../components/ManualSymbolCard';
+import ManualSymbolCard, { RANDOM_BOARD_OPTIONS } from '../components/ManualSymbolCard';
 import { profileReasonText, useSymbolProfile } from '../components/ManualSymbolField';
 import BacktestConfigPicker, { PresetImportDialog } from '../components/BacktestConfigPicker';
 import SaveConfigPresetDialog from '../components/SaveConfigPresetDialog';
@@ -38,7 +38,7 @@ import { applyPresetToForm, buildPresetPayload, isPresetDirty, presetSignature }
 import { EMPTY_TRADE_FILTERS, PURPOSE_FILTER_OPTIONS, SIDE_FILTER_OPTIONS, matchesTradeFilters, tradeFilterActive } from '../lib/recordFilters';
 import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
-import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
+import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
 const fallbackConfig: StrategyConfig = {
   enable_t: true,
@@ -246,6 +246,16 @@ const todayISO = (): string => {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 };
 
+/** 随机选股默认板块池：创业板 + 科创板全选（可多选，至少一个）。 */
+const DEFAULT_RANDOM_BOARDS: string[] = [...RANDOM_BOARD_OPTIONS];
+
+/** 报告里的手工大盘门字段兼容对象（policy/enabled）与旧字符串两种形状。 */
+const indexGateFromReport = (raw: ManualReportDataInfo['index_gate'] | undefined): BacktestIndexGate => {
+  if (!raw) return 'auto';
+  if (typeof raw === 'string') return raw === 'off' ? 'off' : 'auto';
+  return raw.policy === 'off' || raw.enabled === false ? 'off' : 'auto';
+};
+
 /** 配置预设命名弹窗的三种用途：保存当前表单 / 改名 / 从报告生成。 */
 type PresetDialogState = {
   kind: 'create' | 'rename' | 'report';
@@ -397,11 +407,20 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [renamingReport, setRenamingReport] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
-  // ---------- 回测模式：自动选股（漏斗轮动）/ 手工选股（双创指定标的） ----------
-  const [backtestMode, setBacktestMode] = useState<'funnel' | 'manual'>('funnel');
+  // ---------- 回测模式：自动选股（漏斗轮动）/ 手工选股（固定标的 / 随机选股） ----------
+  // manual=手工固定标的；random=手工随机选股（子模式，共用日期/资金/配置/大盘门）。
+  const [backtestMode, setBacktestMode] = useState<'funnel' | 'manual' | 'random'>('funnel');
+  // 手工选股内的取票方式（顶层切回漏斗再切回来时恢复上次子模式）。
+  const manualPickModeRef = useRef<'manual' | 'random'>('manual');
   // 手工选股：输入框里的 6 位代码（提交/请求用 6 位，回测 payload 用 profile.symbol 标准代码）。
   const [manualSymbol, setManualSymbol] = useState('');
+  // 随机选股：板块池（创业板 / 科创板，至少一个）+ 可选随机种子（'' = 后端自动派生种子）。
+  const [randomBoards, setRandomBoards] = useState<string[]>(DEFAULT_RANDOM_BOARDS);
+  const [randomSeed, setRandomSeed] = useState<number | ''>('');
   const [indexGate, setIndexGate] = useState<BacktestIndexGate>('auto');
+  // 手工族（固定标的 / 随机选股）共用日期、资金、配置、大盘门与策略参数折叠等行为。
+  const isManualFamily = backtestMode !== 'funnel';
+  const pickMode: 'symbol' | 'random' = backtestMode === 'random' ? 'random' : 'symbol';
   // 日期是否由个股数据区间自动填入（用户手改后置 false，仅用于灰字提示）。
   const [datesAutoFilled, setDatesAutoFilled] = useState(false);
   // 策略参数折叠：自动选股默认展开、手工选股默认收起（用户手动点过之后不再被模式切换改回去）。
@@ -477,14 +496,50 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setManualSymbol(code);
   };
 
-  /** 切换自动选股 / 手工选股（作业在途时禁用，避免中途改变回测语义）。 */
-  const switchBacktestMode = (mode: string) => {
-    const next = mode === 'manual' ? 'manual' : 'funnel';
-    if (next === backtestMode || jobActive) return;
+  // 随机选股没有个股档案可参考：只在起止日期为空时填入默认区间（end=今天，start=前推 3 年）。
+  // 换子模式 / 换板块不重置用户已选日期（与固定标的的「换票保留日期」约定一致）。
+  useEffect(() => {
+    if (backtestMode !== 'random') return;
+    if (startDate || endDate) return;
+    const end = todayISO();
+    setStartDate(shiftYears(end, -3));
+    setEndDate(end);
+    setDatesAutoFilled(true);
+  }, [backtestMode, startDate, endDate]);
+
+  // 记录手工子模式，供顶层「自动选股 ⇄ 手工选股」切回时恢复上次的取票方式。
+  useEffect(() => {
+    if (backtestMode !== 'funnel') manualPickModeRef.current = backtestMode;
+  }, [backtestMode]);
+
+  /** 手工模式内切换取票方式（固定标的 / 随机选股）：只切换取票来源，保留已选日期及其它表单。 */
+  const switchManualPickMode = (mode: string) => {
+    if (jobActive) return;
+    const next: 'manual' | 'random' = mode === 'random' ? 'random' : 'manual';
+    if (next === backtestMode) return;
     setBacktestMode(next);
     setError('');
+    // 日期保留不动，只清掉「自动填入」提示（不同取票方式的自动填来源不同，避免提示文案误导）。
+    setDatesAutoFilled(false);
+    if (!strategyTouchedRef.current) setStrategyOpen(false);
+  };
+
+  /** 切换自动选股 / 手工选股（作业在途时禁用，避免中途改变回测语义）。 */
+  const switchBacktestMode = (mode: string) => {
+    if (jobActive) return;
+    setError('');
+    if (mode === 'manual') {
+      // 顶层切到手工：恢复上次的手工子模式（默认固定标的）；已在手工模式时由卡内 Segmented 切换。
+      if (isManualFamily) return;
+      const next = manualPickModeRef.current;
+      setBacktestMode(next);
+      if (!strategyTouchedRef.current) setStrategyOpen(false);
+      return;
+    }
+    if (backtestMode === 'funnel') return;
+    setBacktestMode('funnel');
     // 用户没手动折叠过时才跟随模式给默认（手工收起策略参数，自动展开）。
-    if (!strategyTouchedRef.current) setStrategyOpen(next === 'funnel');
+    if (!strategyTouchedRef.current) setStrategyOpen(true);
   };
 
   // ---------- 回测配置预设：加载 / 应用 / 保存 / 改名 / 删除 / 从报告生成 ----------
@@ -713,18 +768,28 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         if (draft.end_date && ISO_DATE.test(draft.end_date)) setEndDate(draft.end_date.slice(0, 10));
         // 多账户草稿：空数组/缺省都回落到单个默认账户
         setAccounts(normalizeAccounts(draft.accounts).map((a, i) => (i === 0 ? { ...a, name: nextName } : a)));
-        // 回测模式 / 手工标的 / 大盘门 / 选中预设：旧草稿没有这些字段时按自动选股恢复。
-        const restoredMode: 'funnel' | 'manual' = draft.mode === 'manual' ? 'manual' : 'funnel';
+        // 回测模式 / 手工标的 / 随机池 / 大盘门 / 选中预设：旧草稿没有这些字段时按自动选股恢复。
+        const restoredMode: 'funnel' | 'manual' | 'random' =
+          draft.mode === 'manual' ? 'manual' : draft.mode === 'random' ? 'random' : 'funnel';
         setBacktestMode(restoredMode);
+        manualPickModeRef.current = restoredMode === 'random' ? 'random' : 'manual';
         const restoredSymbol = Array.isArray(draft.symbols) ? draft.symbols[0] : '';
         if (restoredSymbol) setManualSymbol(displaySymbol(restoredSymbol));
+        // 随机选股：恢复板块池（只保留合法双创板块，空/非法回落默认全选）与随机种子。
+        if (restoredMode === 'random') {
+          const restoredBoards = Array.isArray(draft.boards)
+            ? draft.boards.filter((board) => (RANDOM_BOARD_OPTIONS as readonly string[]).includes(board))
+            : [];
+          setRandomBoards(restoredBoards.length > 0 ? restoredBoards : DEFAULT_RANDOM_BOARDS);
+          setRandomSeed(typeof draft.random_seed === 'number' ? draft.random_seed : '');
+        }
         setIndexGate(draft.index_gate === 'off' ? 'off' : 'auto');
         setDatesAutoFilled(false);
         // 预设 id 只有在列表里仍存在时才恢复（预设可能已被删除）。
         const draftPresetId = draft.preset_id;
         const presetExists = Boolean(draftPresetId && presetResponse?.items?.some((item) => item.id === draftPresetId));
         setSelectedPresetId(presetExists && draftPresetId ? draftPresetId : '');
-        // 策略参数折叠默认值：自动选股展开 / 手工选股收起。
+        // 策略参数折叠默认值：自动选股展开 / 手工族收起。
         if (!strategyTouchedRef.current) setStrategyOpen(restoredMode === 'funnel');
       } else if (resetForm) {
         // 「恢复默认」：表单字段一并回到出厂状态（删草稿不删预设，预设列表保留）。
@@ -734,7 +799,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         setAdvanced(false);
         setAccounts(normalizeAccounts(DEFAULT_ACCOUNTS));
         setBacktestMode('funnel');
+        manualPickModeRef.current = 'manual';
         setManualSymbol('');
+        setRandomBoards(DEFAULT_RANDOM_BOARDS);
+        setRandomSeed('');
         setIndexGate('auto');
         setDatesAutoFilled(false);
         setSelectedPresetId('');
@@ -781,12 +849,19 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       config: stripFeeFields(config),
       fees,
       screener,
-      // 手工选股：提交空账户；自动选股保持多账户并行配置。
-      accounts: backtestMode === 'manual' ? [] : normalizeAccounts(accounts),
+      // 手工族（固定标的 / 随机选股）：提交空账户；自动选股保持多账户并行配置。
+      accounts: isManualFamily ? [] : normalizeAccounts(accounts),
       symbols: backtestMode === 'manual' && manualSymbol ? [symbolProfile?.symbol || manualSymbol] : [],
+      // 随机选股：板块池与可选种子（非随机模式不传这些后端新键，保持旧请求形状）。
+      ...(backtestMode === 'random'
+        ? {
+            boards: randomBoards,
+            random_seed: randomSeed !== '' ? Number(randomSeed) : undefined,
+          }
+        : {}),
       index_gate: indexGate,
       // 首日建仓只对回测有意义；自动选股模式不传该字段（避免给旧后端 draft 模型喂未知键）。
-      first_day_entry: backtestMode === 'manual' ? true : undefined,
+      first_day_entry: isManualFamily ? true : undefined,
       preset_id: selectedPresetId || null,
     };
     const serialized = JSON.stringify(payload);
@@ -807,7 +882,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       });
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [name, initialCash, startDate, endDate, config, fees, screener, accounts, configInvalid, backtestMode, manualSymbol, symbolProfile?.symbol, indexGate, selectedPresetId]);
+  }, [name, initialCash, startDate, endDate, config, fees, screener, accounts, configInvalid, backtestMode, isManualFamily, manualSymbol, symbolProfile?.symbol, indexGate, selectedPresetId, randomBoards, randomSeed]);
 
   // 在途作业：RUNNING/CANCELLING 或可续跑（CANCELLED/INTERRUPTED/FAILED）时禁止再起新回测，
   // 避免与服务端单作业互斥冲突；想另起必须先对旧作业做「继续」或「放弃」。
@@ -862,22 +937,40 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
   /** 提交后台作业并开始轮询进度；409（已有回测在跑）向上抛出，由调用方 setError 呈现。 */
   const startJob = async (jobAccounts: BacktestAccountConfig[] = []) => {
+    const defaultName = backtestMode === 'manual'
+      ? '手工选股回测'
+      : backtestMode === 'random' ? '随机选股回测' : '选股漏斗轮动回测';
     const base = {
-      name: name.trim() || (backtestMode === 'manual' ? '手工选股回测' : '选股漏斗轮动回测'),
+      name: name.trim() || defaultName,
       initial_cash: initialCash, start_date: startDate || undefined, end_date: endDate || undefined,
       config: stripFeeFields(config), fees,
     };
-    // 自动选股：漏斗轮动 + 多账户并行；手工选股：指定双创标的，accounts 按契约为空数组。
-    const payload: BacktestJobRequest = backtestMode === 'manual'
-      ? {
-          ...base,
-          mode: 'manual',
-          symbols: [symbolProfile?.symbol || manualSymbol].filter(Boolean),
-          index_gate: indexGate,
-          first_day_entry: true,
-          accounts: [],
-        }
-      : { ...base, mode: 'funnel', screener, accounts: jobAccounts };
+    // 自动选股：漏斗轮动 + 多账户并行；手工固定标的：symbols；手工随机选股：boards（不带 symbols）。
+    // 手工族（含随机）的 accounts 按契约恒为空数组。
+    let payload: BacktestJobRequest;
+    if (backtestMode === 'manual') {
+      payload = {
+        ...base,
+        mode: 'manual',
+        symbols: [symbolProfile?.symbol || manualSymbol].filter(Boolean),
+        index_gate: indexGate,
+        first_day_entry: true,
+        accounts: [],
+      };
+    } else if (backtestMode === 'random') {
+      payload = {
+        ...base,
+        mode: 'random',
+        boards: randomBoards,
+        index_gate: indexGate,
+        first_day_entry: true,
+        accounts: [],
+        // 种子可选：留空则不传，由后端自动派生种子（同参数重跑可复现）；传值则固定该组抽样。
+        ...(randomSeed !== '' && Number.isFinite(Number(randomSeed)) ? { random_seed: Number(randomSeed) } : {}),
+      };
+    } else {
+      payload = { ...base, mode: 'funnel', screener, accounts: jobAccounts };
+    }
     const { job_id } = await api.runBacktestJob(payload);
     jobIdRef.current = job_id;
     setRunning(true);
@@ -917,6 +1010,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         setError('所选区间内没有该标的的日线数据，请调整起止日期。');
         return;
       }
+    } else if (backtestMode === 'random') {
+      // 随机选股：板块池至少一个 + 起止日期必填；标的数据可用性由后端按池校验。
+      if (randomBoards.length === 0) { setError('请至少选择一个板块（创业板 / 科创板）。'); return; }
+      if (!startDate || !endDate) { setError('请选择回测起止日期。'); return; }
+      if (randomSeed !== '' && !Number.isFinite(Number(randomSeed))) { setError('随机种子需为有效数字（可留空）。'); return; }
     } else {
       // 多账户：1–5 个，每个账户资金为正、名次为 ≥1 的整数
       // 单账户时以上方「初始资金」为准（两个入口是同一个数）；多账户时各自独立。
@@ -1335,20 +1433,28 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     if (typeof saved.initial_cash === 'number') setInitialCash(saved.initial_cash);
     if (saved.start_date && ISO_DATE.test(saved.start_date)) setStartDate(saved.start_date.slice(0, 10));
     if (saved.end_date && ISO_DATE.test(saved.end_date)) setEndDate(saved.end_date.slice(0, 10));
-    // 报告模式还原：手工选股报告恢复 mode=manual + 标的代码 + 大盘门，并触发一次 profile 重新校验。
-    if (isManualReport) {
+    // 报告模式还原：手工固定标的 → mode=manual + 代码；手工随机选股 → mode=random + 板块池/种子；
+    // 两者都恢复大盘门，固定标的再触发一次 profile 重新校验。
+    if (isRandomReport) {
+      const info = report.data_info as ManualReportDataInfo;
+      setBacktestMode('random');
+      manualPickModeRef.current = 'random';
+      // 板块池：报告自带 boards；过滤为合法双创板块，空则回落默认全选。
+      const declaredBoards = Array.isArray(info.boards) ? info.boards : [];
+      const restoredBoards = declaredBoards.filter((board) => (RANDOM_BOARD_OPTIONS as readonly string[]).includes(board));
+      setRandomBoards(restoredBoards.length > 0 ? restoredBoards : DEFAULT_RANDOM_BOARDS);
+      const seed = info.selection?.seed;
+      setRandomSeed(typeof seed === 'number' && Number.isFinite(seed) ? seed : '');
+      setIndexGate(indexGateFromReport(info.index_gate));
+      setDatesAutoFilled(false);
+      if (!strategyTouchedRef.current) setStrategyOpen(false);
+    } else if (isManualReport) {
       const info = report.data_info as ManualReportDataInfo;
       const restoredSymbol = Array.isArray(info.symbols) && info.symbols[0] ? displaySymbol(info.symbols[0]) : '';
       setBacktestMode('manual');
+      manualPickModeRef.current = 'manual';
       setManualSymbol(restoredSymbol);
-      // index_gate 兼容对象（policy/enabled）与字符串两种形状。
-      const rawGate = info.index_gate;
-      const restoreGate: BacktestIndexGate = !rawGate
-        ? 'auto'
-        : typeof rawGate === 'string'
-          ? (rawGate === 'off' ? 'off' : 'auto')
-          : (rawGate.policy === 'off' || rawGate.enabled === false ? 'off' : 'auto');
-      setIndexGate(restoreGate);
+      setIndexGate(indexGateFromReport(info.index_gate));
       setDatesAutoFilled(false);
       if (!strategyTouchedRef.current) setStrategyOpen(false);
     } else {
@@ -1381,16 +1487,24 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const tradesTotal = report?.trades_total ?? report?.trades?.length ?? 0;
   const ordersTotal = report?.orders_total ?? report?.orders?.length ?? 0;
   const withdrawalsTotal = report?.withdrawals_total ?? report?.withdrawals?.length ?? 0;
-  // 轮动类报告（自动选股漏斗 / 手工选股）都有逐轮轨迹：主报告已瘦身不含全量 trail，
-  // 改走 GET /backtests/{id}/rotation-trail 后台分页；手工报告把「换票轨迹」呈现为「轮次轨迹」。
+  // 轮动类报告（自动选股漏斗 / 手工固定标的 / 手工随机选股）都有逐轮轨迹：主报告已瘦身不含全量 trail，
+  // 改走 GET /backtests/{id}/rotation-trail 后台分页；手工族报告把「换票轨迹」呈现为「轮次轨迹」。
   const reportMode = String(report?.data_info?.mode ?? '');
-  const isManualReport = reportMode === 'manual_symbols';
+  // data_info.selection.policy=random 是随机选股报告的权威标记（mode 兼容 random/random_symbols 两种写法）。
+  const reportSelectionInfo = (report?.data_info?.selection ?? null) as ManualSelectionInfo | null;
+  const isRandomReport = String(reportSelectionInfo?.policy ?? '') === 'random'
+    || reportMode === 'random' || reportMode === 'random_symbols';
+  const isManualReport = reportMode === 'manual_symbols' || isRandomReport;
   const isFunnel = reportMode === 'funnel_rotation' || isManualReport;
-  // 手工报告专属 data_info 块（旧报告 / 自动选股报告为 undefined）。
+  // 手工族报告专属 data_info 块（旧报告 / 自动选股报告为 undefined）。
   const manualInfo = (isManualReport ? report?.data_info as unknown as ManualReportDataInfo : null);
   const manualSymbols = Array.isArray(manualInfo?.symbols) ? manualInfo.symbols : [];
   const manualFirstEntry = manualInfo?.first_entry ?? null;
   const manualDataCoverage = manualInfo?.data_coverage ?? null;
+  // 随机选股报告：板块池 / 随机池大小 / 种子（用于数据血缘标注与「带入回测」）。
+  const manualBoards = Array.isArray(manualInfo?.boards) ? manualInfo.boards : [];
+  const randomPoolSize = reportSelectionInfo?.random_pool_size;
+  const randomSeedUsed = reportSelectionInfo?.seed;
   // index_gate 兼容两种形状：新报告是对象（policy / enabled），简化实现可能下发字符串。
   const manualIndexGate = (() => {
     const raw = manualInfo?.index_gate;
@@ -1778,14 +1892,16 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <h2 className="text-[15px] font-semibold">实验配置</h2>
                     <p className="text-[12px] text-muted-foreground">
                       {backtestMode === 'manual'
-                        ? '手工选股：输入双创代码自动带出名称 / 板块 / 数据区间，起始日即建首仓；配置交易参数后启动本地回测。'
-                        : '漏斗轮动回测：清仓后重跑选股漏斗换票；定义数据边界与交易摩擦，再启动本地回测。'}
+                        ? '手工选股 · 固定标的：输入双创代码自动带出名称 / 板块 / 数据区间，起始日即建首仓。'
+                        : backtestMode === 'random'
+                          ? '手工选股 · 随机选股：每一轮平仓后从所选双创板块随机选一只标的，起始日即建首仓。'
+                          : '漏斗轮动回测：清仓后重跑选股漏斗换票；定义数据边界与交易摩擦，再启动本地回测。'}
                     </p>
                   </div>
                 </div>
                 <Segmented
                   ariaLabel="选股方式"
-                  value={backtestMode}
+                  value={isManualFamily ? 'manual' : 'funnel'}
                   disabled={jobActive}
                   onChange={switchBacktestMode}
                   options={[
@@ -1834,6 +1950,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   profileLoading={symbolProfileLoading}
                   profileError={symbolProfileError}
                   onRetryProfile={revalidateSymbolProfile}
+                  pickMode={pickMode}
+                  onPickModeChange={switchManualPickMode}
+                  randomBoards={randomBoards}
+                  onRandomBoardsChange={setRandomBoards}
+                  randomSeed={randomSeed}
+                  onRandomSeedChange={setRandomSeed}
                   startDate={startDate}
                   endDate={endDate}
                   onStartDateChange={(value) => { setStartDate(value); setDatesAutoFilled(false); }}
@@ -1852,7 +1974,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 <button type="button" className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-left text-[12px] font-medium text-foreground/80 hover:bg-muted/40" onClick={() => { strategyTouchedRef.current = true; setStrategyOpen(!strategyOpen); }} aria-expanded={strategyOpen}>
                   <span className="inline-flex items-center gap-2"><Gauge className="size-3.5" />策略参数（做 T / 加仓 / 止盈 / 止损 / ETF / 逆回购 / 提现 / 交易摩擦）</span>
                   <span className="inline-flex items-center gap-2 text-[10px] font-normal text-muted-foreground">
-                    {backtestMode === 'manual' && !strategyOpen ? '手工模式默认收起' : null}
+                    {isManualFamily && !strategyOpen ? '手工模式默认收起' : null}
                     {strategyOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
                   </span>
                 </button>
@@ -2186,7 +2308,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
               <div className="mt-3 flex flex-col gap-2 border-t pt-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                  {backtestMode === 'manual' ? (
+                  {backtestMode === 'random' ? (
+                    <span>
+                      随机选股 · {randomBoards.join(' / ') || '未选板块'} · 每轮平仓后随机选一只{randomSeed !== '' ? ` · seed ${randomSeed}` : ''} · 起始日按开盘价建首仓{indexGate === 'off' ? ' · 大盘门关闭' : ' · 大盘门自动'}（日线口径）
+                    </span>
+                  ) : backtestMode === 'manual' ? (
                     <span>
                       手工选股 · {manualSymbol || '未选标的'}{symbolProfile ? ` · ${symbolProfile.board}` : ''} · 起始日按开盘价建首仓{indexGate === 'off' ? ' · 大盘门关闭' : ' · 大盘门自动'}（日线口径）
                     </span>
@@ -2227,7 +2353,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         ? <Badge tone="indigo"><Layers3 className="size-3" />并行回测 · {jobView.num_accounts} 账户</Badge>
                         : backtestMode === 'manual'
                           ? <Badge tone="indigo"><Sparkles className="size-3" />手工选股</Badge>
-                          : <Badge><Layers3 className="size-3" />单个回测</Badge>}
+                          : backtestMode === 'random'
+                            ? <Badge tone="indigo"><Sparkles className="size-3" />随机选股</Badge>
+                            : <Badge><Layers3 className="size-3" />单个回测</Badge>}
                     </div>
                     <div className="flex items-center gap-1.5">
                       {jobView.status === 'RUNNING' && <Button variant="outline" size="sm" onClick={() => void cancelJob()} disabled={jobBusy}><Square className="size-3.5" />停止</Button>}
@@ -2258,7 +2386,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   <div>
                     <div className="mb-1 flex flex-wrap items-center gap-2 font-mono text-[10px] tracking-wide text-muted-foreground">
                       <Badge tone="indigo">{statusLabel(report.status)}</Badge>
-                      {isManualReport && <Badge tone="green"><Sparkles className="size-3" />手工选股</Badge>}
+                      {isManualReport && <Badge tone="green"><Sparkles className="size-3" />{isRandomReport ? '随机选股' : '手工选股'}</Badge>}
                       <span>REPORT / {report.id.slice(0, 8).toUpperCase()}</span>
                     </div>
                     {renamingReport ? (
@@ -2297,7 +2425,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     )}
                     <p className="mt-1 text-[12px] text-muted-foreground">
                       生成于 {dateTime(report.created_at)} · 初始资金 {money(metrics.initial_cash, 0)}
-                      {isManualReport && manualSymbols.length > 0 && <> · 标的 {manualSymbols.map((symbol) => displaySymbol(symbol)).join(' / ')}</>}
+                      {isRandomReport
+                        ? (manualBoards.length > 0 ? <> · 板块 {manualBoards.join(' / ')}</> : null)
+                        : (isManualReport && manualSymbols.length > 0 && <> · 标的 {manualSymbols.map((symbol) => displaySymbol(symbol)).join(' / ')}</>)}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -2586,8 +2716,16 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   {isManualReport && (
                     <div className="mb-2 rounded-lg border border-primary/15 bg-accent/30 px-2.5 py-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone="indigo"><Sparkles className="size-3" />手工选股</Badge>
-                        {manualSymbols.map((symbol) => <Badge key={symbol}>{displaySymbol(symbol)}</Badge>)}
+                        <Badge tone="indigo"><Sparkles className="size-3" />{isRandomReport ? '随机选股' : '手工选股'}</Badge>
+                        {isRandomReport ? (
+                          <>
+                            {manualBoards.map((board) => <Badge key={board}>{board}</Badge>)}
+                            <span className="text-[10px] text-muted-foreground">
+                              随机池 {randomPoolSize != null ? `${integer(Number(randomPoolSize))} 只` : '—'}
+                              {typeof randomSeedUsed === 'number' ? ` · seed ${randomSeedUsed}` : ' · 自动种子'}
+                            </span>
+                          </>
+                        ) : manualSymbols.map((symbol) => <Badge key={symbol}>{displaySymbol(symbol)}</Badge>)}
                         {manualIndexGate === 'off'
                           ? <Badge tone="amber">大盘门关闭</Badge>
                           : manualIndexGate === 'auto' ? <Badge tone="green">大盘门自动</Badge> : null}
@@ -2608,7 +2746,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           </span>
                         )}
                         {manualCoverageText && <span>数据覆盖 {manualCoverageText}</span>}
-                        {manualInfo?.selection && <span>选股快照已记录</span>}
+                        {manualInfo?.selection && !isRandomReport && <span>选股快照已记录</span>}
+                        {isRandomReport && <span>每轮标的见下方「轮次轨迹」</span>}
                       </div>
                     </div>
                   )}
@@ -2626,9 +2765,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   <Panel
                     className="mb-3"
                     title={isManualReport ? '轮次轨迹' : '换票轨迹'}
-                    description={isManualReport
-                      ? `手工选股按策略条件逐轮建仓 / 清仓（不换票）；连续空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.rounds)} 轮` : ''}`
-                      : `每次清仓后重跑选股漏斗（L0→L4）取当时第一名；连续同因空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.screens)} 次筛选` : ''}`}
+                    description={isRandomReport
+                      ? `随机选股每一轮平仓后从 ${manualBoards.length > 0 ? manualBoards.join(' / ') : '所选板块'} 随机选一只标的（每轮标的不同属预期）；连续空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.rounds)} 轮` : ''}`
+                      : isManualReport
+                        ? `手工选股按策略条件逐轮建仓 / 清仓（不换票）；连续空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.rounds)} 轮` : ''}`
+                        : `每次清仓后重跑选股漏斗（L0→L4）取当时第一名；连续同因空仓合并为区间，可展开看逐轮决策日志${trailSummary ? ` · 共 ${integer(trailSummary.screens)} 次筛选` : ''}`}
                     action={<div className="flex items-center gap-2">
                       <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => void exportCsv('trail')} disabled={exporting !== null || !report}>
                         <ArrowDownToLine />{exporting === 'trail' ? '导出中' : '导出轨迹'}

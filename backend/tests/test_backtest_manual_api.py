@@ -313,11 +313,13 @@ def test_manual_builder_passes_contract_and_skips_caches(quan_dir, tmp_path, mon
     def fake_build_funnel_engine(store, market, screener_config, config, account, quan,
                                  screen_cache=None, l1_metrics_slot=None,
                                  l1_cache_concurrent_caches=1,
-                                 symbols=None, index_gate="auto", first_day_entry=True):
+                                 symbols=None, index_gate="auto", first_day_entry=True,
+                                 random_pick=False, seed=None, universe=None):
         captured.update({
             "store": store, "account": account, "screen_cache": screen_cache,
             "l1_metrics_slot": l1_metrics_slot, "symbols": symbols,
             "index_gate": index_gate, "first_day_entry": first_day_entry,
+            "random_pick": random_pick, "seed": seed, "universe": universe,
         })
         return object()
 

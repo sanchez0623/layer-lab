@@ -29,7 +29,7 @@ ETF/北交所的判定与撮合口径不同），板块指数用 ``BOARD_INDEX``
 from __future__ import annotations
 
 from datetime import date
-from typing import Any
+from typing import Any, Sequence
 
 from .market import normalize_symbol
 from .trading_rules import board_of
@@ -264,3 +264,50 @@ def build_symbol_profile(
         "data_freshness": data_freshness,
         "quote": quote,
     }
+
+
+def resolve_random_universe(store: Any, boards: Sequence[str]) -> list[str]:
+    """随机选股模式：解析「板块池 → 可参与随机的标准代码列表」（纯函数，不联网）。
+
+    随机选股（task-9）的候选来源是板块（创业板 / 科创板，支持多选），而不是用户手填的
+    固定代码。这里把「板块多选」翻译成引擎可直接当随机池用的标准代码列表：
+
+    - 取这些板块的代码表（``store.list_codes(boards)``，单一真相源 = universe 代码表）；
+    - 只保留**在日线库中至少有一根 K**的代码（``store.count_codes_with_daily``），
+      剔除从未上市 / 已退市且无任何日线的壳代码，避免随机抽到一只根本无法成交的票；
+    - 去重保序后按代码排序（确定性输出：同参数重跑 / 断点续传两侧拿到同一份池）。
+
+    性能口径（conventions.md 教训）：候选可能上千只，**绝不**逐只 ``count_codes_with_daily(
+    [code])``（= 几千次单查）。这里按 500 一批批量计数，把「几千次查询」压到个位数批次。
+
+    非法板块名（不在 ``SUPPORTED_BOARDS``）或板块池为空 → ``raise ValueError``（中文），
+    由 API 层映射 400。返回空列表（板块合法但全都无日线）不在此处报错 —— 交由引擎按
+    「随机池为空」口径统一 ``raise ValueError``（与「手工标的无日线」同一条失败路径）。
+    """
+    requested = [str(board or "").strip() for board in (boards or [])]
+    requested = [board for board in dict.fromkeys(requested) if board]
+    invalid = [board for board in requested if board not in SUPPORTED_BOARDS]
+    if invalid:
+        raise ValueError(
+            "随机选股仅支持创业板/科创板板块："
+            f"{ '、'.join(invalid) } 不在支持范围（可选：{'、'.join(SUPPORTED_BOARDS)}）"
+        )
+    if not requested:
+        raise ValueError("随机选股至少要选择一个板块（创业板 / 科创板）")
+    rows = store.list_codes(requested)
+    codes = sorted({str(row.code) for row in rows if getattr(row, "code", "")})
+    # 批量过滤「在日线库中至少有一根 K」：每批 500 只调一次 count_codes_with_daily，
+    # 命中数 == 批内去重数 → 整批都有日线，直接全收（常见情形，省掉逐批细分）。
+    with_daily: list[str] = []
+    for begin in range(0, len(codes), 500):
+        chunk = codes[begin : begin + 500]
+        if not chunk:
+            continue
+        if store.count_codes_with_daily(chunk) >= len(dict.fromkeys(chunk)):
+            with_daily.extend(chunk)
+            continue
+        # 该批里有缺日线的壳代码：退化为逐只判定（仅这一批，通常极少发生）。
+        with_daily.extend(
+            code for code in chunk if store.count_codes_with_daily([code]) > 0
+        )
+    return sorted(dict.fromkeys(with_daily))
