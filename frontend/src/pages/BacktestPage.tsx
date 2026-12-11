@@ -92,6 +92,17 @@ const fallbackConfig: StrategyConfig = {
   t_min_base_entries: 1,
   // 做T每日次数上限：一个交易日内最多允许的做T完整回合数（默认 1 = 旧行为每日一次）。
   t_daily_count: 1,
+  // 逆T（先卖后买）：默认关闭；开启后高位高抛一笔、价格回补到位再买回。
+  // 必须登记在 fallbackConfig，否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值。
+  enable_reverse_t: false,
+  reverse_t_target_net_spread: 0.012,
+  reverse_t_stop_loss_pct: -0.015,
+  reverse_t_exit_cutoff: '14:50',
+  reverse_t_entry_start: null,
+  reverse_t_rally_pct: 0.02,
+  reverse_t_daily_count: 1,
+  reverse_t_max_gap_ratio: 0.5,
+  reverse_t_daily_loss_cap: null,
   // 指数 beta 腿默认开启（需求：空仓期默认用创业板 ETF 承接 beta，可手动关闭）。
   etf_beta_enabled: true,
   // beta 腿与个股「并存」（不互斥）：必须登记在 fallbackConfig 里，否则 mergeKnown
@@ -2021,6 +2032,38 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       </Field>
                     </FormGrid>
                   )}
+                  {/* 逆 T 子块：先卖后买（高位高抛一笔可卖底仓、价格回补到位再买回），与正 T 相互独立 */}
+                  <div className="mt-3 border-t pt-3">
+                    <SwitchRow label="启用逆 T（先卖后买）" description="开启后高位高抛一笔可卖底仓、价格回落到回补阈值再买回；与正 T 相互独立" checked={config.enable_reverse_t ?? false} onCheckedChange={(checked) => updateConfig('enable_reverse_t', checked)} />
+                    {config.enable_reverse_t && (
+                      <FormGrid className="mt-2">
+                        <Field label="逆 T 净利回补阈值（%）" hint="高抛后价格回落该幅度即买回（0~100%，不含两端）" error={configIssues.reverse_t_target_net_spread}>
+                          <NumberInput unit="%" min={0.1} max={99.9} step={0.1} value={Number(((config.reverse_t_target_net_spread ?? 0.012) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_target_net_spread', Number(value) / 100)} />
+                        </Field>
+                        <Field label="逆 T 缺口腿止损（%）" hint="缺口腿较高抛价回撤到该幅度即止损买回（-100~0，0 = 关闭，负值 = 止损比例）" error={configIssues.reverse_t_stop_loss_pct}>
+                          <NumberInput unit="%" min={-100} max={0} step={0.1} value={Number(((config.reverse_t_stop_loss_pct ?? -0.015) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_stop_loss_pct', Number(value) / 100)} />
+                        </Field>
+                        <Field label="逆 T 尾盘截止时间" hint="到点仍未买回则尾盘无条件买回" error={configIssues.reverse_t_exit_cutoff}>
+                          <Input type="time" step={300} value={config.reverse_t_exit_cutoff ?? '14:50'} onChange={(event) => updateConfig('reverse_t_exit_cutoff', event.target.value)} />
+                        </Field>
+                        <Field label="逆 T 入场窗口下限" hint="高抛入场窗口下限（HH:MM），上界固定 14:00；清空 = 不限制" error={configIssues.reverse_t_entry_start}>
+                          <Input type="time" step={300} value={config.reverse_t_entry_start ?? ''} onChange={(event) => updateConfig('reverse_t_entry_start', event.target.value === '' ? null : event.target.value)} />
+                        </Field>
+                        <Field label="逆 T 高位触发涨幅（%）" hint="当日涨幅达到该幅度才触发高抛（0~100%，0 = 关闭该项）" error={configIssues.reverse_t_rally_pct}>
+                          <NumberInput unit="%" min={0} max={100} step={0.1} value={Number(((config.reverse_t_rally_pct ?? 0.02) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_rally_pct', Number(value) / 100)} />
+                        </Field>
+                        <Field label="逆 T 每日次数" hint="一个交易日内最多逆 T 回合数（1~20，默认 1）" error={configIssues.reverse_t_daily_count}>
+                          <NumberInput unit="次" min={1} max={20} step={1} value={config.reverse_t_daily_count ?? 1} onChange={(value) => updateConfig('reverse_t_daily_count', Number(value))} />
+                        </Field>
+                        <Field label="逆 T 缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" error={configIssues.reverse_t_max_gap_ratio}>
+                          <NumberInput unit="%" min={1} max={100} step={5} value={Number(((config.reverse_t_max_gap_ratio ?? 0.5) * 100).toFixed(0))} onChange={(value) => updateConfig('reverse_t_max_gap_ratio', Number(value) / 100)} />
+                        </Field>
+                        <Field label="逆 T 当日亏损熔断（%）" hint="当日逆 T 亏损达到该幅度即暂停逆 T（-100~0 且不为 0，负值）；留空 = 关闭熔断" error={configIssues.reverse_t_daily_loss_cap}>
+                          <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder="留空=关闭" value={config.reverse_t_daily_loss_cap == null ? '' : Number((config.reverse_t_daily_loss_cap * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_daily_loss_cap', value === '' ? null : Number(value) / 100)} />
+                        </Field>
+                      </FormGrid>
+                    )}
+                  </div>
                 </div>
 
                 {/* 加仓分组 */}
