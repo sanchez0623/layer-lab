@@ -105,7 +105,11 @@ def paper_account_metrics(account: BrokerAccount) -> dict[str, Any]:
         "net_profit": net_profit,
         "total_return": net_profit / initial_cash if initial_cash > 0 else 0.0,
         "total_trades": len(trades),
-        "t_trade_count": sum(1 for fill in trades if fill.purpose == "T"),
+        "t_trade_count": sum(1 for fill in trades if fill.purpose in ("T", "RT")),
+        # 逆T归因：单独列出逆T完整成交笔数与净利（t_net_profit/t_trade_count 已含逆T，
+        # 这里是其中的逆T子集，便于归因「做T净贡献里有多少来自逆T」）。
+        "reverse_t_trade_count": sum(1 for fill in trades if fill.purpose == "RT"),
+        "reverse_t_net_profit": money(account.reverse_t_net_profit),
         # ETF beta 腿：与回测 metrics.beta_pnl / data_info.beta.pnl 同口径
         # （BETA 卖出的 realized_pnl 求和）。
         "beta_pnl": money(sum(
@@ -662,7 +666,11 @@ def paper_strategy_metrics(
             sum(holding_days) / len(holding_days) if holding_days else None
         ),
         "t_net_profit": money(account.t_net_profit),
-        "t_trade_count": sum(1 for fill in trades if fill.purpose == "T"),
+        "t_trade_count": sum(1 for fill in trades if fill.purpose in ("T", "RT")),
+        # 逆T归因：单独列出逆T完整成交笔数与净利（t_net_profit/t_trade_count 已含逆T，
+        # 这里是其中的逆T子集，便于归因「做T净贡献里有多少来自逆T」）。
+        "reverse_t_trade_count": sum(1 for fill in trades if fill.purpose == "RT"),
+        "reverse_t_net_profit": money(account.reverse_t_net_profit),
         "beta_pnl": money(sum(
             float(fill.realized_pnl) for fill in beta_fills if fill.side == "SELL"
         )),

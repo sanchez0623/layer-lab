@@ -87,11 +87,14 @@ def _replay_buy_fees(fills: Iterable[Fill]) -> tuple[float, float]:
 
 
 def _sellable_for(position: Position, purpose: str) -> int:
-    """按账本口径返回 T+1 可卖数量（PERMANENT=永久仓、T=做T仓、BETA=ETF 腿）。"""
+    """按账本口径返回 T+1 可卖数量（PERMANENT=永久仓、T=做T仓、BETA=ETF 腿、RT=逆T高抛底仓）。"""
     if purpose == "PERMANENT":
         return position.permanent_sellable_qty
     if purpose == "T":
         return min(position.t_qty, position.permanent_sellable_qty)
+    if purpose == "RT":
+        # 逆T高抛卖的是底仓（永久仓）：受 T+1 锁定约束，与 PERMANENT 同口径。
+        return position.permanent_sellable_qty
     return position.beta_sellable_qty
 
 
@@ -108,6 +111,9 @@ def _next_day_sellable_for(position: Position, purpose: str) -> int:
         return max(0, position.permanent_qty)
     if purpose == "T":
         return max(0, min(position.t_qty, position.permanent_qty))
+    if purpose == "RT":
+        # 逆T隔夜高抛：次开按次日底仓口径放行（与 PERMANENT 同）。
+        return max(0, position.permanent_qty)
     return max(0, position.beta_qty)
 
 
@@ -145,6 +151,9 @@ class BrokerAccount:
         self.realized_pnl = 0.0
         self.total_fees = 0.0
         self.t_net_profit = 0.0
+        # 逆T（先卖后买）净利归因：与 t_net_profit 同源累加（逆T realized 同时进两者），
+        # 单独列出便于归因「做T净贡献里有多少来自逆T」。不额外参与权益计算（避免双重计入）。
+        self.reverse_t_net_profit = 0.0
         self.positions: dict[str, Position] = {}
         self.orders: list[Order] = []
         self.trades: list[Fill] = []
@@ -423,8 +432,8 @@ class BrokerAccount:
         purpose = request.purpose.upper()
         if side not in {"BUY", "SELL"} or order_type not in {"MARKET", "LIMIT"}:
             raise ValueError("side/order_type 不合法")
-        if purpose not in {"PERMANENT", "T", "BETA"}:
-            raise ValueError("purpose 必须为 PERMANENT、T 或 BETA")
+        if purpose not in {"PERMANENT", "T", "BETA", "RT"}:
+            raise ValueError("purpose 必须为 PERMANENT、T、BETA 或 RT")
         if isinstance(request.quantity, bool) or int(request.quantity) != request.quantity or request.quantity <= 0:
             raise ValueError("quantity 必须为正整数")
         if order_type == "LIMIT" and (request.limit_price is None or request.limit_price <= 0):
@@ -717,6 +726,24 @@ class BrokerAccount:
                     position.permanent_cost, position.permanent_fee, amount, total_fee,
                 )
                 position.today_permanent_buy_qty += quantity
+            elif order.purpose == "RT":
+                # 逆T回补（BUY）：还原底仓 permanent_qty，**不加** today_permanent_buy_qty
+                # （回补不占 T+1 锁定，保证次日底仓可卖数量完全恢复）；实现本轮逆T盈亏 =
+                # 卖出净所得成本基数 − 回补成本（amount+fee），同时累加进统一 t_net_profit
+                # 与独立 reverse_t_net_profit（一个做T净贡献 + 单独归因，不双重计权益）。
+                if position.reverse_t_qty < quantity:
+                    raise RuntimeError("逆T缺口账本数量校验失败")
+                gap_before = position.reverse_t_qty
+                cost_basis = money(position.reverse_t_cost * quantity / gap_before) if gap_before > 0 else 0.0
+                realized = money(cost_basis - amount - total_fee)
+                position.permanent_qty += quantity
+                position.reverse_t_qty -= quantity
+                position.reverse_t_cost = money(max(0.0, position.reverse_t_cost - cost_basis))
+                position.today_reverse_t_buy_qty += quantity
+                self.t_net_profit = money(self.t_net_profit + realized)
+                self.reverse_t_net_profit = money(self.reverse_t_net_profit + realized)
+                self.realized_pnl = money(self.realized_pnl + realized)
+                return realized
             else:
                 position.t_qty += quantity
                 position.t_cost, position.t_fee = add_position_buy_cost(
@@ -747,6 +774,22 @@ class BrokerAccount:
             position.permanent_cost = money(max(0.0, position.permanent_cost - cost_allocated))
             position.permanent_fee = money(max(0.0, position.permanent_fee - fee_allocated))
             realized = money(net_proceeds - cost_allocated)
+        elif order.purpose == "RT":
+            # 逆T高抛（SELL）：卖底仓建缺口。permanent_qty 减、成本按比例分摊（照旧），
+            # reverse_t_cost 累加卖出净所得（作为回补成本基数，开仓即定格，架构原则 3），
+            # reverse_t_qty 记缺口股数。本轮逆T盈亏在回补（BUY RT）时才实现，此处 realized=0
+            # （只完成半个往返，不重复计入 t_net_profit，避免双重计算）。
+            if position.permanent_qty < quantity:
+                raise RuntimeError("永久仓账本可卖数量校验失败（逆T高抛）")
+            cost_allocated, fee_allocated = allocate_ledger_on_sell(
+                position.permanent_cost, position.permanent_fee, quantity, position.permanent_qty,
+            )
+            position.permanent_qty -= quantity
+            position.permanent_cost = money(max(0.0, position.permanent_cost - cost_allocated))
+            position.permanent_fee = money(max(0.0, position.permanent_fee - fee_allocated))
+            position.reverse_t_cost = money(position.reverse_t_cost + net_proceeds)
+            position.reverse_t_qty += quantity
+            realized = 0.0
         else:
             if position.t_qty < quantity or position.permanent_sellable_qty < quantity:
                 raise RuntimeError("T账本或旧仓可卖数量校验失败")
@@ -771,6 +814,11 @@ class BrokerAccount:
             position.t_fee = 0.0
             position.beta_cost = 0.0
             position.beta_fee = 0.0
+            # 连带清逆T缺口账本。清仓守卫（strategy._liquidation_requests）保证清仓前
+            # 已把逆T缺口回补还原（reverse_t_qty 归 0），此处只是兜底复位残留成本。
+            position.reverse_t_qty = 0
+            position.reverse_t_cost = 0.0
+            position.today_reverse_t_buy_qty = 0
         return realized
 
     def mark(self, symbol: str, last_price: float) -> None:
@@ -804,7 +852,9 @@ class BrokerAccount:
             "quotes": quotes,
             "orders": [order.to_dict() for order in self.orders],
             "trades": [fill.to_dict() for fill in self.trades],
-            "t_net_profit": self.t_net_profit, "sequence_index": self.sequence_index,
+            "t_net_profit": self.t_net_profit,
+            "reverse_t_net_profit": self.reverse_t_net_profit,
+            "sequence_index": self.sequence_index,
             "armed_state": self.armed_state, "status": self.status,
             "auto_strategy": self.auto_strategy,
             "config": self.config.to_dict(), "dataset_id": self.dataset_id, "cursor": self.cursor,
@@ -835,7 +885,7 @@ class BrokerAccount:
             initial_cash=data["initial_cash"], config=StrategyConfig.from_dict(data.get("config")),
             name=data["name"], account_id=data["id"], dataset_id=data.get("dataset_id"),
         )
-        for field in ("cash", "cursor", "status", "armed_state", "sequence_index", "realized_pnl", "total_fees", "t_net_profit", "current_date", "auto_strategy", "last_daily_signal_date", "total_withdrawn", "_last_month_eval", "repo_accrued_date"):
+        for field in ("cash", "cursor", "status", "armed_state", "sequence_index", "realized_pnl", "total_fees", "t_net_profit", "reverse_t_net_profit", "current_date", "auto_strategy", "last_daily_signal_date", "total_withdrawn", "_last_month_eval", "repo_accrued_date"):
             if field in data:
                 setattr(account, field, data[field])
         # created_at 兼容旧 payload：新字段缺失时用 payload 里的 updated_at（若有）或当前

@@ -26,6 +26,8 @@ METRICS_KEYS = {
     "initial_cash", "final_equity", "total_fees", "t_net_profit", "total_withdrawn",
     "withdrawn_count", "profit_withdrawn", "net_profit", "total_return", "total_trades",
     "t_trade_count", "beta_pnl", "beta_trade_count", "max_invested",
+    # 逆T（3.17.0）：单独归因的逆T完整笔数与净利（t_net_profit/t_trade_count 已含逆T）。
+    "reverse_t_trade_count", "reverse_t_net_profit",
 }
 # 与回测 data_info.beta 的同口径键（覆盖区间 source/coverage_* 不在本期范围）。
 BETA_KEYS = {
