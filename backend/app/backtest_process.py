@@ -84,7 +84,10 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
                         l1_cache_concurrent_caches: int = 1,
                         symbols: list[str] | None = None,
                         index_gate: str = "auto",
-                        first_day_entry: bool = True) -> FunnelRotationBacktest:
+                        first_day_entry: bool = True,
+                        random_pick: bool = False,
+                        seed: int | None = None,
+                        universe: list[str] | None = None) -> FunnelRotationBacktest:
     """按账户规格建单个漏斗引擎。工厂（主进程）与子进程共用，防止口径漂移。
 
     ``account`` 需含 initial_cash / name / pick_index / start_date / end_date；
@@ -95,6 +98,7 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
     = 子进程数），仅用于自动内存门控按 N 倍门槛判断。
 
     ``symbols`` / ``index_gate`` / ``first_day_entry``：手工选股回测契约参数；
+    ``random_pick`` / ``seed`` / ``universe``：随机选股回测契约参数（task-9）。
     未显式传时回落到 account 规格里的同名字段（兼容 main.py 两种注入形态）。
     """
     if symbols is None:
@@ -103,6 +107,12 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
         index_gate = str(account.get("index_gate") or "auto")
     if account.get("first_day_entry") is not None:
         first_day_entry = bool(account.get("first_day_entry"))
+    if not random_pick:
+        random_pick = bool(account.get("random_pick") or False)
+    if seed is None:
+        seed = account.get("seed")
+    if universe is None:
+        universe = account.get("universe") or None
     return FunnelRotationBacktest(
         store=store, market=market, screener_config=screener_config,
         initial_cash=float(account["initial_cash"]), config=config,
@@ -115,6 +125,9 @@ def build_funnel_engine(store: Any, market: Any, screener_config: Any, config: A
         symbols=symbols,
         index_gate=index_gate,
         first_day_entry=first_day_entry,
+        random_pick=random_pick,
+        seed=seed,
+        universe=universe,
     )
 
 
@@ -147,6 +160,10 @@ def run_engine_child(spec: dict[str, Any], conn: Any, cancel_event: Any) -> None
             symbols=spec.get("symbols"),
             index_gate=spec.get("index_gate") or "auto",
             first_day_entry=bool(spec.get("first_day_entry", True)),
+            # 随机选股参数（task-9）：与 main.py 进程路径逐字一致透传，缺省回落 account。
+            random_pick=bool(spec.get("random_pick", False)),
+            seed=spec.get("seed"),
+            universe=spec.get("universe"),
         )
 
         def progress(done: int, total: int, cursor_date: str,

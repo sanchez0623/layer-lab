@@ -5,6 +5,7 @@ import os
 import random
 import threading
 import uuid
+import zlib
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -1112,6 +1113,9 @@ class FunnelRotationBacktest:
         symbols: Sequence[str] | None = None,
         index_gate: Literal["auto", "off"] = "auto",
         first_day_entry: bool = True,
+        random_pick: bool = False,
+        seed: int | None = None,
+        universe: Sequence[str] | None = None,
     ) -> None:
         self.store = store
         self.market = market
@@ -1120,6 +1124,30 @@ class FunnelRotationBacktest:
         # 加仓/做T/止盈/ETF beta/费用/逆回购全部复用同一份引擎逻辑（架构原则 1）。
         self.manual_symbols: list[str] = self._normalize_manual_symbols(symbols)
         self.manual = bool(self.manual_symbols)
+        # -- 随机选股模式（task-9）------------------------------------------
+        # 候选来源从「用户手填的固定 symbols」扩展出「板块池随机抽一只」：symbols 为空
+        # 且 random_pick=True 时用 universe（API 从板块解析好的标准代码列表）作随机池，
+        # 每轮平仓后重新随机抽一只（不再固定一只）。交易/撮合/加仓/做T/止盈/ETF beta/
+        # 费用/逆回购/首日建仓全部复用手工模式那套（self.manual=True → 走 _screen_manual
+        # / _manual_first_entry / _prepare_manual_data），只是「选哪只」由名次改成随机
+        # —— 架构原则 1：绝不新建第二套引擎。
+        # 固定 symbols 优先：symbols 非空时忽略 random_pick（向后兼容，行为不变）。
+        self.random_pick = bool(random_pick) and not self.manual
+        self._random_seed_requested = seed
+        self.random_pool_size = 0
+        self._seed_used: int | None = None
+        self._rng: random.Random | None = None
+        self._day_draw = 0.0
+        if self.random_pick:
+            self.manual_symbols = self._normalize_manual_symbols(universe)
+            if not self.manual_symbols:
+                raise ValueError(
+                    "随机选股池为空：random_pick=True 需要 universe 提供至少一只"
+                    "有日线的双创标的（API 已按板块解析；板块内无任何有日线标的时"
+                    "resolve_random_universe 返回空）"
+                )
+            self.manual = True
+            self.random_pool_size = len(self.manual_symbols)
         if index_gate not in ("auto", "off"):
             raise ValueError(f"index_gate 只能是 auto/off，收到 {index_gate!r}")
         # 大盘门策略：auto = 复刻 strategy.on_daily 的板块指数 20 日收益门；
@@ -1161,6 +1189,11 @@ class FunnelRotationBacktest:
         self.start_date = datetime.fromisoformat(start_date).date() if start_date else None
         self.end_date = datetime.fromisoformat(end_date).date() if end_date else None
         self.name = name
+        # 随机选股：种子派生依赖 name/起始日，必须在它们就位后建 rng（随机模式专用，
+        # 非随机模式保持 _rng=None → run() 里每天不消耗随机数，行为与旧版逐字节一致）。
+        if self.random_pick:
+            self._seed_used = self._derive_random_seed(self._random_seed_requested)
+            self._rng = random.Random(self._seed_used)
         self.events: list[dict[str, Any]] = []
         self.warnings: list[str] = []
         # 数据异常清单（独立于 warnings）：跨基准一致性闸门命中的 (标的, 日期, 偏差)，
@@ -1233,6 +1266,41 @@ class FunnelRotationBacktest:
             seen.add(info.standard)
             result.append(info.standard)
         return result
+
+    def _derive_random_seed(self, seed: int | None) -> int:
+        """随机模式的实际种子：显式 seed 优先；None 时从 name/起始日固定派生。
+
+        派生用 ``zlib.crc32``（跨进程/跨平台稳定，不像 ``hash()`` 受 PYTHONHASHSEED
+        影响）：同 name + 起始日重跑必得同一序列，满足「同参数重跑可复现」；实际种子
+        写进 ``data_info``（``_seed_used``），用户据此可复现/接续同一组抽样。
+        """
+        if seed is not None:
+            return int(seed)
+        basis = f"{self.name}|{self.start_date.isoformat() if self.start_date else ''}|random_pick"
+        return zlib.crc32(basis.encode("utf-8")) & 0xFFFFFFFF
+
+    def _advance_daily_random(self) -> None:
+        """每个交易日**固定消耗一次**随机数（随机模式续传等价性的关键）。
+
+        随机选股只在「空仓后的选股日」真正用到随机数，若只在那时消耗，断点续传重建
+        引擎后随机状态从零开始、且不知道 cursor 之前有哪些天消耗过 → cursor 之后的
+        抽样序列会与全量跑错位。解法：把消耗点从「选股日」挪到「每个交易日开头」，每天
+        先无条件 ``rng.random()`` 一次（结果存 ``_day_draw``），选股时只用当天的这一个
+        随机值、**不再额外消耗**。这样「消耗次数 = 已走过的交易日数」只与天数有关、与
+        是否选股无关，续传重放段（cursor 之前的每个交易日）同样各消耗一次，即可让
+        cursor 之后的随机序列与全量跑逐日对齐（见 tests/test_backtest_random.py）。
+        """
+        if self._rng is not None:
+            self._day_draw = self._rng.random()
+
+    def _random_choice(self, candidates: list[str]) -> str:
+        """从候选里用「当天已消耗的那一次随机值」确定性抽一只（不额外消耗 rng）。
+
+        ``_day_draw ∈ [0,1)`` 均匀映射到候选下标：等价于 ``random.choice`` 的均匀抽样，
+        但消耗计数恒为「每天一次」，与选股是否发生解耦（续传等价性，见
+        ``_advance_daily_random``）。候选非空由调用方保证。
+        """
+        return candidates[int(self._day_draw * len(candidates)) % len(candidates)]
 
     @staticmethod
     def _data_dir() -> Path:
@@ -1709,33 +1777,59 @@ class FunnelRotationBacktest:
                     # 单账户 / 直接构造引擎（单测、脚本）：与原接线行为一致，各建各的。
                     self._l1_metrics = self._build_l1_metrics()
 
+    def _manual_candidates(self) -> list[UniverseRow]:
+        """手工候选元数据（code/board/name）：固定模式逐只查，随机模式按板块批量查。
+
+        随机池可能上千只，逐只 ``store.get_code`` 会退化成几千次单查（conventions.md
+        的性能教训）；这里随机模式改为「按池内板块各批量 list_codes 一次」再按代码
+        建索引，把查询数压到「板块数（≤2）」。缺失代码表记录时用标准代码兜底（名称=代码，
+        板块由 board_of 推），与固定模式同口径、不阻断回测。
+        """
+        if not self.random_pick:
+            rows: list[UniverseRow] = []
+            for code in self.manual_symbols:
+                row = self.store.get_code(code)
+                name = ((row.name or "").strip() if row else "") or code
+                rows.append(UniverseRow(code=code, board=board_of(code), name=name))
+            return rows
+        by_board: dict[str, dict[str, UniverseRow]] = {}
+        for board in sorted({board_of(code) for code in self.manual_symbols}):
+            by_board[board] = {
+                row.code: row for row in self.store.list_codes([board])
+            }
+        result: list[UniverseRow] = []
+        for code in self.manual_symbols:
+            row = by_board.get(board_of(code), {}).get(code)
+            name = ((row.name or "").strip() if row else "") or code
+            result.append(UniverseRow(code=code, board=board_of(code), name=name))
+        return result
+
     def _prepare_manual_data(self) -> None:
-        """手工选股模式的数据准备：固定候选池 + 单标的日线预载 + 板块指数 + 数据提示。
+        """手工/随机选股模式的数据准备：候选池 + 单标的日线 + 板块指数 + 数据提示。
 
         与漏斗模式的区别只有「候选从哪来」：
-        - 候选 = 用户指定的 ``symbols``（已规范化、双创校验过），不读 ``list_codes``；
+        - 固定模式候选 = 用户指定的 ``symbols``；随机模式候选 = 板块池（``universe``，
+          API 已按 ``resolve_random_universe`` 解析为「板块内至少有一根日线」的标准代码）。
+          两者都不读全池 ``list_codes`` 跑 L0→L4；
         - 不预载 DailyPanel、不构建 L1 向量化指标表（L0→L4 整段被跳过）；
-        - 交易日时间线仍是这些标的的 distinct 交易日 ∩ [start, end]（与漏斗同口径）；
+        - 交易日时间线仍是这批标的的 distinct 交易日 ∩ [start, end]（与漏斗同口径）；
         - 指数日线仍要载入：大盘门（index_gate=auto）与 ETF beta 腿趋势信号都要用，
           gate=off 时也载入（beta 腿不能因此静默失效）。
+
+        随机模式与固定模式的**唯一**数据准备差异：随机池可能上千只，**不预载全池日线**
+        （会把漏斗当初避免的 OOM 原样请回来），改为持仓/首仓时按需单只加载
+        （``_manual_bar_on``）。候选元数据、时间线、指数都还是全池口径。
         """
         if self.store.latest_trade_date() is None:
             raise ValueError("universe 日线缓存为空，请先在选股页刷新数据")
-        # -- 候选：固定手工标的（缺失代码表记录时用标准代码兜底，不阻断回测） ------
-        candidates: list[UniverseRow] = []
-        for code in self.manual_symbols:
-            row = self.store.get_code(code)
-            board = board_of(code)
-            if row is not None:
-                name = (row.name or "").strip() or code
-            else:
-                name = code
-            candidates.append(UniverseRow(code=code, board=board, name=name))
+        # -- 候选：固定手工标的 / 随机池（缺失代码表记录时用标准代码兜底，不阻断回测）
+        candidates = self._manual_candidates()
         self.candidates = candidates
         self.name_by_code = {row.code: row.name for row in self.candidates}
         self.board_by_code = {row.code: row.board for row in self.candidates}
         codes = [row.code for row in self.candidates]
         # -- 交易日时间线：这批标的出现日线的 distinct 日期 ∩ [start, end] ----------
+        # 只查日期列（不构建 Bar），随机池上千只也是一次轻量 IN 查询。
         timeline = self.store.list_trade_dates(
             codes, start=self.start_date.isoformat() if self.start_date else None,
             end=self.end_date.isoformat() if self.end_date else None,
@@ -1743,29 +1837,35 @@ class FunnelRotationBacktest:
         self.timeline = sorted(set(timeline))
         if not self.timeline:
             raise ValueError(
-                "所选手工标的在回测区间内没有日线数据，请检查代码与起止日期"
+                "所选标的在回测区间内没有日线数据，请检查代码/板块与起止日期"
             )
-        # 手工模式不做全池向量化：DailyPanel/L1 指标表都跳过（候选只有 1~10 只，
-        # 但 L1 表是按全池构建的，没必要构建）。
+        # 手工/随机模式不做全池向量化：DailyPanel/L1 指标表都跳过（L0→L4 整段跳过）。
         self._daily_panel = None
         self._l1_metrics = None
         self._turnover_cache = None
-        # -- 单标的日线预载（与 _load_bars 同窗口口径：回测起点前推缓冲，保证指标历史够）
+        # -- 单标的日线：固定模式逐只预载（数量少）；随机模式不预载（池可能上千只，
+        #    预载=把漏斗避免的 OOM 请回来），改持仓/首仓时按需加载（_manual_bar_on）。
         self._manual_bars: dict[str, list[Bar]] = {}
-        for code in codes:
-            bars = self._load_bars(code)
-            if not bars:
-                raise ValueError(
-                    f"手工标的 {code} 在回测区间内没有日线数据，请检查代码与起止日期"
-                )
-            self._manual_bars[code] = bars
-        self.codes_with_daily = len(self._manual_bars)
-        self._manual_dates: dict[str, list[str]] = {
-            code: [bar.date for bar in bars] for code, bars in self._manual_bars.items()
-        }
-        self._manual_bar_by_date: dict[str, dict[str, Bar]] = {
-            code: {bar.date: bar for bar in bars} for code, bars in self._manual_bars.items()
-        }
+        self._manual_dates: dict[str, list[str]] = {}
+        self._manual_bar_by_date: dict[str, dict[str, Bar]] = {}
+        if not self.random_pick:
+            for code in codes:
+                bars = self._load_bars(code)
+                if not bars:
+                    raise ValueError(
+                        f"手工标的 {code} 在回测区间内没有日线数据，请检查代码与起止日期"
+                    )
+                self._manual_bars[code] = bars
+        elif not self.store.count_codes_with_daily(codes):
+            # 随机池里一只有日线的都没有 → 与「手工标的无日线」同口径直接报错，
+            # 不让回测静默跑成「永远选不到票」。
+            raise ValueError(
+                "随机选股池内没有任何标的在回测区间内有日线数据，请检查板块与起止日期"
+            )
+        self.codes_with_daily = len(self._manual_bars) or self.store.count_codes_with_daily(codes)
+        for code, bars in self._manual_bars.items():
+            self._manual_dates[code] = [bar.date for bar in bars]
+            self._manual_bar_by_date[code] = {bar.date: bar for bar in bars}
         self._held_code = None
         self._held_bars = []
         self._held_dates: list[str] = []
@@ -1807,7 +1907,10 @@ class FunnelRotationBacktest:
         不通过、大盘门按既有口径保守关门），这里只是把「为什么没做 T / 为什么没建仓」
         显式写进报告，避免用户以为策略失效。
         """
-        missing_turnover = [
+        # 随机池可能上千只：逐只查 turnover 摘要 = 几千次单查（conventions.md 教训），
+        # 且随机模式本就不保证每只都有换手（做 T 准入自然按标的降级）。这里跳过全池
+        # 扫描，不产「无换手率」warning（换手缺失的影响已由逐标的准入降级体现）。
+        missing_turnover = [] if self.random_pick else [
             code for code in self.manual_symbols
             if not (self.store.turnover_summary(code) or {}).get("last_date")
         ]
@@ -2199,8 +2302,35 @@ class FunnelRotationBacktest:
         )
         return False, reason, {"ret20": ret20, "open": False, "bypass": False}
 
+    def _manual_bar_on(self, code: str, date_str: str) -> Bar | None:
+        """取手工/随机标的「某日」日线，按需加载并缓存（随机模式不预载全池日线）。
+
+        固定模式 ``_manual_bar_by_date`` 在数据准备阶段已预载，直接查；随机模式池可能
+        上千只，改为**首次触到某只时**单只加载（``_load_bars`` 同窗口口径）并缓存，供
+        首仓/持仓分支 O(1) 取当日 bar。无日线返回 None（调用方按停牌/未上市降级）。
+        """
+        by_date = self._manual_bar_by_date.get(code)
+        if by_date is None:
+            bars = self._load_bars(code)
+            by_date = {bar.date: bar for bar in bars}
+            self._manual_bar_by_date[code] = by_date
+            self._manual_dates[code] = [bar.date for bar in bars]
+            if bars:
+                self._manual_bars[code] = bars
+        return by_date.get(date_str)
+
     def _manual_chg20d_asof(self, code: str, as_of: str) -> float | None:
-        """手工标的截至 as_of 的 20 日收益（用预载日线，不足 21 根返回 None）。"""
+        """手工/随机标的截至 as_of 的 20 日收益（不足 21 根返回 None）。
+
+        随机模式不预载日线，这里按需加载（``_manual_bar_on`` 只缓存按 date 索引，
+        chg20d 需要升序数组，故单独用 bisect 在 ``_manual_dates`` 上切）。
+        """
+        if self._manual_dates.get(code) is None:
+            bars = self._load_bars(code)
+            self._manual_bar_by_date[code] = {bar.date: bar for bar in bars}
+            self._manual_dates[code] = [bar.date for bar in bars]
+            if bars:
+                self._manual_bars[code] = bars
         bars = self._manual_bars.get(code) or []
         dates = self._manual_dates.get(code) or []
         index = bisect_right(dates, as_of) - 1
@@ -2249,14 +2379,19 @@ class FunnelRotationBacktest:
         gate_is_open = any(entry.get("open") for entry in gate_boards.values()) if gate_boards else True
         # eligible = 大盘门放行的板块里的手工标的（保持用户输入顺序）；pick_index 在
         # eligible 内取名次，不足回退第 1 只（与漏斗的 pick_rank 语义一致）。
+        # 随机模式：eligible = 「大盘门放行板块 ∩ 随机池」，从里头**随机抽一只**（不取
+        # 名次）。每轮平仓后重新进到这里 → 天然「每轮随机一只」，且不缓存上次结果。
         eligible = [
             code for code in self.manual_symbols
             if (gate_boards.get(self.board_by_code.get(code, "")) or {}).get("open", False)
         ]
         picked_rank: int | None = None
-        if eligible:
-            picked_rank = self.pick_index if len(eligible) >= self.pick_index else 1
-        first_code = eligible[picked_rank - 1] if picked_rank else ""
+        if self.random_pick:
+            first_code = self._random_choice(eligible) if eligible else ""
+        else:
+            if eligible:
+                picked_rank = self.pick_index if len(eligible) >= self.pick_index else 1
+            first_code = eligible[picked_rank - 1] if picked_rank else ""
         first_chg20d = self._manual_chg20d_asof(first_code, as_of_text) if first_code else None
         wait_reason: str | None = None
         if not eligible:
@@ -2274,9 +2409,10 @@ class FunnelRotationBacktest:
             "deep_checked": 0,
             "manual": True,
         }
-        candidates = self._manual_candidate_snapshot(
-            eligible[: max(3, picked_rank or 0)], as_of_text,
-        )
+        # 候选快照：固定模式列前三名次候选；随机模式只快照被抽中的那只（随机池没有
+        # 「名次」概念，且逐只算 chg20d 会触发按需加载，只算被选中的那一只最省）。
+        snapshot_codes = [first_code] if (self.random_pick and first_code) else eligible[: max(3, picked_rank or 0)]
+        candidates = self._manual_candidate_snapshot(snapshot_codes, as_of_text)
         snapshot: dict[str, Any] = {
             "as_of": as_of_text,
             "gate_open": bool(gate_is_open),
@@ -2285,20 +2421,21 @@ class FunnelRotationBacktest:
             "first_code": first_code,
             "first_name": self.name_by_code.get(first_code, "") if first_code else "",
             "first_chg20d": first_chg20d,
-            "pick_index": self.pick_index,
+            # 随机模式不适用名次：pick_index/pick_rank 标 None（前端按「随机」展示）。
+            "pick_index": None if self.random_pick else self.pick_index,
             "pick_rank": picked_rank,
             "candidates": candidates,
             "screen_warnings": list(gate_reasons),
-            "mode": "manual_symbols",
+            "mode": "random_pick" if self.random_pick else "manual_symbols",
             "wait_reason": wait_reason,
         }
         self.events.append({
             "date": as_of_text, "type": "SCREEN", "as_of": as_of_text,
-            "mode": "manual_symbols",
+            "mode": snapshot["mode"],
             "gate_open": snapshot["gate_open"], "first_code": snapshot["first_code"],
             "first_name": snapshot["first_name"], "funnel": dict(funnel),
             "eligible_count": len(eligible),
-            "pick_index": self.pick_index, "pick_rank": picked_rank,
+            "pick_index": snapshot["pick_index"], "pick_rank": picked_rank,
             "screen_warnings": list(gate_reasons),
         })
         return snapshot
@@ -2437,6 +2574,11 @@ class FunnelRotationBacktest:
         total = len(self.timeline)
         for date_str in self.timeline:
             session_index += 1
+            # 随机选股：每个交易日**开头固定消耗一次随机数**（含 cursor 之前的重放段）。
+            # 必须放在 `session_index <= start_after: continue` 之前，否则续传重放段不
+            # 消耗、随机状态与全量跑错位（详见 _advance_daily_random 的说明）。
+            if self.random_pick:
+                self._advance_daily_random()
             if session_index <= start_after:
                 continue
             if self.hooks.get("should_cancel") and self.hooks["should_cancel"]():
@@ -2777,10 +2919,16 @@ class FunnelRotationBacktest:
             return None
         if any(event.get("type") == "MANUAL_FIRST_ENTRY" for event in self.events):
             return None
-        # 首仓目标 = 手工标的名次（pick_index 语义与后续重选一致，不足回退第 1 只）。
-        pick_rank = self.pick_index if len(self.manual_symbols) >= self.pick_index else 1
-        target = self.manual_symbols[pick_rank - 1]
-        bar = (self._manual_bar_by_date.get(target) or {}).get(date_str)
+        # 首仓目标：固定模式取第 pick_index 只；随机模式从随机池抽一只（该笔不过大盘门，
+        # 与后续每轮随机一只同语义）。两者都用「当天已消耗的那一次随机值」（随机模式），
+        # 不额外消耗 rng（续传等价性，见 _advance_daily_random）。
+        if self.random_pick:
+            pick_rank: int | None = None
+            target = self._random_choice(self.manual_symbols)
+        else:
+            pick_rank = self.pick_index if len(self.manual_symbols) >= self.pick_index else 1
+            target = self.manual_symbols[pick_rank - 1]
+        bar = self._manual_bar_on(target, date_str)
         if bar is None:
             self.warnings.append(
                 f"手工首日建仓：{date_str} {target} 无日线（停牌/未上市？），"
@@ -2806,11 +2954,11 @@ class FunnelRotationBacktest:
             "first_code": target,
             "first_name": self.name_by_code.get(target, ""),
             "first_chg20d": chg20d,
-            "pick_index": self.pick_index,
+            "pick_index": None if self.random_pick else self.pick_index,
             "pick_rank": pick_rank,
             "candidates": self._manual_candidate_snapshot([target], date_str),
             "screen_warnings": [],
-            "mode": "manual_symbols",
+            "mode": "random_pick" if self.random_pick else "manual_symbols",
             "wait_reason": None,
             "first_day_entry": True,
         }
@@ -2821,7 +2969,8 @@ class FunnelRotationBacktest:
             "board": board, "select_date": date_str, "entry_date": None,
             "exit_date": None, "pnl": None, "chg20d_at_select": chg20d,
             "gate_open": True, "status": "OPEN",
-            "pick_index": self.pick_index, "pick_rank": pick_rank,
+            "pick_index": None if self.random_pick else self.pick_index,
+            "pick_rank": pick_rank,
             "screen_warnings": [], "funnel": snapshot["funnel"],
             "gate": snapshot["gate"], "candidates": snapshot["candidates"],
             "first_day_entry": True,
@@ -2998,13 +3147,18 @@ class FunnelRotationBacktest:
         }
         has_turnover = False
         turnover_last_date: str | None = None
-        if self.manual:
+        if self.manual and not self.random_pick:
             for code in self.manual_symbols:
                 summary = self.store.turnover_summary(code) or {}
                 last = str(summary.get("last_date") or "")[:10]
                 if last:
                     has_turnover = True
                     turnover_last_date = max(turnover_last_date or "", last)
+        elif self.random_pick:
+            # 随机池上千只：不逐只扫（性能），按数据源是否具备换手 parquet 判断，
+            # 与漏斗模式同口径（换手缺失由逐标的做 T 准入降级体现，不在收尾全池扫）。
+            turn_path = getattr(self.store, "turnover_path", None)
+            has_turnover = bool(turn_path and Path(turn_path).exists())
         elif getattr(self.store, "provider", "") == "quan_parquet":
             turn_path = getattr(self.store, "turnover_path", None)
             has_turnover = bool(turn_path and Path(turn_path).exists())
@@ -3019,6 +3173,15 @@ class FunnelRotationBacktest:
 
     def _selection_info(self) -> dict[str, Any]:
         """候选来源 / 名次策略（data_info.selection）。"""
+        if self.random_pick:
+            return {
+                "policy": "random",
+                "screener": "skipped",
+                "pick_index": None,
+                "random_pool_size": self.random_pool_size,
+                "seed": self._seed_used,
+                "pick_rank_rule": "每轮平仓后从板块随机池抽一只（seed 固定则可复现）",
+            }
         if self.manual:
             return {
                 "policy": "manual_symbols",
@@ -3131,12 +3294,16 @@ class FunnelRotationBacktest:
             metrics["beta_win_rate"] = beta.get("win_rate")
             metrics["beta_sell_rounds"] = beta.get("sell_count")
             metrics["beta_sell_wins"] = beta.get("sell_wins")
-        # 手工模式：候选来源/大盘门策略/首日建仓/数据覆盖等「数据血缘」字段。
+        # 手工/随机模式：候选来源/大盘门策略/首日建仓/数据覆盖等「数据血缘」字段。
         manual_mode = self.manual
         data_info = {
-            "mode": "manual_symbols" if manual_mode else "funnel_rotation",
+            "mode": (
+                "random_pick" if self.random_pick
+                else "manual_symbols" if manual_mode else "funnel_rotation"
+            ),
             "boards": self.boards_in_scope(),
-            "symbols": list(self.manual_symbols) if manual_mode else [],
+            # 随机模式不落全池 symbols（可能上千只，报告膨胀）：池大小走 selection.random_pool_size。
+            "symbols": [] if self.random_pick else (list(self.manual_symbols) if manual_mode else []),
             "selection": self._selection_info(),
             "first_entry": self._first_entry_info(),
             "index_gate": self._index_gate_info(),
@@ -3147,14 +3314,19 @@ class FunnelRotationBacktest:
                 len(item) for item in self.index_history.values()
             ),
             "execution": (
-                "T日收盘选股/T+1开盘建仓；手工模式起始日开盘价强制建首仓（不过大盘门）；"
-                "T日收盘信号/T+1开盘；无未来价"
+                "T日收盘选股/T+1开盘建仓；"
+                + ("随机模式每轮平仓后从板块池随机抽一只；" if self.random_pick else "手工模式起始日开盘价强制建首仓（不过大盘门）；")
+                + "T日收盘信号/T+1开盘；无未来价"
                 if manual_mode else
                 "T日收盘选股/T+1开盘建仓；T日收盘信号/T+1开盘；无未来价"
             ),
-            # 选股名次：本账户每次重筛取 eligible（按 Chg20D 升序）的第几个。
+            # 选股名次：本账户每次重筛取 eligible（按 Chg20D 升序）的第几个；随机模式不适用（None）。
             # 放 data_info 而非 config：report.config 的键会被 StrategyConfig.from_dict 严格校验。
-            "pick_index": self.pick_index,
+            "pick_index": None if self.random_pick else self.pick_index,
+            # 随机选股血缘：是否随机、池大小、实际种子（同参数重跑可据此复现同一组抽样）。
+            "random_pick": self.random_pick,
+            "random_pool_size": self.random_pool_size if self.random_pick else None,
+            "seed": self._seed_used if self.random_pick else None,
             "start": used_dates[0] if used_dates else None, "end": used_dates[-1] if used_dates else None,
             "date_range": [self.timeline[0], self.timeline[-1]],
             "screening_count": screening_count,

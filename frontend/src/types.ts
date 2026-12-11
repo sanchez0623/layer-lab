@@ -165,8 +165,9 @@ export type StrategyDefaults = Partial<StrategyConfig> & {
   initial_cash?: number;
 };
 
-/** 回测模式：funnel=自动选股（漏斗轮动）；manual=手工选股（双创指定标的）。 */
-export type BacktestMode = 'single' | 'funnel' | 'manual';
+/** 回测模式：funnel=自动选股（漏斗轮动）；manual=手工选股（固定双创标的）；
+ *  random=手工选股内的随机取票（每一轮平仓后从所选双创板块随机选一只）。 */
+export type BacktestMode = 'single' | 'funnel' | 'manual' | 'random';
 
 /** 手工回测的大盘门：auto=按板块指数 ret20 自动开门；off=关闭（任何交易日都可建仓）。 */
 export type BacktestIndexGate = 'auto' | 'off';
@@ -187,6 +188,10 @@ export interface BacktestConfigDraft {
   accounts?: BacktestAccountConfig[];
   /** 手工选股模式：后端标准代码（如 sz.300001）。 */
   symbols?: string[];
+  /** 随机选股：板块池（创业板 / 科创板，至少一个）。 */
+  boards?: string[] | null;
+  /** 随机选股：随机种子（固定后可复现；null/缺省 = 后端自动派生种子，同参数重跑可复现）。 */
+  random_seed?: number | null;
   index_gate?: BacktestIndexGate | null;
   first_day_entry?: boolean | null;
   /** 当前选中的回测配置预设 id（仅回显，不影响草稿自动保存）。 */
@@ -231,6 +236,7 @@ export interface BacktestAccountConfig {
 
 /** 后台回测作业请求：single 模式必须带 dataset_id，funnel 模式必须带非空 screener.boards。
  * manual 模式用 symbols 指定双创标的（accounts 提交空数组）。
+ * random 模式用 boards 指定随机池板块（不带 symbols），每轮平仓后从池内随机选一只。
  * accounts 非空时逐账户并行跑（1–5 个），每账户一份独立报告。 */
 export interface BacktestJobRequest {
   mode: BacktestMode;
@@ -247,9 +253,13 @@ export interface BacktestJobRequest {
   accounts?: BacktestAccountConfig[];
   /** 手工选股：后端标准代码列表（当前 UI 只放 1 只，契约允许 string[]）。 */
   symbols?: string[];
-  /** 手工选股：大盘门（默认 auto）。 */
+  /** 随机选股：板块池（创业板 / 科创板，至少一个；random 模式必填，不带 symbols）。 */
+  boards?: string[];
+  /** 随机选股：随机种子（可选；省略 = 后端自动派生种子，同参数重跑可复现）。 */
+  random_seed?: number;
+  /** 手工选股 / 随机选股：大盘门（默认 auto）。 */
   index_gate?: BacktestIndexGate;
-  /** 手工选股：起始日按开盘价建首仓（该笔不过大盘门）。 */
+  /** 手工选股 / 随机选股：起始日按开盘价建首仓（该笔不过大盘门）。 */
   first_day_entry?: boolean;
 }
 
@@ -904,12 +914,28 @@ export interface ManualDataCoverage {
   [key: string]: unknown;
 }
 
+/** 报告 data_info.selection：候选来源策略。
+ *  固定标的：policy=manual_symbols；随机选股：policy=random + random_pool_size + seed；
+ *  漏斗轮动：policy=funnel_rotation。字段按可选处理以兼容各版本报告。 */
+export interface ManualSelectionInfo {
+  policy?: string | null;
+  /** 随机选股池大小（可参与随机的双创标的数量）。 */
+  random_pool_size?: number | null;
+  /** 随机种子（随机模式运行时写入，便于复现同一组抽样）。 */
+  seed?: number | null;
+  /** 固定标的模式的选股名次（随机模式不适用）。 */
+  pick_index?: number | null;
+  screener?: string | null;
+  pick_rank_rule?: string | null;
+  [key: string]: unknown;
+}
+
 export interface ManualReportDataInfo {
   mode?: string;
-  /** 本次回测的标的（后端标准代码）。 */
+  /** 本次回测的标的（后端标准代码；随机模式通常为空数组，逐轮标的见轨迹）。 */
   symbols?: string[];
-  /** 选股快照（名称 / 板块 / 可回测性等，结构由后端下发）。 */
-  selection?: Record<string, unknown> | null;
+  /** 选股快照 / 随机池信息（policy / random_pool_size / seed）。 */
+  selection?: ManualSelectionInfo | null;
   /** 首仓信息：起始日按开盘价建首仓（该笔不过大盘门）。 */
   first_entry?: ManualFirstEntry | null;
   /** 大盘门策略：auto=自动 / off=关闭；enabled 为实际是否生效。 */
