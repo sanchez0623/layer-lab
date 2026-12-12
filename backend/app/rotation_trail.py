@@ -145,6 +145,10 @@ def enrich_trail(
             entry["withdraw_in_round"] = round_row.get("withdraw_in_round")
             entry["repo_in_round"] = round_row.get("repo_in_round")
             entry["return_rate"] = _round_return_rate(round_row)
+            # 首仓执行口径（intraday/daily/manual）与降级归因：旧报告轮次无此键
+            # → None，前端不渲染徽标（优雅降级）。
+            entry["entry_path"] = round_row.get("entry_path")
+            entry["entry_no_intraday"] = round_row.get("entry_no_intraday")
             _apply_close_diagnostic(entry, round_row)
         else:
             entry.setdefault("close_reason", None)

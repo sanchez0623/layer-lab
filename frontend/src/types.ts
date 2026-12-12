@@ -496,6 +496,10 @@ export interface RotationTrailItem {
   beta_pnl?: number | null;
   withdraw_in_round?: number | null;
   repo_in_round?: number | null;
+  /** 首仓执行口径（读时派生，旧报告可能缺省）：intraday=尾盘首笔 / daily=日线收盘信号次开成交 / manual=手工首仓。 */
+  entry_path?: 'intraday' | 'daily' | 'manual' | null;
+  /** daily 路径的降级归因：true=发单当日无 5 分钟数据（整轮无盘中做T）。 */
+  entry_no_intraday?: boolean | null;
   /** 选股日候选前三（按 Chg20D 升序），仅选中标的的轮次行有。 */
   candidates?: RotationCandidate[];
   /** 各板块 ret20 / 开门状态，解释「为什么空仓」。 */

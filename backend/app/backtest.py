@@ -1185,6 +1185,10 @@ class FunnelRotationBacktest:
         # 持仓标的 5 分钟惰性缓存：任意时刻最多驻留一只标的的持有期分钟数据。
         self._held_m5_code: str | None = None
         self._held_m5_bars: list[Bar] = []
+        # 待建仓首仓的执行口径归因（选中 → 首笔成交之间的窗口态）：
+        # None=尚未发首仓单；True=换票日首笔发单当日无 5 分钟数据（日线路径降级）；
+        # False=尾盘首笔（或当日有 5 分钟数据）。首笔成交时由 _new_round 落进 round 字段。
+        self._pending_entry_no_intraday: bool | None = None
         # 引擎内部强制关闭财务深筛：既避免联网财务，也避免用「今天」的季报回看历史（未来数据）。
         base = screener_config or ScreenerConfig()
         self.screener_config = ScreenerConfig.from_dict({**base.to_dict(), "enable_fundamental_veto": False})
@@ -2076,8 +2080,39 @@ class FunnelRotationBacktest:
 
     # -- 与 BacktestEngine 一致的轮次记账 --------------------------------
 
+    def _note_entry_requests(self, requests: list[OrderRequest], intraday_available: bool) -> None:
+        """记录待建仓首仓的执行口径（发单时点归因），首笔成交时由 _new_round 消费。
+
+        只认两条首仓路径的稳定 reason：尾盘首笔（盘中发单，必有 5 分钟数据）与
+        换票日首笔（日线收盘信号，是否降级取决于发单当日有无 5 分钟数据）。
+        加仓 / 做T / 风控单的 reason 不匹配，天然跳过；同日去重保证最多记一笔。
+        """
+        for request in requests:
+            if request.side != "BUY":
+                continue
+            if request.reason == "尾盘首笔":
+                self._pending_entry_no_intraday = False
+                return
+            if request.reason == "换票日首笔":
+                self._pending_entry_no_intraday = not intraday_available
+                return
+
     def _new_round(self, fill: Fill, session_index: int) -> None:
         screen_snapshot = self._screen_by_symbol.get(fill.symbol) or {}
+        # 首仓执行口径（前端在轮次行打「日线执行」徽标）：
+        # - intraday：尾盘首笔（14:30–14:50 盘中发单、下一 5 分钟 bar 成交）；
+        # - daily：换票日首笔（日线收盘信号、次一交易日开盘成交）；
+        # - manual：回测起始日手工开盘价强制建仓（不过大盘门）；
+        # - None：未知 reason 兜底（前端不渲染徽标）。reason 是策略侧稳定常量。
+        reason = fill.reason or ""
+        if reason == "尾盘首笔":
+            entry_path = "intraday"
+        elif reason == "换票日首笔":
+            entry_path = "daily"
+        elif "手工" in reason:
+            entry_path = "manual"
+        else:
+            entry_path = None
         self.current_round = {
             "id": f"R{len(self.rounds) + 1:03d}", "symbol": fill.symbol,
             "name": self.name_by_code.get(fill.symbol, ""),
@@ -2100,6 +2135,12 @@ class FunnelRotationBacktest:
             "deep_loss_threshold": self.config.deep_loss_threshold,
             "t_net_profit_start": self.account.t_net_profit,
             "t_net_profit": 0.0, "pnl": 0.0, "close_reason": None,
+            # 首仓执行口径与降级归因：entry_no_intraday 仅对 daily 路径有意义
+            # （True=发单当日无 5 分钟数据 → 整轮无盘中做T、加仓全走次日开盘）。
+            "entry_path": entry_path,
+            "entry_no_intraday": (
+                self._pending_entry_no_intraday if entry_path == "daily" else None
+            ),
             # 轮内闲置资金逆回购利息（逐日计提累计，口径见 _decompose_round /
             # decompose_round_pnl）：个股腿残差已剔除，前端单独列示。
             "repo_in_round": 0.0,
@@ -2632,6 +2673,8 @@ class FunnelRotationBacktest:
         self.current_round = resume_state.get("current_round")
         self.events = list(resume_state.get("events", []))
         self.warnings = list(resume_state.get("warnings", self.warnings))
+        # 待建仓首仓口径归因：旧检查点无此键 → None（视为未知，不伪造标记）。
+        self._pending_entry_no_intraday = resume_state.get("entry_no_intraday_pending")
         # 内存门控提示在 __init__（数据准备）时产生，续传会用检查点的 warnings 覆盖
         # self.warnings；这里单独补回，避免续传后报告丢失「已跳过 L1 向量化缓存」提示。
         if self._l1_gate_note and self._l1_gate_note not in self.warnings:
@@ -2684,6 +2727,9 @@ class FunnelRotationBacktest:
                     current_symbol = forced
             self._current_symbol = current_symbol
             submitted_signal = False
+            # 当日日线收盘门快照：仅持仓日内的 on_daily 之后被赋值；停牌日（无日线 bar）
+            # 保持 None → flat-wait 分支不发门事件（无法归因时不编造）。
+            daily_gate_open: bool | None = None
             if self._round_just_closed:
                 # 前一交易日轮次闭合：清掉持有标的，今日收盘重新选股（rotation v2 语义）。
                 current_symbol = None
@@ -2800,6 +2846,8 @@ class FunnelRotationBacktest:
                                     daily_amplitude=cum_amp, daily_turnover_rate=cum_turnover,
                                 )
                                 self._submit(m5_requests, m5.timestamp)
+                                # 尾盘首笔归因：盘中发单必有 5 分钟数据，非降级路径。
+                                self._note_entry_requests(m5_requests, True)
                         # 日终撤未成交的日内单（下一 5 分钟 bar 开盘模式），与 BacktestEngine 一致。
                         self.account.cancel_open_orders("日内订单日终取消", modes={"NEXT_BAR"})
                         t_trade_count += len(recent)
@@ -2810,6 +2858,10 @@ class FunnelRotationBacktest:
                             history, index_history, self.account, session_index, bool(m5_today),
                         )
                         self._submit(requests, bar.timestamp)
+                        self._note_entry_requests(requests, bool(m5_today))
+                        # 当日日线收盘门的判定快照：待建仓且当晚无首笔信号时，
+                        # flat-wait 分支用它归因「为什么没发首仓单」（ENTRY_GATE_BLOCKED）。
+                        daily_gate_open = self.strategy.daily_entry_gate_open(index_history)
                         submitted_signal = bool(requests)
                 # 首笔成交后把轨迹项关联到新开的轮次（供结尾回填 entry/exit/pnl）
                 if self.current_round is not None:
@@ -2843,6 +2895,16 @@ class FunnelRotationBacktest:
                     flat_wait_days = 0
                 else:
                     flat_wait_days += 1
+                    # 待建仓且当晚无首笔信号：日线路径下通常是收盘门关闭（此前是静默
+                    # 等待，排障时完全不可见）。门快照为 False 时显式落事件。
+                    # 停牌日快照为 None、5 分钟尾盘路径当日已发单的情况走 has_live_order
+                    # 分支，都不会到这里。
+                    if daily_gate_open is False:
+                        self.events.append({
+                            "date": date_str, "type": "ENTRY_GATE_BLOCKED",
+                            "symbol": current_symbol,
+                            "note": "待建仓：日线收盘大盘门关闭，当晚未发首仓单",
+                        })
                     if flat_wait_days > 3:
                         # 迟迟建不起仓（建仓日指数门关闭 / 首笔被撤 / 长期停牌）：
                         # 视为本次选股作废，置空 current_symbol 让下一交易日重新选股，避免卡死。
@@ -2852,6 +2914,7 @@ class FunnelRotationBacktest:
                         })
                         current_symbol = None
                         flat_wait_days = 0
+                        self._pending_entry_no_intraday = None
             else:
                 flat_wait_days = 0
             if flat and current_symbol is None:
@@ -2890,6 +2953,8 @@ class FunnelRotationBacktest:
                 if first_code:
                     current_symbol = first_code
                     flat_wait_days = 0
+                    # 新标的待建仓窗口开始：清空上一标的的首仓口径归因。
+                    self._pending_entry_no_intraday = None
                     # 换票：重载新标的的 5 分钟序列（按日分组），供做 T 逐根处理
                     intraday_by_date = self._intraday_by_date(first_code)
                     self._chg20d_at_select[first_code] = self._trail[-1]["chg20d_at_select"]
@@ -3132,6 +3197,9 @@ class FunnelRotationBacktest:
             "round_just_closed": self._round_just_closed,
             "rounds": self.rounds, "current_round": self.current_round,
             "events": self.events, "warnings": self.warnings,
+            # 待建仓首仓的执行口径归因：跨日状态，断点续传必须带回，
+            # 否则续传后首笔成交的轮次会丢 entry_no_intraday 标记。
+            "entry_no_intraday_pending": self._pending_entry_no_intraday,
             "max_invested": self.max_invested, "max_float_loss": self.max_float_loss,
             "current_symbol": current_symbol, "flat_wait_days": flat_wait_days,
             "intraday_by_date_keys": intraday_by_date_keys,
@@ -3386,6 +3454,30 @@ class FunnelRotationBacktest:
             metrics["beta_win_rate"] = beta.get("win_rate")
             metrics["beta_sell_rounds"] = beta.get("sell_count")
             metrics["beta_sell_wins"] = beta.get("sell_wins")
+        # 首仓执行口径汇总：无 5 分钟数据走日线路径的轮次在此点名（透明化降级），
+        # 只加文案不改行为——降级本身由引擎既有路径承担。
+        entry_path_counts: dict[str, int] = {"intraday": 0, "daily": 0, "manual": 0}
+        for row in self.rounds:
+            path = row.get("entry_path")
+            if path in entry_path_counts:
+                entry_path_counts[path] += 1
+        daily_path_rounds = [row for row in self.rounds if row.get("entry_path") == "daily"]
+        if daily_path_rounds:
+            no_m5_rounds = [row for row in daily_path_rounds if row.get("entry_no_intraday")]
+            summary = (
+                f"首仓执行口径：{len(daily_path_rounds)}/{len(self.rounds)} 轮首仓走日线路径"
+                "（日线收盘信号、次一交易日开盘成交，该轮无盘中做T、加仓为次日开盘）"
+            )
+            if no_m5_rounds:
+                listed = "、".join(
+                    f"{row['id']}({row['symbol']})" for row in no_m5_rounds[:8]
+                )
+                summary += (
+                    f"；其中 {len(no_m5_rounds)} 轮因无5分钟数据降级：{listed}"
+                    + ("…" if len(no_m5_rounds) > 8 else "")
+                )
+            if summary not in self.warnings:
+                self.warnings.append(summary)
         # 手工/随机模式：候选来源/大盘门策略/首日建仓/数据覆盖等「数据血缘」字段。
         manual_mode = self.manual
         data_info = {
@@ -3405,6 +3497,8 @@ class FunnelRotationBacktest:
             "daily_timeframe": "daily", "intraday_rows": 0, "index_rows": sum(
                 len(item) for item in self.index_history.values()
             ),
+            # 首仓执行口径分布：{"intraday": n, "daily": n, "manual": n}（旧报告无此键）。
+            "entry_paths": entry_path_counts,
             "execution": (
                 "T日收盘选股/T+1开盘建仓；"
                 + ("随机模式每轮平仓后从板块池随机抽一只；" if self.random_pick else "手工模式起始日开盘价强制建首仓（不过大盘门）；")

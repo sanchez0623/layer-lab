@@ -844,11 +844,7 @@ class LayeredTStrategy(Strategy):
             # 同日尾盘已发首仓、或已有未结束的首仓委托时，日终不再重复申报。
             if self.entry_submitted_date == bar.date or self._has_pending_entry(account, bar.symbol):
                 return []
-            if len(index_history) >= 21:
-                index_return = index_history[-1].close / index_history[-21].close - 1
-                if index_return >= 0:
-                    return []
-            elif index_history:
+            if not self.daily_entry_gate_open(index_history):
                 return []
             return [self._buy_request(bar, self._installment_amount(account, 0), "换票日首笔")]
         if (
@@ -1124,6 +1120,28 @@ class LayeredTStrategy(Strategy):
         self._index_gate_memo_key = memo_key
         self._index_gate_memo_value = result
         return result
+
+    def daily_entry_gate_open(self, index_history: list[Bar] | None) -> bool:
+        """日线首仓大盘门（on_daily 收盘口径）：与盘中门的关键差异是**含当日指数收盘**。
+
+        - 21 根以上：20 日收益 ``index_history[-1] / index_history[-21] - 1`` ≥ 0 关门；
+        - 有数据但不足 21 根：保守关门；
+        - 完全没有指数数据：降级开门（不阻断建仓）。
+
+        on_daily 与引擎事件归因（ENTRY_GATE_BLOCKED）共用此方法，保证单一真相源。
+        与 ``_index_gate_open``（盘中口径，只用严格早于当日的指数日线）刻意不同：
+        日线信号在收盘后决策，读当日收盘不属未来函数；尾盘首笔在盘中决策，
+        只能看已收盘的指数日线——同一交易日两条路径的门判定因此可能不同。
+        """
+        index_history = index_history or []
+        if len(index_history) >= 21:
+            index_return = index_history[-1].close / index_history[-21].close - 1
+            if index_return >= 0:
+                return False
+            return True
+        if index_history:
+            return False
+        return True
 
     def _tail_entry_requests(
         self, bar: Bar, account: BrokerAccount, index_history: list[Bar] | None,
