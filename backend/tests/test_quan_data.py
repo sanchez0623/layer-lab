@@ -389,6 +389,40 @@ def test_load_minute5_does_not_fill_full_day_turnover(quan_dir):
     )
 
 
+def test_turnover_summary_and_map_accept_prefixed_codes(quan_dir):
+    """turnover_daily.parquet 是 BaoStock 前缀码（sz.301366），纯码查询必须能命中。
+
+    2026-12-13 事故：gen_turnover_parquet.py 生成的 turnover_daily.parquet 的
+    code 是 sh./sz. 前缀码，而 quan 全链路是 6 位纯码——turnover_summary 与
+    _daily_turnover_map 都按纯码整表 miss，301366 等双创标的全部打出
+    「无日线换手率数据，做 T 准入的换手条件无法满足」。修复：读取/查询两侧
+    均按「'.' 后末段」归一化，前缀码与纯码文件、前缀码与纯码入参全兼容。
+    """
+    write_parquet(
+        quan_dir / "turnover_daily.parquet",
+        [
+            {"code": "sz.301366", "date": "2022-09-26", "turnover": 0.404937},
+            {"code": "sz.301366", "date": "2022-09-27", "turnover": 0.26258},
+            {"code": "sh.688001", "date": "2020-01-02", "turnover": 0.01},
+            {"code": "300001", "date": "2026-11-11", "turnover": 0.09},  # 纯码文件兼容
+        ],
+        {"code": pl.String, "date": pl.String, "turnover": pl.Float64},
+    )
+    store = QuanStore(quan_dir)
+
+    # turnover_summary：纯码入参命中前缀码行
+    summary = store.turnover_summary("301366")
+    assert summary is not None and summary["bar_count"] == 2
+    assert summary["last_date"] == "2022-09-27"
+    assert store.turnover_summary("sz.301366")["bar_count"] == 2  # 前缀码入参同样命中
+    assert store.turnover_summary("600000") is None  # 无记录仍返回 None（正常降级）
+
+    # _daily_turnover_map：两种入参都命中
+    assert store._daily_turnover_map("301366")["2022-09-26"] == pytest.approx(0.404937)
+    assert store._daily_turnover_map("sz.301366")["2022-09-27"] == pytest.approx(0.26258)
+    assert store._daily_turnover_map("999999") == {}
+
+
 # ---------------------------------------------------------------------------
 # 代码表 / 覆盖度 / refresher
 # ---------------------------------------------------------------------------

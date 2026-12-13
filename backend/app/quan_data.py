@@ -755,12 +755,20 @@ class QuanStore:
         return self._scan_summary(path, self._pl.lit(True))
 
     def turnover_summary(self, code: str) -> dict[str, Any] | None:
-        """某标的日线换手率覆盖摘要；turnover parquet 缺失 / 无该代码返回 None。"""
+        """某标的日线换手率覆盖摘要；turnover parquet 缺失 / 无该代码返回 None。
+
+        turnover_daily.parquet 由 gen_turnover_parquet.py 从 BaoStock 生成，
+        code 是 sh./sz. 前缀码（如 sz.301366），与 quan 全链路 6 位纯码不同；
+        这里按「取 '.' 后的末段」归一化匹配，对纯码文件同样兼容。
+        """
         try:
             pure = pure_code(code)
         except ValueError:
             return None
-        return self._scan_summary(self.turnover_path, self._pl.col("code") == pure)
+        return self._scan_summary(
+            self.turnover_path,
+            self._pl.col("code").str.split(".").list.last() == pure,
+        )
 
     def index_summary(self, index_code: str) -> dict[str, Any] | None:
         """某指数日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
@@ -935,6 +943,8 @@ class QuanStore:
         """某标的的 {date: 当日日线换手率}，来自同目录 turnover_daily.parquet。
 
         懒加载 + 按 code 缓存；parquet 缺失/无该 code 返回空 dict（做 T 准入降级）。
+        parquet 的 code 是 BaoStock 前缀码（sz.301366），入缓存前归一化为纯码，
+        与调用方传入的 6 位纯码对齐（否则整表 miss、换手全降级）。
         """
         if self._turnover_cache is None:
             self._turnover_cache = {}
@@ -942,10 +952,15 @@ class QuanStore:
                 pl = self._pl
                 df = pl.read_parquet(self.turnover_path)
                 for row in df.iter_rows(named=True):
-                    self._turnover_cache.setdefault(str(row["code"]), {})[
+                    raw = str(row["code"])
+                    key = raw.split(".")[-1] if "." in raw else raw
+                    self._turnover_cache.setdefault(key, {})[
                         str(row["date"])[:10]
                     ] = float(row["turnover"])
-        return self._turnover_cache.get(code, {})
+        lookup = str(code)
+        return self._turnover_cache.get(
+            lookup.split(".")[-1] if "." in lookup else lookup, {}
+        )
 
     def load_minute5(
         self, code: str, *, max_rows: int | None = 1200, start: str | None = None,
