@@ -2017,7 +2017,11 @@ class FunnelRotationBacktest:
             return bars
 
     def _daily_turnover(self, code: str) -> dict[str, float]:
-        """某标的的 {date: 当日日线换手率}，来自同目录 turnover_daily.parquet（懒加载）。"""
+        """某标的的 {date: 当日日线换手率}，来自同目录 turnover_daily.parquet（懒加载）。
+
+        parquet 的 code 是 BaoStock 前缀码（sz.301366），入缓存前归一化为纯码，
+        与 quan 全链路 6 位纯码对齐（否则整表 miss、做 T 准入换手全降级）。
+        """
         if self._turnover_cache is None:
             self._turnover_cache = {}
             turn_path = self.store.turnover_path if hasattr(self.store, "turnover_path") else None
@@ -2025,10 +2029,15 @@ class FunnelRotationBacktest:
                 pl = self.store._pl
                 df = pl.read_parquet(turn_path)
                 for row in df.iter_rows(named=True):
-                    self._turnover_cache.setdefault(str(row["code"]), {})[
+                    raw = str(row["code"])
+                    key = raw.split(".")[-1] if "." in raw else raw
+                    self._turnover_cache.setdefault(key, {})[
                         str(row["date"])[:10]
                     ] = float(row["turnover"])
-        return self._turnover_cache.get(code, {})
+        lookup = str(code)
+        return self._turnover_cache.get(
+            lookup.split(".")[-1] if "." in lookup else lookup, {}
+        )
 
     def _bars_for(self, code: str | None) -> list[Bar]:
         """当前持仓标的的日线，带单条目缓存（换票时自然替换）。
