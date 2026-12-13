@@ -26,6 +26,7 @@ import SaveConfigPresetDialog from '../components/SaveConfigPresetDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { ExitReasonBreakdownPanel } from '@/components/ExitReasonBreakdownPanel';
 import { Input } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/number-input';
 import { Progress } from '@/components/ui/progress';
@@ -2843,7 +2844,17 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           {!isManualReport && (
                             <span>空仓构成：L0 关门 {integer(trailSummary.gate_closed_days)} 天 · 无候选 {integer(trailSummary.no_candidate_days)} 天{trailStageSummary ? `（${trailStageSummary}）` : ''}</span>
                           )}
-                          {trailExitSummary && <span>退出原因：{trailExitSummary}</span>}
+                          {/* 退出原因：新后端带逐原因盈亏分解 → 渲染归并分解块（方案A）；
+                              旧后端只有纯计数 → 回退原「前 4 名」文字行。 */}
+                          {trailSummary.exit_reason_detail && Object.keys(trailSummary.exit_reason_detail).length > 0 ? (
+                            <ExitReasonBreakdownPanel
+                              detail={trailSummary.exit_reason_detail}
+                              closedRounds={trailSummary.closed_rounds}
+                              className="w-full basis-full"
+                            />
+                          ) : (
+                            trailExitSummary && <span>退出原因：{trailExitSummary}</span>
+                          )}
                         </div>
                       </div>
                     )}

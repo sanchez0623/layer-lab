@@ -447,7 +447,9 @@ def aggregate_trail(
     - ``covered_ratio`` = （轮次持仓 + ETF 持仓）交易日 / 回测交易日数；
     - ``beta_holding_days`` / ``beta_pnl``：ETF beta 腿持仓天数与已实现盈亏
       （``beta_pnl`` 优先取 ``beta`` 汇总的 pnl，缺失时回退逐日项的 ``beta_pnl``）；
-    - 胜率/平均收益只统计 CLOSED 且有 pnl 的轮次。
+    - 胜率/平均收益只统计 CLOSED 且有 pnl 的轮次；
+    - ``exit_reasons`` 为逐原因纯计数；``exit_reason_detail`` 另带盈亏分解
+      （total/wins/losses/flat、win_pnl/loss_pnl/net_pnl、avg_return）。
     """
     rows = list(items or [])
     screens = len(rows)
@@ -486,9 +488,30 @@ def aggregate_trail(
         stage = str(item.get("bottleneck") or funnel_bottleneck(item.get("funnel")) or "unknown")
         stage_counts[stage] = stage_counts.get(stage, 0) + 1
     exit_reasons: dict[str, int] = {}
+    exit_reason_detail: dict[str, dict[str, Any]] = {}
+    reason_returns: dict[str, list[float]] = {}
     for item in closed:
         reason = str(item.get("close_reason") or "未记录")
         exit_reasons[reason] = exit_reasons.get(reason, 0) + 1
+        pnl = float(item["pnl"])
+        detail = exit_reason_detail.setdefault(reason, {
+            "total": 0, "wins": 0, "losses": 0, "flat": 0,
+            "win_pnl": 0.0, "loss_pnl": 0.0, "net_pnl": 0.0, "avg_return": None,
+        })
+        detail["total"] += 1
+        detail["net_pnl"] = round(detail["net_pnl"] + pnl, 2)
+        if pnl > 0:
+            detail["wins"] += 1
+            detail["win_pnl"] = round(detail["win_pnl"] + pnl, 2)
+        elif pnl < 0:
+            detail["losses"] += 1
+            detail["loss_pnl"] = round(detail["loss_pnl"] + pnl, 2)
+        else:
+            detail["flat"] += 1
+        if item.get("return_rate") is not None:
+            reason_returns.setdefault(reason, []).append(float(item["return_rate"]))
+    for reason, rets in reason_returns.items():
+        exit_reason_detail[reason]["avg_return"] = sum(rets) / len(rets)
     total_days = int(trading_days or 0)
     total_pnl = round(sum(float(item["pnl"]) for item in closed), 2) if closed else 0.0
     best = max(closed, key=lambda item: float(item["pnl"])) if closed else None
@@ -521,6 +544,9 @@ def aggregate_trail(
         "worst": _round_digest(worst) if worst else None,
         "longest_wait": _longest_wait(rows),
         "exit_reasons": exit_reasons,
+        # 逐退出原因的盈亏分解（笔数 / 盈亏计数 / 盈亏金额 / 平均收益率）：
+        # 读时聚合，旧报告同样生效；``exit_reasons`` 保留纯计数向后兼容。
+        "exit_reason_detail": exit_reason_detail,
     }
 
 

@@ -18,6 +18,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
+import { groupExitReasonDetail, pnlToneClass } from '@/lib/exitReasons';
 import { defaultFeeConfig, feeBreakdownTitle, strategyToFeeConfig, stripFeeFields } from '../lib/feeConfig';
 import type { AccountState, BoardRules, Dataset, FeeConfig, FeishuConfig, FeishuConfigPatch, FeishuTestResponse, OrderPurpose, OrderSide, OrderType, Paginated, PaperBetaSummary, PaperMetrics, PaperRound, PaperStrategyMetrics, PaperSwitchesResponse, PositionQuote, RotationPoolItem, SchedulerStatus, StrategyConfig, TradingRulesResponse, TradingSession } from '../types';
 
@@ -2255,7 +2256,22 @@ export default function PaperPage() {
                 {/* 逆T净贡献：仅当已有逆T数据时展示，避免旧后端/未开逆T显示 0 干扰 */}
                 {((strategyMetrics.reverse_t_trade_count ?? 0) > 0 || (strategyMetrics.reverse_t_net_profit ?? 0) !== 0) && <span>逆 T 净贡献 <b className="font-mono text-foreground">{signedMoney(strategyMetrics.reverse_t_net_profit)}</b></span>}
                 <span>平均建仓 <b className="font-mono text-foreground">{strategyMetrics.installment_avg != null ? `${number(strategyMetrics.installment_avg, 1)} 笔` : '—'}</b></span>
-                <span>退出原因 <b className="font-mono text-foreground">{Object.entries(strategyMetrics.close_reason_distribution).map(([reason, count]) => `${reason}×${count}`).join(' / ') || '—'}</b></span>
+                {/* 退出原因：新后端带逐原因盈亏分解 → 按模板归并的族 chip（盈红/亏绿 + 净额）；
+                    旧后端只有纯计数 → 回退原 reason×count 文本。 */}
+                {strategyMetrics.close_reason_detail && Object.keys(strategyMetrics.close_reason_detail).length > 0 ? (
+                  <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                    <span>退出原因</span>
+                    {groupExitReasonDetail(strategyMetrics.close_reason_detail).map((family) => (
+                      <span key={family.key} className="whitespace-nowrap">
+                        {family.label} <b className="font-mono text-foreground">{integer(family.detail.total)}</b>
+                        <span className="font-mono">（盈<b className={cn('font-mono', 'text-destructive')}>{integer(family.detail.wins)}</b>/亏<b className={cn('font-mono', 'text-success')}>{integer(family.detail.losses)}</b>
+                          {' '}· <b className={cn('font-mono', pnlToneClass(family.detail.net_pnl))}>{signedMoney(family.detail.net_pnl)}</b>）</span>
+                      </span>
+                    ))}
+                  </span>
+                ) : (
+                  <span>退出原因 <b className="font-mono text-foreground">{Object.entries(strategyMetrics.close_reason_distribution).map(([reason, count]) => `${reason}×${count}`).join(' / ') || '—'}</b></span>
+                )}
               </div>
             )}
             <Table>

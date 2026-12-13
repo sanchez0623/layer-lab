@@ -649,6 +649,33 @@ def paper_strategy_metrics(
         close_reason_label(row.get("close_reason")) or str(row.get("close_reason"))
         for row in closed if row.get("close_reason")
     )
+    # 逐退出原因盈亏分解（与回测 aggregate_trail.exit_reason_detail 同结构同口径）：
+    # 笔数 / 盈亏计数 / 盈亏金额 / 平均单轮收益率，读时聚合、缺 pnl 的轮次跳过。
+    reason_detail: dict[str, dict[str, Any]] = {}
+    reason_returns: dict[str, list[float]] = {}
+    for row in closed:
+        if not row.get("close_reason"):
+            continue
+        label = close_reason_label(row.get("close_reason")) or str(row.get("close_reason"))
+        pnl = float(row.get("pnl") or 0.0)
+        detail = reason_detail.setdefault(label, {
+            "total": 0, "wins": 0, "losses": 0, "flat": 0,
+            "win_pnl": 0.0, "loss_pnl": 0.0, "net_pnl": 0.0, "avg_return": None,
+        })
+        detail["total"] += 1
+        detail["net_pnl"] = round(detail["net_pnl"] + pnl, 2)
+        if pnl > 0:
+            detail["wins"] += 1
+            detail["win_pnl"] = round(detail["win_pnl"] + pnl, 2)
+        elif pnl < 0:
+            detail["losses"] += 1
+            detail["loss_pnl"] = round(detail["loss_pnl"] + pnl, 2)
+        else:
+            detail["flat"] += 1
+        if row.get("round_return") is not None:
+            reason_returns.setdefault(label, []).append(float(row["round_return"]))
+    for label, rets in reason_returns.items():
+        reason_detail[label]["avg_return"] = sum(rets) / len(rets)
 
     trades = list(account.trades or [])
     beta_fills = [fill for fill in trades if fill.purpose == "BETA"]
@@ -688,6 +715,7 @@ def paper_strategy_metrics(
             key: histogram[key] for key in sorted(histogram, key=int)
         },
         "close_reason_distribution": dict(reasons),
+        "close_reason_detail": reason_detail,
     }
 
 

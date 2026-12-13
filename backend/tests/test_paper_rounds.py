@@ -45,7 +45,7 @@ STRATEGY_METRIC_KEYS = {
     "avg_round_return", "avg_holding_days", "t_net_profit", "t_trade_count",
     "beta_pnl", "beta_trade_count", "max_invested", "avg_max_invested",
     "installment_avg", "installment_max", "installment_histogram",
-    "close_reason_distribution",
+    "close_reason_distribution", "close_reason_detail",
     # 逆T（3.17.0）：单独归因的逆T完整笔数与净利（t_net_profit/t_trade_count 已含逆T）。
     "reverse_t_trade_count", "reverse_t_net_profit",
 }
@@ -526,6 +526,22 @@ def test_strategy_metrics_three_wins_two_losses():
         "VWAP 账户回撤（辅助清仓）": 1,
         "超期强平（20 日）": 2,
     }
+    # 逐原因盈亏分解：与分布同键，盈/亏计数、金额、平均单轮收益逐项闭合。
+    detail = metrics["close_reason_detail"]
+    assert set(detail) == {"止盈（价格轨/账户轨）", "VWAP 账户回撤（辅助清仓）", "超期强平（20 日）"}
+    tp = detail["止盈（价格轨/账户轨）"]
+    assert tp["total"] == 2 and tp["wins"] == 2 and tp["losses"] == 0 and tp["flat"] == 0
+    assert tp["win_pnl"] == pytest.approx(300.0) and tp["net_pnl"] == pytest.approx(300.0)
+    assert tp["avg_return"] == pytest.approx(0.15)
+    vw = detail["VWAP 账户回撤（辅助清仓）"]
+    assert vw["total"] == 1 and vw["wins"] == 1
+    assert vw["win_pnl"] == pytest.approx(300.0) and vw["avg_return"] == pytest.approx(0.30)
+    fx = detail["超期强平（20 日）"]
+    assert fx["total"] == 2 and fx["wins"] == 0 and fx["losses"] == 2
+    assert fx["loss_pnl"] == pytest.approx(-300.0) and fx["net_pnl"] == pytest.approx(-300.0)
+    assert fx["avg_return"] == pytest.approx(-0.15)
+    # 分解净额闭合：逐原因 net_pnl 之和 = 全部已结束轮 pnl 合计。
+    assert sum(float(v["net_pnl"]) for v in detail.values()) == pytest.approx(300.0)
     # 做 T / ETF 腿与账户流水同源。
     assert metrics["t_trade_count"] == 2
     assert metrics["t_net_profit"] == pytest.approx(50.0)
@@ -548,6 +564,7 @@ def test_strategy_metrics_empty_account_is_safe():
     assert metrics["installment_max"] == 0
     assert metrics["installment_histogram"] == {}
     assert metrics["close_reason_distribution"] == {}
+    assert metrics["close_reason_detail"] == {}
     assert metrics["max_invested"] == pytest.approx(0.0)
 
 

@@ -182,6 +182,38 @@ def test_aggregate_trail_summarises_rounds_and_waiting():
     assert summary["longest_wait"]["days"] == 3
     assert summary["longest_wait"]["start_date"] == "2025-01-02"
     assert summary["exit_reasons"] == {"整体止盈": 2, "轮动换票": 1}
+    detail = summary["exit_reason_detail"]
+    assert set(detail) == {"整体止盈", "轮动换票"}
+    tp = detail["整体止盈"]
+    assert tp["total"] == 2 and tp["wins"] == 2 and tp["losses"] == 0 and tp["flat"] == 0
+    assert tp["win_pnl"] == pytest.approx(300.0) and tp["loss_pnl"] == 0.0
+    assert tp["net_pnl"] == pytest.approx(300.0)
+    assert tp["avg_return"] == pytest.approx((0.10 + 0.20) / 2)
+    lt = detail["轮动换票"]
+    assert lt["total"] == 1 and lt["wins"] == 0 and lt["losses"] == 1
+    assert lt["win_pnl"] == 0.0 and lt["loss_pnl"] == pytest.approx(-50.0)
+    assert lt["net_pnl"] == pytest.approx(-50.0)
+    assert lt["avg_return"] == pytest.approx(-0.05)
+    # 分解净额闭合：逐原因 net_pnl 之和 = 全部已结束轮总盈亏。
+    assert sum(float(v["net_pnl"]) for v in detail.values()) == pytest.approx(summary["total_pnl"])
+
+
+def test_aggregate_trail_exit_reason_detail_flat_round():
+    """pnl 恰为 0 的轮次计入 flat，不进盈/亏计数，也不污染盈亏金额。"""
+    items = [
+        {"kind": "ROUND", "status": "CLOSED", "round": "R001", "symbol": "sz.300001", "name": "A",
+         "pnl": 0.0, "return_rate": 0.0, "holding_days": 2, "entry_delay_days": 0,
+         "close_reason": "最大持仓30日强平"},
+        {"kind": "ROUND", "status": "CLOSED", "round": "R002", "symbol": "sz.300002", "name": "B",
+         "pnl": 80.0, "return_rate": 0.08, "holding_days": 4, "entry_delay_days": 0,
+         "close_reason": "最大持仓30日强平"},
+    ]
+    detail = aggregate_trail(items, trading_days=10)["exit_reason_detail"]
+    assert detail["最大持仓30日强平"]["total"] == 2
+    assert detail["最大持仓30日强平"]["flat"] == 1
+    assert detail["最大持仓30日强平"]["wins"] == 1 and detail["最大持仓30日强平"]["losses"] == 0
+    assert detail["最大持仓30日强平"]["net_pnl"] == pytest.approx(80.0)
+    assert detail["最大持仓30日强平"]["avg_return"] == pytest.approx(0.04)
 
 
 def test_aggregate_trail_on_empty_items():
@@ -191,6 +223,7 @@ def test_aggregate_trail_on_empty_items():
     assert summary["avg_return"] is None
     assert summary["longest_wait"] is None
     assert summary["best"] is None and summary["worst"] is None
+    assert summary["exit_reason_detail"] == {}
 
 
 # ------------------------------------------------------------------ BETA ----

@@ -555,6 +555,18 @@ export interface RotationRoundDigest {
   close_reason: string | null;
 }
 
+/** 单个退出原因的盈亏分解（rotation-trail summary / 模拟盘 strategy_metrics 读时聚合）。 */
+export interface ExitReasonBreakdown {
+  total: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  win_pnl: number;
+  loss_pnl: number;
+  net_pnl: number;
+  avg_return: number | null;
+}
+
 /** 换票轨迹汇总（GET /backtests/{id}/rotation-trail 的 summary）。 */
 export interface RotationTrailSummary {
   screens: number;
@@ -594,6 +606,8 @@ export interface RotationTrailSummary {
     bottleneck: string | null;
   } | null;
   exit_reasons: Record<string, number>;
+  /** 逐退出原因盈亏分解；旧后端不返回时为 undefined（回退纯计数展示）。 */
+  exit_reason_detail?: Record<string, ExitReasonBreakdown>;
 }
 
 /** 换票轨迹分页响应：统一分页信封 + 汇总块。 */
@@ -1225,6 +1239,8 @@ export interface PaperStrategyMetrics {
   installment_max: number;
   installment_histogram: Record<string, number>;
   close_reason_distribution: Record<string, number>;
+  /** 逐退出原因盈亏分解（与回测 exit_reason_detail 同结构）；旧后端不返回时为 undefined。 */
+  close_reason_detail?: Record<string, ExitReasonBreakdown>;
 }
 
 export interface PaperStrategyMetricsResponse {
