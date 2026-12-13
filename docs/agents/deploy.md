@@ -42,13 +42,37 @@
 前提：本机 `C:\Users\zsq23\.workbench\config.json` 已配好阿里云 AK（`ecs_run.py` 依赖）。
 
 > **⚠️ 不要再用 OSS 中转（`deploy/oss_upload.py`）**：阿里云 OSS 账号已被禁用，
-> 上传一律返回 `403 UserDisable`（2026-11-14 实测确认）。**改走 `ecs_run.py upload` 直传服务器**，
-> 跳过下面的第 2 步，把 tar 直接传到 `/root/layer-lab.tar.gz`（脚本自带 sha256 校验）。
+> 上传一律返回 `403 UserDisable`（2026-11-14 实测确认）。
+>
+> **⚠️ 大包（>50MB）不要走 `ecs_run.py upload`**（2026-12-13 实测：82MB 跑了
+> 22 分钟都没传完）——它是云助手 base64 分块 + 每块一次 run 调用，大包等于
+> 几小时起步。**部署 tar 包一律走下节「临时公钥 + scp 直传」**；
+> `ecs_run.py upload` 只适合零散小文件（单脚本 / 单配置 / 数据文件 ≤50MB）。
 
 1. 本地验证通过后打包：`python deploy/pack_deploy.py`（产出 `layer-lab-deploy.tar.gz`）
-2. **（弃用）~~OSS 中转上传~~** → 改用直传：`python deploy/ecs_run.py upload layer-lab-deploy.tar.gz /root/layer-lab.tar.gz`
+2. 上传：
+   - **部署 tar 包（通常 >50MB）→ 走下节 scp 直传，不要用本条**
+   - 零散小文件：`python deploy/ecs_run.py upload <本地> <远端>`
 3. ECS 下载解包：`python deploy/ecs_run.py run "mkdir -p /root/layer-lab && tar -xzf /root/layer-lab.tar.gz -C /root/layer-lab"`
 4. 一键部署（幂等，重建镜像 + 重启容器）：`python deploy/ecs_run.py run "cd /root/layer-lab && bash deploy/deploy_aliyun.sh"`
+
+> 注意：第 4 步会**重建容器**，之前 `docker cp` 进容器的临时文件会丢，别依赖容器内残留文件。
+
+### 大包直传标准流程：临时公钥 + scp（2026-12-13 沉淀）
+
+> 需要：本机 ssh/scp（Git Bash 自带）；`ecs_run.py` 依赖 httpx，系统 python 没有，
+> 用 `backend/.venv/Scripts/python.exe` 跑。全程 ~2 分钟（82MB 实测）。
+
+1. 生成临时密钥（放 `.tmp/`，勿入库）：
+   `ssh-keygen -t ed25519 -N "" -f .tmp/deploy_key -C layerlab-deploy-<日期>`
+2. 云助手写公钥（`<公钥内容>` 用反引号/变量代入，不手抄）：
+   `backend/.venv/Scripts/python.exe deploy/ecs_run.py run "mkdir -p /root/.ssh && echo <公钥内容> >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"`
+3. 本地记 sha256：`sha256sum layer-lab-deploy.tar.gz`，然后直传：
+   `scp -i .tmp/deploy_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null layer-lab-deploy.tar.gz root@47.119.50.139:/root/layer-lab.tar.gz`
+4. 远端校验一致：`ecs_run.py run "sha256sum /root/layer-lab.tar.gz"`
+5. 解包 + 一键部署（见上面第 3、4 步）
+6. **传完立即删公钥**：`ecs_run.py run "sed -i /<key注释>/d /root/.ssh/authorized_keys && wc -l /root/.ssh/authorized_keys"`（应回到原有行数）
+7. 部署后版本验证：`ecs_run.py run "docker exec layer-lab grep -r __version__ /app/backend/app/__init__.py"`（容器代码路径是 `/app/backend`，`docker exec -w /app/backend` 才能 `import app`）
 
 > 注意：第 4 步会**重建容器**，之前 `docker cp` 进容器的临时文件会丢，别依赖容器内残留文件。
 
