@@ -845,6 +845,16 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
         ],
         _SWITCH_GROUP_ADD: [
             _switch(
+                "installment_pattern", "16 笔加仓模式", bool(config.installment_pattern),
+                {
+                    "tier_increasing": "先松后紧 · 少到多",
+                    "tier_decreasing": "先松后紧 · 多到少",
+                    "tier_flat": "先松后紧 · 平均",
+                    "uniform": "全档统一（旧版）",
+                }.get(config.installment_pattern, "旧配置（按金额序列判定）"),
+                _SWITCH_GROUP_ADD,
+            ),
+            _switch(
                 "add_tier_strict", "加仓逐档加严", bool(config.add_tier_strict),
                 "逐档加严" if config.add_tier_strict else "全档统一",
                 _SWITCH_GROUP_ADD,

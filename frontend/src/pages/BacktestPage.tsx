@@ -18,6 +18,7 @@ import PaginationBar from '../components/PaginationBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
+import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import BatchResultsPanel from '../components/BatchResultsPanel';
 import ManualSymbolCard, { RANDOM_BOARD_OPTIONS } from '../components/ManualSymbolCard';
 import { profileReasonText, useSymbolProfile } from '../components/ManualSymbolField';
@@ -82,6 +83,8 @@ const fallbackConfig: StrategyConfig = {
   stop_loss_atr_cap: 0.25,
   // 加仓按档位先松后紧：A3 浮亏信号逐档加严（档1 最松 → 档4 最严，缩量收紧）。
   add_tier_strict: true,
+  // 16 笔加仓模式（v3.19）：必须登记在 fallbackConfig，否则「带入回测」时被 mergeKnown 丢弃。
+  installment_pattern: 'tier_increasing',
   // 深跌幅当日做T：日内跌幅 ≥ 该值绕过底仓笔数门槛（大于 0 即可，不强制 ≥10%；0 = 关闭）。
   t_deep_drop_pct: 0.10,
   // 做T准入四阈值：最小振幅 / 换手率区间 / 最小期望净利（振幅扣掉一次往返成本后）。
@@ -2070,16 +2073,20 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 {/* 加仓分组 */}
                 <div className="rounded-xl border bg-muted/25 p-3">
                   <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">加仓</strong>
-                  <SwitchRow label="加仓按档位先松后紧" description={`A3 浮亏信号逐档加严：档1（10万）最松（浮亏+缩量），档4（40万）最严（缩量 < ${number(config.oversold_volume_ratio ?? 0.8, 2)}×5日均量）；浮盈右侧回撤不变。关闭 = 全档统一为完整 A3（含此前破新低前置）`} checked={config.add_tier_strict ?? true} onCheckedChange={(checked) => updateConfig('add_tier_strict', checked)} />
-                  {/* 16 笔金额的规模口径：equity 模式按账户权益等比缩放，避免账户增长后相对仓位被稀释 */}
+                  {/* v3.19：金额曲线与 A3 严格度合并为四选一（替代旧开关） */}
+                  <InstallmentPatternPicker
+                    value={effectivePattern(config)}
+                    onChange={(value) => updateConfig('installment_pattern', value)}
+                  />
+                  {/* 16 笔金额的规模口径：对所有模式继承生效（equity 按权益等比缩放） */}
                   <FormGrid className="mt-2">
-                    <Field label="16 笔金额口径" hint="fixed=绝对金额（默认，向后兼容）；equity=按「当前权益/初始本金」等比缩放（不含已提现），账户增长时同步放大仓位、回撤时同步缩小（研究报告：敞口与 TWR 年化双升，代价 maxDD 放大）" error={configIssues.installment_scale_mode}>
+                    <Field label="16 笔金额口径" hint="对所有加仓模式继承生效。fixed=绝对金额（默认，向后兼容）；equity=按「当前权益/初始本金」等比缩放（不含已提现），账户增长时同步放大仓位、回撤时同步缩小（研究报告：敞口与 TWR 年化双升，代价 maxDD 放大）" error={configIssues.installment_scale_mode}>
                       <SelectField value={config.installment_scale_mode ?? 'fixed'} onValueChange={(value) => updateConfig('installment_scale_mode', value as StrategyConfig['installment_scale_mode'])} options={[
                         { value: 'fixed', label: 'fixed · 绝对金额（默认）' },
                         { value: 'equity', label: 'equity · 按权益等比缩放' },
                       ]} />
                     </Field>
-                    <Field label="缩放下限（倍）" hint="equity 模式下的放大倍数下限：权益跌到初始本金一半以下也至少按半仓规模下注，防止尘粒单（0~1 小数）" error={configIssues.installment_scale_floor}>
+                    <Field label="缩放下限（倍）" hint="对所有加仓模式继承生效。equity 模式下的放大倍数下限：权益跌到初始本金一半以下也至少按半仓规模下注，防止尘粒单（0~1 小数）" error={configIssues.installment_scale_floor}>
                       <NumberInput unit="×" min={0.1} max={1} step={0.1} value={config.installment_scale_floor ?? 0.5} onChange={(value) => updateConfig('installment_scale_floor', Number(value))} />
                     </Field>
                   </FormGrid>

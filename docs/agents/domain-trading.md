@@ -61,7 +61,14 @@
 
 ## 加仓
 
-- **加仓按档位「先松后紧」（`add_tier_strict`，默认开）**
+- **16 笔加仓模式（`installment_pattern`，v3.19）**
+  - 四选一替代旧开关，金额曲线 + A3 严格度一次设定：`tier_increasing`=少到多（10/20/30/40 万各 4 笔，现行默认）/ `tier_decreasing`=多到少（40/30/20/10 万各 4 笔）/ `tier_flat`=平均（25 万×16）/ `uniform`=全档统一旧 A3（含破新低前置，金额沿用少到多）。总投入均 400 万。
+  - **真相源与派生**：`installment_pattern`（`strategy.py` 预设表 `installment_pattern_presets()`）显式指定时，在 `StrategyConfig.__post_init__` 覆盖 `installment_amounts` + `add_tier_strict`；`None`（老账户/旧报告/旧预设）保持原字段不动，零行为变化。前端 `effectivePattern()` 从老 config 推断展示模式，点选即迁移。
+  - **缩放继承**：所有模式共用同一套 `installment_scale_mode`（fixed/equity）+ `installment_scale_floor` 口径，走 `_installment_amount()` 单一真相源（首仓/加仓/尾盘首笔/做T 四处）。
+  - **轮次定格（架构原则 3）**：`STRATEGY_STATE_FIELDS::round_installment_snapshot`（json）在首仓成交时快照 `installment_pattern`/金额序列/严格度/规模口径，轮次内切模式**不影响在途交易**（`_installment_amount` 与 `_add_signal` 均优先读快照），下一轮首仓重新取当前 config；`reset_round` 清零；老账户无快照自动回落 config，不崩、不回填。
+  - 可视化：回测页「加仓」分组四卡选择器（替代 SwitchRow）、模拟盘「16 笔加仓模式」面板点选即保存；`AccountConfigRequest.installment_pattern` 白名单 + 正则约束；`paper_analytics` 开关面板展示模式中文名。单测 `test_installment_pattern.py`（15 项：派生/覆盖/旧配置/非法值/缩放继承/轮次定格/API 接线）。
+
+- **加仓按档位「先松后紧」（`add_tier_strict`，默认开；新配置由 `installment_pattern` 派生）**
   - A3 浮亏加仓信号按 `sequence_index // 4` 分 4 档逐级叠加条件：档1 最松（浮亏+缩量<5日均量）→ 档2 +收盘站回前3日低点 → 档3 +此前破过新低（`a3_require_new_low`，**默认 `true` = 要求**，让档3 真正区别于档2；设 `false` 时不要求，此时 `new_low_ok` 恒真、**档3 与档2 条件相同**）→ 档4 最严（缩量须 < 5日均量×`oversold_volume_ratio`，默认 **0.80**；原 0.50，2026-11-27 放宽）。
   - 浮盈右侧回撤 5% 加仓不受档位影响，但有专属节流：单轮最多 `right_drawdown_max_adds`（默认 3）次、两次回撤加仓至少隔 `right_drawdown_gap_days`（默认 2 = 相邻交易日不能连加）个交易日；从本轮成交记录推导（`_right_drawdown_blocked`），A3 浮亏加仓不受这两条闸。关闭（`add_tier_strict=false`）= 全档统一原始 A3（含「必须破过新低」前置，向后兼容）。
   - **执行口径**：有 5 分钟数据时，T 日 14:30–14:50 用当日合成日线判定，下一根 5 分钟 K 开盘执行（同日 14:35 起，**不是次日开盘**）；无盘中数据时走 `on_daily`，按日线收盘信号次日开盘执行。

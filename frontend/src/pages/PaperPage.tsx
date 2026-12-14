@@ -9,6 +9,8 @@ import { cleanSymbolInput, dateTime, displaySymbol, integer, lower, money, numbe
 import FeeConfigPanel from '../components/FeeConfigPanel';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PaginationBar } from '../components/PaginationBar';
+import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
+import type { InstallmentPattern } from '../components/InstallmentPatternPicker';
 import { Badge, EmptyState, ErrorBanner, Field, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -647,18 +649,18 @@ export default function PaperPage() {
   const etfStop = account?.config?.etf_hard_stop_pct ?? 0.06;
   const etfDev = account?.config?.etf_entry_max_deviation ?? 0;
   const etfCooldown = account?.config?.etf_reentry_cooldown_days ?? 0;
-  // 加仓按档位「先松后紧」：A3 浮亏信号严格度随 16 笔序列档位逐级叠加（档4 最严，缩量收紧）。
+  // 16 笔加仓模式（v3.19）：金额曲线 + A3 严格度一次设定，替代旧开关。
   const [savingTier, setSavingTier] = useState(false);
-  const tierStrict = account?.config?.add_tier_strict ?? true;
-  const toggleTierStrict = async (checked: boolean) => {
-    if (!account) return;
+  const pattern = effectivePattern(account?.config ?? {});
+  const savePattern = async (nextPattern: InstallmentPattern) => {
+    if (!account || nextPattern === pattern) return;
     setSavingTier(true); setError('');
     try {
-      const next = await api.updateAccountConfig(account.id, { add_tier_strict: checked });
+      const next = await api.updateAccountConfig(account.id, { installment_pattern: nextPattern });
       setAccount(next);
-      toast.success(checked ? '加仓档位分级已开启：A3 由松到紧逐档加严。' : '加仓档位分级已关闭：全档统一为完整 A3（含此前破新低前置）。');
+      toast.success('16 笔加仓模式已更新：本轮保持不变，下一轮建仓起生效。');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '加仓档位分级更新失败。');
+      setError(cause instanceof Error ? cause.message : '加仓模式更新失败。');
     } finally {
       setSavingTier(false);
     }
@@ -1928,14 +1930,15 @@ export default function PaperPage() {
           )}
 
           {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="加仓按档位 · 先松后紧" description="A3 浮亏加仓信号随 16 笔序列档位逐级加严：早期小仓易加让资金打满，后段高门槛封顶暴露。浮盈右侧回撤 5% 的加仓在所有档位保持不变；关闭则全档统一为完整 A3（含此前破新低前置）。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{tierStrict ? '逐档加严' : '全档统一'}</span><Switch checked={tierStrict} onCheckedChange={(checked) => void toggleTierStrict(checked)} disabled={savingTier} /></div>}>
-              <div className="grid gap-1.5 text-[11px] sm:grid-cols-2">
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1 · 10万</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档2 · 20万</strong> · + 收盘站回前3日低点</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3 · 30万</strong> · + 此前破过新低（默认要求，使档3 区别于档2；关闭 a3_require_new_low 时不要求，此时与档2 相同）</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档4 · 40万</strong> · 最严：+ 缩量 &lt; 5日均量 × {number(account.config.oversold_volume_ratio ?? 0.8, 2)}</div>
+            <Panel className="mb-3" collapsible title="16 笔加仓模式" description="金额曲线与 A3 严格度一次设定：少到多 / 多到少 / 平均 / 全档统一。切换后本轮保持不变，下一轮建仓起生效。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{pattern === 'uniform' ? '全档统一' : pattern === 'tier_decreasing' ? '多到少' : pattern === 'tier_flat' ? '平均' : '少到多'}{savingTier ? ' · 保存中' : ''}</span>{savingTier ? <Loader2 className="animate-spin h-3.5 w-3.5" /> : null}</div>}>
+              <InstallmentPatternPicker value={pattern} onChange={(value) => void savePattern(value)} disabled={savingTier} />
+              <div className="mt-2 grid gap-1.5 text-[10px] leading-4 text-muted-foreground sm:grid-cols-2">
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档2</strong> · + 收盘站回前3日低点</div>
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3</strong> · + 此前破过新低（关闭 a3_require_new_low 时与档2 相同）</div>
+                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档4</strong> · 最严：+ 缩量 &lt; 5日均量 × {number(account.config.oversold_volume_ratio ?? 0.8, 2)}</div>
               </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">开关保存后下一根 K 线起生效；仅影响浮亏 A3 分支。对应配置字段 add_tier_strict（回测页同步可调，可先回测验证）。</p>
+              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">{account.config.installment_pattern ? '下一轮建仓起生效（本轮已定格，架构原则 3）。对应配置字段 installment_pattern，回测页同步可调，可先回测验证。' : '当前为老配置（未显式设置模式），按金额序列与严格度自动识别；点选任一模式即迁移。'}</p>
               <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
                 <Field label="16 笔金额口径" hint="fixed=绝对金额（默认，向后兼容）；equity=按权益等比缩放" className="w-52">
                   <SelectField value={scaleModeInput || scaleMode} onValueChange={setScaleModeInput} disabled={savingScale} options={[
