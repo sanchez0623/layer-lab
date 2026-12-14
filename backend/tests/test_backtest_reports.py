@@ -64,11 +64,12 @@ def test_list_backtests_paginated_envelope(api):
     # 列表只下发轻量摘要（收益两列为物化列、耗时按页聚合），不解析 / 传输大 payload。
     assert set(body["items"][0]) == {
         "id", "name", "status", "created_at",
-        "annualized_return", "total_return", "perf_total_ms",
+        "annualized_return", "total_return", "rolling_3y_return", "perf_total_ms",
     }
-    # 最小报告没有 metrics / 耗时埋点：三列均为 null，前端显示「—」。
+    # 最小报告没有 metrics / 耗时埋点 / 净值曲线：四列均为 null，前端显示「—」。
     assert body["items"][0]["annualized_return"] is None
     assert body["items"][0]["total_return"] is None
+    assert body["items"][0]["rolling_3y_return"] is None
     assert body["items"][0]["perf_total_ms"] is None
 
 

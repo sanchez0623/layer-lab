@@ -499,6 +499,57 @@ def cashflow_adjusted_curve(
     return [{**item, "equity": adj} for item, adj in zip(equity_curve, adjusted_equities)]
 
 
+def rolling_3y_returns(
+    equity_curve: list[dict[str, Any]],
+    withdrawals: list[dict[str, Any]] | None = None,
+    years: int = 3,
+) -> list[dict[str, Any]]:
+    """滚动 N 年收益率序列（默认 3 年，TWR 口径），纯函数、可离线派生。
+
+    口径（与 ``cashflow_adjusted_series`` 同一套 TWR，铁律 1 单一真相源）：
+    - 权益用 ``cashflow_adjusted_series`` 重建的调整后净值（提现加回，抹平负台阶），
+      不能用原始 ``equity``——提现会把滚动收益系统性压低（实测有报告差近 20pct）；
+    - 每个交易日 t 的滚动收益 = nav(t) / nav(t−N 年最近交易日) − 1；起点按**自然年**
+      回溯（``date.replace(year=year-N)``，02-29 回退 02-28），取不晚于目标日的最后一个
+      交易日（bisect 右插），不是固定 252×N 个交易日——自然年口径与年化收益一致；
+    - 起点早于曲线首日（窗口不足 N 年）的交易日不产出点；起点净值 ≤0 也跳过（防除零）；
+    - 返回按日期升序，每点 ``{date, start_date, return_rate}``：``date`` 为窗口结束日，
+      ``start_date`` 为实际起点交易日，``return_rate`` 为小数（如 0.45 = +45%）。
+
+    空曲线 / 全窗口不足 N 年时返回空列表，不抛错。回测与列表摘要共用本函数，
+    避免两处各算一遍口径漂移。
+    """
+    if not equity_curve or years <= 0:
+        return []
+    # 按日期升序，防御上游乱序；归一化到 YYYY-MM-DD（ISO datetime 兼容）。
+    points = sorted(equity_curve, key=lambda p: str(p.get("date") or "")[:10])
+    dates = [str(p.get("date") or "")[:10] for p in points]
+    adjusted, _ = cashflow_adjusted_series(points, withdrawals)
+    result: list[dict[str, Any]] = []
+    for i, end_day in enumerate(dates):
+        try:
+            end_date = datetime.strptime(end_day, "%Y-%m-%d").date()
+        except ValueError:
+            continue  # 非法日期（空串 / 非 ISO）：跳过
+        target_year = end_date.year - years
+        try:
+            target = end_date.replace(year=target_year)
+        except ValueError:
+            # 02-29 回退到目标非闰年的 02-28，而非丢弃整个窗口。
+            target = end_date.replace(year=target_year, day=28)
+        target_iso = target.isoformat()
+        # 取不晚于目标日的最后一个交易日作为起点。
+        j = bisect_right(dates, target_iso) - 1
+        if j < 0 or j >= i or adjusted[j] <= 0:
+            continue
+        result.append({
+            "date": end_day,
+            "start_date": dates[j],
+            "return_rate": adjusted[i] / adjusted[j] - 1,
+        })
+    return result
+
+
 def cashflow_adjusted_metrics(
     equity_curve: list[dict[str, Any]], initial_cash: float,
     withdrawals: list[dict[str, Any]] | None = None,

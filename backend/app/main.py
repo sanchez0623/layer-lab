@@ -20,7 +20,7 @@ from . import auth
 from .backtest import (
     FunnelRotationBacktest, L1MetricsCacheSlot, ScreenCache,
     apply_repo_income, cashflow_adjusted_series,
-    decompose_round_pnl, monthly_breakdown,
+    decompose_round_pnl, monthly_breakdown, rolling_3y_returns,
     performance_metrics, repo_rate_for_date, run_funnel_backtest,
 )
 from .backtest_jobs import BacktestBusyError, BacktestJobManager, Execution, multi_states
@@ -1041,7 +1041,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.19.3",
+        version="3.19.4",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2990,6 +2990,30 @@ def create_app() -> FastAPI:
                 )
             )
         )
+
+    @application.get("/api/backtests/{backtest_id}/rolling-3y")
+    def backtest_rolling_3y(
+        backtest_id: str,
+        years: int = Query(3, ge=1, le=20, description="滚动窗口年数，默认 3 年"),
+    ):
+        """滚动 N 年收益率序列（默认 3 年，TWR 口径）：点开报告查看详情时按此展示。
+
+        从报告已持久化的 equity_curve + withdrawals 离线派生，不重跑回测；与列表
+        「当前滚动3年」列共用 ``rolling_3y_returns``（单一真相源，口径一致）。
+        TWR 口径把提现加回，避免提现日负台阶压低滚动收益。窗口按自然年回溯到最近交易日。
+        """
+        report = storage.get_backtest(backtest_id)
+        if report is None:
+            raise HTTPException(status_code=404, detail="回测不存在")
+        equity_curve = report.get("equity_curve") or []
+        withdrawals = report.get("withdrawals") if isinstance(report.get("withdrawals"), list) else None
+        items = rolling_3y_returns(equity_curve, withdrawals, years=years)
+        return {
+            "years": years,
+            "caliber": "TWR",
+            "items": items,
+            "current_return": items[-1]["return_rate"] if items else None,
+        }
 
     @application.get("/api/backtests/{backtest_id}/perf-logs")
     def backtest_perf_logs(backtest_id: str):

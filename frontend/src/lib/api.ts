@@ -37,6 +37,7 @@ import type {
   PaperSwitchesResponse,
   PerfLogsResponse,
   PrepareResponse,
+  Rolling3yResponse,
   RefreshStatus,
   Report,
   RepoDaily,
@@ -284,6 +285,9 @@ export const api = {
       page_size: params.pageSize === undefined ? undefined : String(params.pageSize),
     })}`),
   backtest: (id: string) => request<Report>(`/backtests/${encodeURIComponent(id)}`),
+  // 滚动 N 年收益率序列（默认 3 年，TWR 口径）：详情面板按此展示每个窗口，离线派生不重跑回测。
+  backtestRolling3y: (id: string, years = 3) =>
+    request<Rolling3yResponse>(`/backtests/${encodeURIComponent(id)}/rolling-3y${query({ years: String(years) })}`),
   // 删除报告并级联清理同 ID 的后台任务 / 检查点；运行中任务后端返回 409。
   deleteBacktest: (id: string) =>
     request<{ deleted: boolean; id: string }>(`/backtests/${encodeURIComponent(id)}`, { method: 'DELETE' }),
