@@ -2725,7 +2725,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 })()}
                 </div>
 
-                <Panel className="mb-3" title="滚动 3 年收益率" description="每个交易日回溯 3 个自然年到最近交易日，TWR 口径（加回提现）· 点列表「当前滚动3年」即本表末行" action={<TrendingDown className="size-4" />}>
+                <Panel className="mb-3" title="滚动 3 年收益率" description="每个交易日回溯 3 个自然年到最近交易日，TWR 口径（加回提现）· 列表「当前滚动3年」即曲线终点" action={<TrendingDown className="size-4" />}>
                   {rolling3yLoading ? (
                     <Loading label="正在计算滚动 3 年序列" />
                   ) : rolling3y == null || rolling3y.items.length === 0 ? (
@@ -2754,23 +2754,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           </ComposedChart>
                         </ResponsiveContainer>
                       </div>
-                      <div className="mt-2 max-h-[220px] overflow-auto rounded-lg border">
-                        <Table>
-                          <TableHeader><TableRow>
-                            <TableHead>窗口结束日</TableHead><TableHead>起点交易日</TableHead><TableHead className="text-right">滚动 3 年收益（TWR）</TableHead>
-                          </TableRow></TableHeader>
-                          <TableBody>
-                            {rolling3y.items.map((point) => (
-                              <TableRow key={point.date}>
-                                <TableCell className="text-[12px]">{point.date}</TableCell>
-                                <TableCell className="text-[12px] text-muted-foreground">{point.start_date}</TableCell>
-                                <TableCell className={cn('text-right font-mono text-[12px]', point.return_rate >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(point.return_rate)}</TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      </div>
-                      <div className="mt-2 text-[10px] text-muted-foreground">起点按自然年回溯、取不晚于目标日的最后一个交易日；提现视为外部现金流加回（TWR），与列表列同源。</div>
+                      <div className="mt-2 text-[10px] text-muted-foreground">起点按自然年回溯、取不晚于目标日的最后一个交易日；提现视为外部现金流加回（TWR），与列表列同源。鼠标悬停曲线可看每个窗口的起止日与收益。</div>
                     </>
                   )}
                 </Panel>
