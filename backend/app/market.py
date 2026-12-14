@@ -12,6 +12,7 @@ import requests
 
 from .data import dataset_from_bars, write_bars_csv
 from .domain import Bar, Dataset, daily_close_timestamp, money, price
+from .trading_rules import is_etf_code
 
 if TYPE_CHECKING:  # 避免与 quan_data -> universe -> market 的导入环
     from .quan_data import QuanStore
@@ -147,6 +148,23 @@ def _float(value: Any, default: float = 0.0) -> float:
     return result if result == result else default
 
 
+def _tencent_volume_to_shares(symbol: str, raw_volume: Any) -> float:
+    """腾讯 volume 归一到「股」：ETF 原始量是手（×100），个股原始量已经是股。
+
+    2026-12-14 实测：
+    - 688220 快照 fields[36]=13,114,950；换手率/成交额反推均为股，再 ×100 会荒谬。
+    - 159915 快照 fields[36]=32,887,245；77.23 亿额 / (raw×100)=2.348 元，与 2.34 吻合，
+      原始量是手，必须 ×100。
+
+    统一到股后，quan parquet / 回测 / broker 容量口径一致，broker 不再按 purpose 猜单位。
+    """
+    # 同时兼容 sz.159915 / sz159915 / 159915 三种传入格式。
+    code_match = re.search(r"(\d{6})$", str(symbol or "").strip().lower())
+    code = code_match.group(1) if code_match else ""
+    factor = 100.0 if is_etf_code(code) else 1.0
+    return _float(raw_volume) * factor
+
+
 def _parse_tencent_batch(text: str) -> dict[str, dict[str, Any]]:
     """解析腾讯批量快照文本（GBK 已解码）→ {标准代码: quote}。无效代码跳过。"""
     result: dict[str, dict[str, Any]] = {}
@@ -159,12 +177,12 @@ def _parse_tencent_batch(text: str) -> dict[str, dict[str, Any]]:
         if close <= 0:
             continue
         prev_close = _float(fields[4], close)
-        # 腾讯 volume 单位=手（1 手=100 股），×100 转成股，与 quan parquet / 撮合口径统一。
-        volume = _float(fields[36]) * 100
+        standard = f"{exchange}.{code}"
+        # 腾讯 volume 单位按标的类型分流：ETF 是手，个股是股；统一输出股。
+        volume = _tencent_volume_to_shares(standard, fields[36])
         amount = _float(fields[37]) * 10000.0
         if amount <= 0 and volume > 0:
             amount = close * volume
-        standard = f"{exchange}.{code}"
         try:
             symbol = normalize_symbol(standard)
         except ValueError:
@@ -244,8 +262,8 @@ class MarketDataService:
         open_ = _float(fields[5], close)
         high = _float(fields[33], close)
         low = _float(fields[34], close)
-        # 腾讯 volume 单位=手（1 手=100 股），×100 转成股，与 quan parquet / 撮合容量口径统一。
-        volume = _float(fields[36]) * 100
+        # 腾讯 volume 单位按标的类型分流：ETF 是手，个股是股；统一输出股。
+        volume = _tencent_volume_to_shares(symbol.standard, fields[36])
         amount = _float(fields[37]) * 10000.0
         turnover = _float(fields[38]) / 100.0 if fields[38] else None
         bid = _float(fields[9]) if len(fields) > 9 and fields[9] else None
@@ -557,9 +575,12 @@ class MarketDataService:
             open_ = _float(row[1]) if len(row) > 1 else close
             high = _float(row[3]) if len(row) > 3 else close
             low = _float(row[4]) if len(row) > 4 else close
-            # 腾讯 volume 单位=手（1 手=100 股），×100 转成股；amount 回退 close*volume
-            # 也随之修正（旧值因「手」偏小 100 倍）。
-            volume = _float(row[5]) * 100 if len(row) > 5 else 0.0
+            # 腾讯 volume 单位按标的类型分流：ETF 是手，个股/指数原始量已是股；
+            # amount 回退 close*volume 使用归一后的股量。
+            volume = (
+                _tencent_volume_to_shares(tencent_symbol, row[5])
+                if len(row) > 5 else 0.0
+            )
             amount = _float(row[6]) if len(row) > 6 else 0.0
             if min(open_, high, low, close) <= 0:
                 previous_close = close
@@ -619,9 +640,8 @@ class MarketDataService:
             close = _float(row[2])
             high = _float(row[3])
             low = _float(row[4])
-            # 腾讯 volume 单位=手（1 手=100 股），×100 转成股；amount=close*volume 用换算后
-            # 的股量，修正旧实现因「手」偏小 100 倍的问题。
-            volume = _float(row[5]) * 100
+            # 腾讯 volume 单位按标的类型分流：ETF 是手，个股是股；amount 用归一后股量。
+            volume = _tencent_volume_to_shares(symbol.standard, row[5])
             if min(open_, high, low, close) <= 0:
                 continue
             amount = close * volume

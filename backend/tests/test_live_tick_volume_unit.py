@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""live-tick 集成回归：腾讯 m5 量（手）经入口 ×100 转股后，PERMANENT 委托单笔成交。
+"""live-tick 集成回归：腾讯 m5 个股 volume 已是股，入口不再 ×100。
 
-bug 复现（修复前）：腾讯 5 分钟 bar volume 单位是「手」（单根 1,296 手），market.py 未 ×100
-就交给撮合，broker 把「手」当「股」乘参与度 0.2 → 容量只有 200 股 → 一笔 600 股 PERMANENT
-买入被拆成 3 笔（200×3，逐笔已在真实账户 64f692bb 复现）。
+历史背景：
+- 早期实现把个股/ETF volume 都当「手」，入口 ×100；后来 broker 删除按 purpose 猜单位，
+  统一要求入口输出「股」。
+- 2026-12-14 实测修正：个股腾讯 volume 本来就是股，不能 ×100；ETF 才是手。
 
-修复后：``fetch_tencent_intraday`` 在入口把 volume ×100（1,296 手 → 129,600 股），同一笔
-600 股委托在第一根可成交 bar **单笔全成**。本测试在 HTTP 层 mock 腾讯响应，走真实的
-``fetch_quote`` / ``fetch_tencent_intraday`` 解析（含 ×100），再经 live-tick 推进账户。
+本测试用个股 301205：单根 m5 原始 volume 就是 129,600 股（不是 1,296 手），
+入口保持原值后 broker 按股计算容量（20% = 25,920 股），一笔 600 股 PERMANENT
+委托在单根 bar 全部成交，不拆单。
 """
 
 from datetime import datetime, timedelta
@@ -22,22 +23,22 @@ from app.main import create_app
 from app.strategy import LayeredTStrategy
 
 
-SYMBOL = "301205"                 # 创业板，step=100
+SYMBOL = "301205"                 # 创业板个股，step=100
 STANDARD = "sz.301205"
 INDEX = "sz.399006"
 CLOSE = 146.05
-VOLUME_LOTS = 1296.0              # 单根 m5 腾讯返回的「手」
+VOLUME_SHARES = 129_600.0         # 单根 m5 腾讯返回的「股」（修复前误以为是手）
 ORDER_QTY = 600                   # PERMANENT 买入委托（股）
 
 
 def _snapshot_text() -> str:
-    """腾讯实时快照：fields[3]=close、[36]=volume(手)、[37]=amount(万元)。"""
+    """腾讯实时快照：fields[3]=close、[36]=volume(股)、[37]=amount(万元)。"""
     fields = [""] * 50
     fields[1] = "测试股"
     fields[3] = f"{CLOSE}"
     fields[4] = "145.00"
-    fields[30] = "20261113143500"   # 快照时间 14:35
-    fields[36] = f"{VOLUME_LOTS}"   # 全天累计量（手）
+    fields[30] = "20261113143500"      # 快照时间 14:35
+    fields[36] = f"{VOLUME_SHARES}"    # 全天累计量（股）
     fields[37] = "18900"
     fields[38] = "2.5"
     return 'v_sz301205="' + "~".join(fields) + '";'
@@ -76,7 +77,7 @@ def _seed_daily(application, tmp_path, symbol: str, end: datetime) -> None:
     ))
 
 
-def test_live_tick_tencent_m5_volume_scaled_to_shares_single_fill(tmp_path, monkeypatch):
+def test_live_tick_tencent_m5_stock_volume_single_fill(tmp_path, monkeypatch):
     monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("WB_DB_PATH", str(tmp_path / "app.db"))
     application = create_app()
@@ -89,7 +90,6 @@ def test_live_tick_tencent_m5_volume_scaled_to_shares_single_fill(tmp_path, monk
         "name": "量单位live", "initial_cash": 4_000_000, "auto_strategy": True,
     }).json()
 
-    # 挂一笔 600 股 PERMANENT 买入（NEXT_BAR）。
     created = client.post(f"/api/paper/accounts/{account['id']}/orders", json={
         "symbol": SYMBOL, "side": "BUY", "order_type": "MARKET",
         "quantity": ORDER_QTY, "purpose": "PERMANENT",
@@ -97,8 +97,7 @@ def test_live_tick_tencent_m5_volume_scaled_to_shares_single_fill(tmp_path, monk
     assert created.status_code == 200, created.text
     order_id = created.json()["order"]["id"]
 
-    # HTTP 层 mock：fetch_quote 走 requests.get，fetch_tencent_intraday 走 _get_json，
-    # 两处都经过 market.py 真实解析（含 volume ×100）。
+    # HTTP 层 mock：个股快照/m5 原始 volume 都是股，入口不应再换算。
     monkeypatch.setattr(
         market_module.requests, "get",
         lambda *a, **k: _FakeResponse(_snapshot_text()),
@@ -108,15 +107,15 @@ def test_live_tick_tencent_m5_volume_scaled_to_shares_single_fill(tmp_path, monk
         return {
             "code": 0,
             "data": {"sz301205": {"m5": [
-                # 已收盘 5 分钟 bar（14:30）：volume=1,296 手
+                # 已收盘 5 分钟 bar（14:30）：volume=129,600 股
                 ["202611131430", "146.00", f"{CLOSE}", "146.10", "145.90",
-                 f"{VOLUME_LOTS}", {}, "7.10"],
+                 f"{VOLUME_SHARES}", {}, "7.10"],
             ]}},
         }
 
     monkeypatch.setattr(market_module, "_get_json", fake_get_json)
 
-    # 屏蔽策略信号（本测试只验证撮合容量口径，不让策略额外发单干扰断言）。
+    # 屏蔽策略信号，本测试只验证撮合容量口径。
     monkeypatch.setattr(LayeredTStrategy, "on_intraday", lambda self, *a, **k: [])
     monkeypatch.setattr(LayeredTStrategy, "on_daily", lambda self, *a, **k: [])
 
@@ -129,8 +128,7 @@ def test_live_tick_tencent_m5_volume_scaled_to_shares_single_fill(tmp_path, monk
     target = next(o for o in body["orders"] if o["id"] == order_id)
     fills = [f for f in body["trades"] if f["order_id"] == order_id]
     assert target["status"] == "FILLED", target
-    # 修复前：容量只有 200 股（1,296 当股 ×0.2），600 股要拆 3 笔且单次 tick 只成 200。
-    # 修复后：1,296 手→129,600 股，容量 ~25,920 股 ≥ 600 → 单笔全成。
+    # 个股 volume 129,600 股 × 0.2 = 25,920 股容量 ≥ 600 → 单笔全成。
     assert len(fills) == 1, f"应单笔成交，实际 {len(fills)} 笔：{fills}"
     assert fills[0]["quantity"] == ORDER_QTY
     assert target["remaining"] == 0
