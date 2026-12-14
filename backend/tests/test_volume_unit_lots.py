@@ -1,10 +1,11 @@
 """撮合容量单位口径单测（入口统一为「股」，broker 不再换算）。
 
-背景（2026-11-20 腾讯行情量单位修复）：腾讯快照 / 5 分钟 / 日线的 volume 单位是「手」
-（1 手=100 股），已在 ``market.py`` 数据入口统一 ×100 转成「股」；quan parquet（回测、
-/advance）本来就是「股」。因此 ``broker.process_bar`` 的容量计算直接用 ``bar.volume``
-（股）× ``volume_participation``，**对 BETA / PERMANENT / T 一视同仁，不再按 purpose 猜单位**
-（旧的 ``LOTS_PER_SHARE`` 常量与 BETA-only ×100 分支已删除）。
+背景（2026-11-20 统一入口 + 2026-12-14 分标的类型修正）：腾讯行情量纲按标的类型不同——
+ETF 的 volume 是「手」，个股的 volume 已经是「股」。``market.py`` 数据入口已按标的类型
+归一：ETF ×100、个股保持原值，统一输出「股」；quan parquet（回测、/advance）本来就是股。
+因此 ``broker.process_bar`` 的容量计算直接用 ``bar.volume``（股）× ``volume_participation``，
+**对 BETA / PERMANENT / T 一视同仁，不再按 purpose 猜单位**（旧的 ``LOTS_PER_SHARE``
+常量与 BETA-only ×100 分支已删除）。
 
 本文件验证两件事：
 1. broker 对 BETA 与 PERMANENT 都**不 ×100**——喂进来的 bar.volume 已经是股，容量按股算。
