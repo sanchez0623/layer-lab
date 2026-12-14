@@ -993,6 +993,27 @@ export interface ManualReportDataInfo {
   boards?: string[];
 }
 
+/** 滚动 N 年收益率的单个窗口（TWR 口径，由后端 rolling_3y_returns 派生）。 */
+export interface Rolling3yPoint {
+  /** 窗口结束交易日（YYYY-MM-DD）。 */
+  date: string;
+  /** 窗口起点交易日：结束日前推 N 个自然年的最近交易日。 */
+  start_date: string;
+  /** 窗口收益率（小数，0.45 = +45%），TWR 口径已加回提现。 */
+  return_rate: number;
+}
+
+/** GET /backtests/{id}/rolling-3y 的响应：完整滚动序列 + 元信息。 */
+export interface Rolling3yResponse {
+  /** 滚动窗口年数（默认 3，API 支持 1~20）。 */
+  years: number;
+  /** 收益口径，固定 'TWR'。 */
+  caliber: string;
+  items: Rolling3yPoint[];
+  /** 序列末点的收益率（即列表「当前滚动3年」列），无有效窗口时为 null。 */
+  current_return: number | null;
+}
+
 export interface BacktestSummary {
   id: string;
   name: string;
@@ -1003,6 +1024,8 @@ export interface BacktestSummary {
   annualized_return?: number | null;
   /** 列表摘要：总收益率（顶层口径，与报告详情一致）；旧报告为 null。 */
   total_return?: number | null;
+  /** 列表摘要：当前滚动 3 年收益率（TWR 口径）；窗口不足 3 年 / 旧报告为 null。 */
+  rolling_3y_return?: number | null;
   /** 列表摘要：埋点累计耗时（毫秒）；旧报告未埋点为 null。 */
   perf_total_ms?: number | null;
   metrics?: Partial<ReportMetrics>;

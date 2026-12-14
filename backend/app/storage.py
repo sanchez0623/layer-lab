@@ -67,6 +67,22 @@ def _summary_metrics(report: dict[str, Any]) -> tuple[float | None, float | None
     return annualized, _summary_float(metrics.get("total_return"))
 
 
+def _summary_rolling_3y(report: dict[str, Any]) -> float | None:
+    """列表摘要「当前滚动3年收益」的单一口径：复用共用 TWR 函数取序列末点。
+
+    局部 import 避免 storage 模块加载时拉入 backtest 的重依赖链（backtest→screener→polars）；
+    backtest 不依赖 storage，无循环导入。旧报告缺 equity_curve / 窗口不足 3 年返回 None。
+    """
+    from .backtest import rolling_3y_returns
+
+    equity_curve = report.get("equity_curve")
+    if not isinstance(equity_curve, list) or not equity_curve:
+        return None
+    withdrawals = report.get("withdrawals") if isinstance(report.get("withdrawals"), list) else None
+    series = rolling_3y_returns(equity_curve, withdrawals)
+    return _summary_float(series[-1]["return_rate"]) if series else None
+
+
 def _compress_report_payload(text: str) -> bytes:
     """把明文 JSON 文本压缩为 zlib 字节流（供 BLOB 列存储）。"""
     return zlib.compress(text.encode("utf-8"))
@@ -232,7 +248,8 @@ class SQLiteStorage:
                     pass  # 列已存在
             # 回测列表摘要列：旧库补列后值为 NULL，由 query_backtests 按页惰性回填，
             # 不需要一次性解压全量 payload（线上库可能很大）。
-            for column in ("annualized_return", "total_return"):
+            # rolling_3y_return：当前滚动3年收益（TWR），与年化/总收益同机制惰性回填。
+            for column in ("annualized_return", "total_return", "rolling_3y_return"):
                 try:
                     connection.execute(
                         f"ALTER TABLE backtests ADD COLUMN {column} REAL"
@@ -277,14 +294,15 @@ class SQLiteStorage:
     def save_backtest(self, report: dict[str, Any]) -> None:
         payload = _compress_report_payload(json.dumps(report, ensure_ascii=False, allow_nan=False))
         annualized, total = _summary_metrics(report)
+        rolling_3y = _summary_rolling_3y(report)
         with self._lock, self._connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO backtests"
-                "(id,name,status,created_at,payload,annualized_return,total_return)"
-                " VALUES(?,?,?,?,?,?,?)",
+                "(id,name,status,created_at,payload,annualized_return,total_return,rolling_3y_return)"
+                " VALUES(?,?,?,?,?,?,?,?)",
                 (
                     report["id"], report["name"], report["status"], report["created_at"],
-                    sqlite3.Binary(payload), annualized, total,
+                    sqlite3.Binary(payload), annualized, total, rolling_3y,
                 ),
             )
 
@@ -316,7 +334,7 @@ class SQLiteStorage:
             args = [pattern, pattern]
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id,name,status,created_at,annualized_return,total_return,payload"
+                "SELECT id,name,status,created_at,annualized_return,total_return,rolling_3y_return,payload"
                 f" FROM backtests{where} ORDER BY created_at DESC,id",
                 args,
             ).fetchall()
@@ -327,6 +345,7 @@ class SQLiteStorage:
                 "status": row["status"], "created_at": row["created_at"],
                 "annualized_return": _summary_float(row["annualized_return"]),
                 "total_return": _summary_float(row["total_return"]),
+                "rolling_3y_return": _summary_float(row["rolling_3y_return"]),
             }
             for row in rows
         ]
@@ -335,7 +354,8 @@ class SQLiteStorage:
 
         # 旧报告惰性回填：只处理当前页、只在缺值时解压 payload；写库持锁与并发落库互斥。
         missing = [item for item in items
-                   if item["annualized_return"] is None or item["total_return"] is None]
+                   if item["annualized_return"] is None or item["total_return"] is None
+                   or item["rolling_3y_return"] is None]
         if missing:
             with self._lock, self._connect() as connection:
                 for item in missing:
@@ -348,9 +368,13 @@ class SQLiteStorage:
                         item["annualized_return"] = annualized
                     if item["total_return"] is None:
                         item["total_return"] = total
+                    if item["rolling_3y_return"] is None:
+                        item["rolling_3y_return"] = _summary_rolling_3y(report)
                     connection.execute(
-                        "UPDATE backtests SET annualized_return=?,total_return=? WHERE id=?",
-                        (item["annualized_return"], item["total_return"], item["id"]),
+                        "UPDATE backtests SET annualized_return=?,total_return=?,rolling_3y_return=?"
+                        " WHERE id=?",
+                        (item["annualized_return"], item["total_return"],
+                         item["rolling_3y_return"], item["id"]),
                     )
 
         # 总耗时：按当前页 ID 一次聚合，缺埋点的旧报告映射不到，保持 None。

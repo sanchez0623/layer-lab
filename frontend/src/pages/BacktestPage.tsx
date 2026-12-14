@@ -40,7 +40,7 @@ import { applyPresetToForm, buildPresetPayload, isPresetDirty, presetSignature }
 import { EMPTY_TRADE_FILTERS, PURPOSE_FILTER_OPTIONS, SIDE_FILTER_OPTIONS, matchesTradeFilters, tradeFilterActive } from '../lib/recordFilters';
 import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
-import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
+import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Rolling3yPoint, Rolling3yResponse, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
 /** 列表总耗时展示：与耗时分析页 fmtMs 同口径（毫秒 → s / ms）。 */
 const formatPerfMs = (ms?: number | null): string => {
@@ -359,6 +359,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [running, setRunning] = useState(false);
   const [applying, setApplying] = useState(false);
   const [report, setReport] = useState<Report | null>(null);
+  // 当前报告的滚动 N 年收益序列（TWR）：详情面板按需加载，列表列只给末点。
+  const [rolling3y, setRolling3y] = useState<Rolling3yResponse | null>(null);
+  const [rolling3yLoading, setRolling3yLoading] = useState(false);
   const [error, setError] = useState('');
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
   // 批次删除确认态：记录待删批次的作业 id / 名称 / 账户数，供 ConfirmDialog 文案与提交用。
@@ -1174,6 +1177,18 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setViewingReport(true);
     setReportLoading(true);
     setError('');
+    setRolling3y(null);
+    // 滚动序列与详情并行拉取；失败不阻断详情，面板内单独显示错误。
+    void (async () => {
+      setRolling3yLoading(true);
+      try {
+        setRolling3y(await api.backtestRolling3y(id));
+      } catch {
+        setRolling3y(null);
+      } finally {
+        setRolling3yLoading(false);
+      }
+    })();
     try {
       setReport(await api.backtest(id));
       // 从批次进入的单报告：hash 带批次段，刷新/返回都回批次；否则按普通单报告映射。
@@ -2707,6 +2722,56 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 })()}
                 </div>
 
+                <Panel className="mb-3" title="滚动 3 年收益率" description="每个交易日回溯 3 个自然年到最近交易日，TWR 口径（加回提现）· 点列表「当前滚动3年」即本表末行" action={<TrendingDown className="size-4" />}>
+                  {rolling3yLoading ? (
+                    <Loading label="正在计算滚动 3 年序列" />
+                  ) : rolling3y == null || rolling3y.items.length === 0 ? (
+                    <EmptyState compact title="暂无滚动 3 年数据" description="报告区间不足 3 年，或缺少可计算的日净值序列。" />
+                  ) : (
+                    <>
+                      <div className="mb-3 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-lg bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
+                        <span>窗口数 <strong className="font-mono text-foreground">{integer(rolling3y.items.length)}</strong></span>
+                        <span>当前 <strong className={cn('font-mono', (rolling3y.current_return ?? 0) >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(rolling3y.current_return)}</strong></span>
+                        <span>最优 <strong className="font-mono text-destructive">{signedPercent(Math.max(...rolling3y.items.map((p) => p.return_rate)))}</strong></span>
+                        <span>最差 <strong className="font-mono text-success">{signedPercent(Math.min(...rolling3y.items.map((p) => p.return_rate)))}</strong></span>
+                        <span className="ml-auto">口径 {rolling3y.caliber} · 区间 {rolling3y.items[0]?.date} ~ {rolling3y.items[rolling3y.items.length - 1]?.date}</span>
+                      </div>
+                      <div className="h-[180px] w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <ComposedChart data={rolling3y.items} margin={{ top: 8, right: 8, left: 4, bottom: 0 }}>
+                            <CartesianGrid stroke="#ececf1" strokeDasharray="3 4" vertical={false} />
+                            <XAxis dataKey="date" tickFormatter={(value: string) => value.slice(0, 7)} tick={{ fill: '#85858f', fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={40} dy={6} />
+                            <YAxis tickFormatter={(value: number) => `${(value * 100).toFixed(0)}%`} tick={{ fill: '#85858f', fontSize: 10 }} axisLine={false} tickLine={false} width={44} />
+                            <Tooltip content={({ active, payload }) => {
+                              const point = active && payload?.length ? payload[0].payload as Rolling3yPoint : null;
+                              return point ? <div className="rounded-lg border bg-popover p-3 text-xs shadow-md"><strong className="block text-foreground">{point.start_date} → {point.date}</strong><div className="mt-1 flex items-center justify-between gap-4"><span className="text-muted-foreground">滚动3年收益（TWR）</span><b className={cn('font-mono', point.return_rate >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(point.return_rate)}</b></div></div> : null;
+                            }} />
+                            <ReferenceLine y={0} stroke="#c9c9d1" />
+                            <Area type="monotone" dataKey="return_rate" stroke="#5046d8" strokeWidth={1.8} fill="#5046d8" fillOpacity={0.1} dot={false} isAnimationActive={false} />
+                          </ComposedChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <div className="mt-2 max-h-[220px] overflow-auto rounded-lg border">
+                        <Table>
+                          <TableHeader><TableRow>
+                            <TableHead>窗口结束日</TableHead><TableHead>起点交易日</TableHead><TableHead className="text-right">滚动 3 年收益（TWR）</TableHead>
+                          </TableRow></TableHeader>
+                          <TableBody>
+                            {rolling3y.items.map((point) => (
+                              <TableRow key={point.date}>
+                                <TableCell className="text-[12px]">{point.date}</TableCell>
+                                <TableCell className="text-[12px] text-muted-foreground">{point.start_date}</TableCell>
+                                <TableCell className={cn('text-right font-mono text-[12px]', point.return_rate >= 0 ? 'text-destructive' : 'text-success')}>{signedPercent(point.return_rate)}</TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                      <div className="mt-2 text-[10px] text-muted-foreground">起点按自然年回溯、取不晚于目标日的最后一个交易日；提现视为外部现金流加回（TWR），与列表列同源。</div>
+                    </>
+                  )}
+                </Panel>
+
                 {monthly.length > 0 && (
                   <Panel className="mb-3" title="每月盈亏" description={`按自然月汇总账户权益变动（含未实现盈亏与手续费）· 共 ${monthly.length} 个月 · 红涨绿跌`} action={<CalendarDays className="size-4" />}>
                     <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
@@ -3124,11 +3189,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <TableHead>Report ID</TableHead><TableHead>名称</TableHead><TableHead>状态</TableHead>
                     <TableHead className="text-right" title="年化收益率，TWR 时间加权口径；与报告详情一致">年化收益</TableHead>
                     <TableHead className="text-right" title="总收益率，与报告详情一致">总收益</TableHead>
+                    <TableHead className="text-right" title="当前滚动3年收益率（TWR 口径，加回提现）；点开报告看每个窗口。窗口不足3年显示 —">当前滚动3年</TableHead>
                     <TableHead className="text-right" title="各阶段埋点累计耗时（非墙钟运行时长）；旧报告未埋点显示 —">总耗时</TableHead>
                     <TableHead>创建时间</TableHead><TableHead>操作</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
-                    {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={9} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
+                    {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={10} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell><input type="checkbox" aria-label={`选择报告 ${item.name}`} className="size-3.5 accent-primary align-middle" checked={reportSelection.has(item.id)} onChange={() => toggleReportSelection(item.id)} /></TableCell>
                         <TableCell><code className="font-mono text-[10px] text-muted-foreground" title={item.id}>{item.id}</code></TableCell>
@@ -3136,6 +3202,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <TableCell><Badge tone={lower(item.status) === 'completed' ? 'green' : 'neutral'}>{statusLabel(item.status)}</Badge></TableCell>
                         <TableCell className={cn('text-right font-mono text-[12px]', item.annualized_return != null && (item.annualized_return >= 0 ? 'text-destructive' : 'text-success'))} title="年化收益率（TWR 口径）">{signedPercent(item.annualized_return)}</TableCell>
                         <TableCell className={cn('text-right font-mono text-[12px]', item.total_return != null && (item.total_return >= 0 ? 'text-destructive' : 'text-success'))} title="总收益率">{signedPercent(item.total_return)}</TableCell>
+                        <TableCell className={cn('text-right font-mono text-[12px]', item.rolling_3y_return != null && (item.rolling_3y_return >= 0 ? 'text-destructive' : 'text-success'))} title="当前滚动3年收益率（TWR 口径）；点开报告查看详情序列">{item.rolling_3y_return != null ? signedPercent(item.rolling_3y_return) : '—'}</TableCell>
                         <TableCell className="text-right font-mono text-[12px] text-muted-foreground" title="埋点累计耗时，点击「查看」后可进耗时分析页看各阶段">{formatPerfMs(item.perf_total_ms)}</TableCell>
                         <TableCell className="text-[12px]">{dateTime(item.created_at)}</TableCell>
                         <TableCell>
