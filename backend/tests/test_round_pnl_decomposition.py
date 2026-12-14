@@ -1,17 +1,25 @@
 """轮次盈亏分腿（个股腿 / ETF beta 腿 / 轮内提现 / 轮内逆回购）单测。
 
 口径恒等式（已用真实报告 6ceb50df 的 R001 与成交明细互相验证；6e650042 的
-R001/R002 验证逆回购项）：
+R001/R002 验证逆回购项；E63 的 R015/R037 验证 ETF 起点时点）：
 
     rounds[].pnl = stock_pnl + beta_pnl - withdraw_in_round + repo_in_round
     beta_pnl = beta_value_end - beta_value_start
                - Σ(买入金额 + 买入费用) + Σ(卖出金额 - 卖出费用)
     stock_pnl = pnl + withdraw_in_round - beta_pnl - repo_in_round
 
+**beta_value_start 时点（关键）**：``start_equity`` 是首笔个股买入成交后的权益，
+已含建仓日 09:30 的 ETF 持仓市值。故起点取**建仓日当日收盘** beta 市值（非前一日），
+且建仓日当天的 ETF 成交不计入现金流（否则重复扣减，把 ETF 日内盈亏误记到个股腿）。
+_equity_curve() 里建仓日 01-02 与前一日 01-01 的 beta 都是 0，两种口径等价；
+本文件新增的 test_decompose_round_beta_start_at_entry_day_* 用非零差异锁住新口径。
+
 覆盖：
 - 含 ETF 腿交易 + 轮内提现：恒等式成立（含提现区间左开右闭的口径）；
 - 轮内逆回购利息：从个股腿残差中剔除（否则个股腿被利息抬高，与成交明细对不上）；
 - 无 ETF、无提现、无逆回购：stock_pnl == pnl、其余分腿归零；
+- ETF 起点时点：建仓日当天建仓（R015 情景）/ 前一日已持有且建仓日无成交（R037 情景）
+  两种口径都让个股腿与成交明细的个股已实现盈亏闭合；
 - decompose_round_pnl 幂等：重复调用不改值；已带 stock_pnl 与 repo_in_round 的
   轮次不覆盖（旧报告缺 repo_in_round 时重算修正）；
 - 真实报告 6ceb50df-da91-414b-94ed-851b604b3280 的 5 个轮次回归：
@@ -165,7 +173,12 @@ def test_decompose_round_is_idempotent_and_skips_filled_rows():
     )
     assert twice == snapshot
 
-    pinned = _round(stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0, repo_in_round=3.0)
+    # v2 标记的新引擎轮次才幂等跳过；无标记的旧轮次会被重算（见下方 legacy 测试）。
+    from app.backtest import PNL_SPLIT_VERSION
+    pinned = _round(
+        stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0,
+        repo_in_round=3.0, pnl_split_version=PNL_SPLIT_VERSION,
+    )
     out = decompose_round_pnl([pinned], _equity_curve(), [], [])
     assert out[0]["stock_pnl"] == 42.0
     assert out[0]["beta_pnl"] == -1000.0
@@ -190,6 +203,52 @@ def test_decompose_round_re_derives_legacy_row_missing_repo():
     assert row["stock_pnl"] == pytest.approx(5850.0, abs=0.01)
 
 
+def test_decompose_round_re_derives_legacy_v1_fields_without_version():
+    """存量报告旧口径分腿字段（无 pnl_split_version）必须读时重算，不能被幂等跳过。
+
+    这是 E63/R015 刷新页面仍显示错误个股腿的根因：旧报告带 stock_pnl/repo_in_round，
+    旧幂等判断直接跳过。构造：前一日 beta=0、建仓日收盘 beta=98000（当日 ETF 建仓）、
+    平仓日 beta=0，旧口径把 98000 记到个股腿（stock_pnl 虚高），无版本标记 → 必须重算。
+    """
+    legacy = _round(
+        pnl=19.6, stock_pnl=98019.6, beta_pnl=-98000.0,
+        withdraw_in_round=0.0, repo_in_round=0.0,
+    )
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 0.0},
+        {"date": "2024-01-02", "beta_value": 98000.0},   # 建仓日收盘已持有 ETF
+        {"date": "2024-01-10", "beta_value": 0.0},
+    ]
+    beta_fills = [
+        {"date": "2024-01-02", "side": "BUY", "quantity": 100000, "price": 1.0, "fee": 20.0},
+    ]
+
+    row = decompose_round_pnl([legacy], equity_curve, [], beta_fills)[0]
+
+    # 重算：起点 98000、建仓日买入不重复计 → beta 腿 -98000（仅持仓浮亏），个股腿 98019.6。
+    # 关键在于值被重算过（打上 v2 标记），而不是被幂等短路保留旧值。
+    assert row["pnl_split_version"] == 2
+    assert row["beta_pnl"] == pytest.approx(-98000.0, abs=0.01)
+    assert row["stock_pnl"] + row["beta_pnl"] == pytest.approx(row["pnl"], abs=0.01)
+
+
+def test_decompose_round_skips_v2_marked_row():
+    """已带 v2 标记的轮次幂等跳过：重复读取（GET 报告 + 轨迹）不改值。"""
+    from app.backtest import PNL_SPLIT_VERSION
+
+    pinned = _round(
+        stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0,
+        repo_in_round=3.0, pnl_split_version=PNL_SPLIT_VERSION,
+    )
+    out = decompose_round_pnl([pinned], _equity_curve(), [], [])
+    # 分腿字段幂等（max_beta_invested 按既有行为始终刷新，不在断言范围）。
+    assert out[0]["stock_pnl"] == 42.0
+    assert out[0]["beta_pnl"] == -1000.0
+    assert out[0]["withdraw_in_round"] == 7.0
+    assert out[0]["repo_in_round"] == 3.0
+    assert out[0]["pnl_split_version"] == PNL_SPLIT_VERSION
+
+
 def test_beta_fill_cash_flows_accepts_engine_fill_objects():
     """引擎路径传的是 Fill 对象（purpose/timestamp/amount/total_fee），口径与 dict 一致。"""
     fills = [
@@ -212,6 +271,79 @@ def test_beta_fill_cash_flows_accepts_engine_fill_objects():
 
     assert buy == pytest.approx(40010.0, abs=0.01)
     assert sell == pytest.approx(44988.75, abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# ETF 起点时点：建仓日当日收盘 vs 前一交易日（E63 R015/R037 暴露的 bug）
+# ---------------------------------------------------------------------------
+
+def test_decompose_round_beta_start_at_entry_day_when_etf_bought_that_day():
+    """建仓日当天 09:30 买入 ETF（R015 情景）：起点取建仓日收盘市值，建仓日成交不重复计入。
+
+    构造：前一日 beta=0；建仓日 01-02 09:30 买入 ETF 10 万（费 20），当日收盘 beta
+    市值 9.8 万（当日浮亏 2000 已含在 start_equity 里）；01-05 卖出 9.8 万（费 19.6）。
+
+    正确口径：beta 腿 = 期末 0 − 建仓日收盘 98000 − 0（建仓日买入不重复计）+ (98000-19.6)
+              = -19.6（只剩卖出费用），个股腿 = pnl - (-19.6) = pnl + 19.6。
+    旧口径（前一日 0 作起点 + 建仓日买入 100020 计入）会把 2000 浮亏误加到个股腿。
+    """
+    rounds = [_round(pnl=19.6)]
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 0.0},
+        {"date": "2024-01-02", "beta_value": 98000.0},   # 建仓日收盘已持有 ETF
+        {"date": "2024-01-05", "beta_value": 0.0},
+        {"date": "2024-01-10", "beta_value": 0.0},
+    ]
+    beta_fills = [
+        {"date": "2024-01-02", "side": "BUY", "quantity": 100000, "price": 1.0, "fee": 20.0},
+        {"date": "2024-01-05", "side": "SELL", "quantity": 98000, "price": 1.0, "fee": 19.6},
+    ]
+
+    row = decompose_round_pnl(rounds, equity_curve, [], beta_fills)[0]
+
+    # 建仓日买入不重复计入：beta 腿只剩卖出费 -19.6，个股腿回到 39.2。
+    assert row["beta_pnl"] == pytest.approx(-19.6, abs=0.01)
+    assert row["stock_pnl"] == pytest.approx(39.2, abs=0.01)
+    assert row["stock_pnl"] + row["beta_pnl"] == pytest.approx(row["pnl"], abs=0.01)
+
+
+def test_decompose_round_beta_start_at_entry_day_when_already_held():
+    """建仓日前一日已持有 ETF、建仓日无成交（R037 情景）：起点取建仓日收盘市值。
+
+    构造：前一日 beta=3194251.20；建仓日 01-02 收盘 beta=3235528.80（当日无 ETF 成交）；
+    平仓日 01-10 收盘 beta=3183138.00。旧口径起点用前一日 → beta 腿 -11113.20；
+    新口径起点用建仓日 → beta 腿 -52390.80，差额 41277.60 从个股腿剔除。
+    """
+    rounds = [_round(pnl=15199.62)]
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 3194251.20},
+        {"date": "2024-01-02", "beta_value": 3235528.80},   # 建仓日收盘（起点）
+        {"date": "2024-01-10", "beta_value": 3183138.00},
+    ]
+
+    row = decompose_round_pnl(rounds, equity_curve, [], [])[0]
+
+    assert row["beta_pnl"] == pytest.approx(3183138.00 - 3235528.80, abs=0.01)
+    assert row["stock_pnl"] == pytest.approx(15199.62 - (3183138.00 - 3235528.80), abs=0.01)
+    assert row["stock_pnl"] + row["beta_pnl"] == pytest.approx(row["pnl"], abs=0.01)
+
+
+def test_beta_fill_cash_flows_exclude_start_day_option():
+    """include_start=False 排除建仓日当天成交（beta_pnl 口径），默认仍左闭右闭。"""
+    beta_fills = [
+        {"date": "2024-01-02", "side": "BUY", "quantity": 100000, "price": 1.0, "fee": 20.0},
+        {"date": "2024-01-05", "side": "SELL", "quantity": 98000, "price": 1.0, "fee": 19.6},
+    ]
+
+    buy_incl, sell_incl = _beta_fill_cash_flows(beta_fills, "2024-01-02", "2024-01-10")
+    buy_excl, sell_excl = _beta_fill_cash_flows(
+        beta_fills, "2024-01-02", "2024-01-10", include_start=False,
+    )
+
+    # 默认含建仓日买入；exclude 口径下建仓日买入被剔除，只剩 01-05 卖出。
+    assert buy_incl == pytest.approx(100020.0, abs=0.01)
+    assert buy_excl == pytest.approx(0.0, abs=0.01)
+    assert sell_incl == sell_excl == pytest.approx(97980.4, abs=0.01)
 
 
 # ---------------------------------------------------------------------------

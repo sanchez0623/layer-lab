@@ -750,28 +750,42 @@ def performance_metrics(
 
 # -- 轮次盈亏分腿（个股腿 / ETF beta 腿 / 轮内提现 / 轮内逆回购） --------------
 # 口径（已用报告 6ceb50df 的 R001 与成交明细互相验证；6e650042 的 R001/R002 验证
-# 逆回购项）：
+# 逆回购项；E63 的 R015 验证建仓日 ETF 建仓的时点口径）：
 #   rounds[].pnl = stock_pnl + beta_pnl - withdraw_in_round + repo_in_round
 # rounds[].pnl 是「轮内权益变化」，混合了个股腿真实盈亏、ETF beta 腿盈亏（含未实现）、
 # 轮内提现与轮内闲置资金逆回购利息。ETF 腿用「资本账户法」计算：
 #   beta_pnl = beta_value_end - beta_value_start
 #              - Σ(买入金额 + 买入费用) + Σ(卖出金额 - 卖出费用)
+# **时点对齐（关键）**：``start_equity`` 是首笔个股买入成交后的权益，已含建仓日
+# 09:30 的 ETF 持仓市值。因此 ``beta_value_start`` 必须取**建仓日当日收盘** ETF
+# 市值（不是前一交易日），且建仓日当天的 ETF 成交不再计入 Σ 现金流，否则重复扣减、
+# 把建仓日 ETF 日内盈亏误记到个股腿残差（E63/R015 曾虚高 36,456.86）。
 # 个股腿用恒等式取残差，并把轮内逆回购利息单剔出去（那是账户闲置资金利息，
 # 不属于个股也不属于 ETF 腿）：
 #   stock_pnl = pnl + withdraw_in_round - beta_pnl - repo_in_round
 # R001（688012，2020-08-10~09-21）：pnl=-192112.33、轮内提现 0、ETF 腿=-30339.71
 # → 个股腿 = -161772.62，与成交明细里的个股已实现盈亏完全一致。
 
+#: 分腿口径版本。v2：beta 起点取建仓日当日收盘（对齐 start_equity）、建仓日 ETF 成交
+#: 不重复计入现金流。存量报告轮次无此标记 → 读时按 v2 重算，让历史报告也自动修正。
+PNL_SPLIT_VERSION = 2
+
 
 def _beta_fill_cash_flows(
     beta_fills: list[Any] | None, start_date: str, end_date: str,
+    *, include_start: bool = True,
 ) -> tuple[float, float]:
-    """汇总轮次区间 ``[start_date, end_date]`` 内 ETF beta 腿的买入 / 卖出现金流。
+    """汇总轮次区间 ETF beta 腿的买入 / 卖出现金流。
 
     兼容两种成交形态：引擎的 ``Fill`` 对象（``account.trades``，带 purpose）与
     报告 ``data_info.beta.fills`` 的紧凑 dict（quantity/price/fee）。买入计
-    「成交金额 + 费用」、卖出计「成交金额 - 费用」。区间左闭右闭：互斥模式下
-    「选到个股换仓」的 ETF 卖出在轮次建仓日开盘成交，属于本轮 beta 腿的退出。
+    「成交金额 + 费用」、卖出计「成交金额 - 费用」。默认区间左闭右闭
+    ``[start_date, end_date]``：互斥模式下「选到个股换仓」的 ETF 卖出在轮次
+    建仓日开盘成交，属于本轮 beta 腿的退出（兼容旧调用）。
+
+    ``include_start=False`` 改为左开右闭 ``(start_date, end_date]``，供 beta_pnl
+    分腿使用：建仓日 09:30 的 ETF 买入已含在 ``start_equity``（首笔个股买入后的
+    权益）里，再计入现金流会重复扣减，虚增个股腿残差（见 ``decompose_round_pnl``）。
     """
     buy_total = 0.0
     sell_total = 0.0
@@ -790,7 +804,11 @@ def _beta_fill_cash_flows(
             side = getattr(fill, "side", None)
             amount = getattr(fill, "amount", 0.0)
             fee = getattr(fill, "total_fee", 0.0)
-        if not day or not (start_date <= day <= end_date):
+        if not day or day > end_date:
+            continue
+        if include_start and day < start_date:
+            continue
+        if not include_start and day <= start_date:
             continue
         amount = float(amount or 0.0)
         fee = float(fee or 0.0)
@@ -980,15 +998,25 @@ def decompose_round_pnl(
         row["max_beta_invested"] = beta_peak_capital(
             beta_fills, start, end, previous_day=previous,
         )
-        # 幂等：新引擎已同时写好 stock_pnl 与 repo_in_round 的轮次跳过后续分腿重算。
+        # 幂等：仅跳过「新口径 v2（或更高）已写好」的轮次。存量报告轮次虽带 stock_pnl
+        # 与 repo_in_round，但是旧口径（起点取前一交易日）算的，必须重算修正——否则
+        # 历史报告刷新页面仍显示错误的个股腿（E63/R015 虚高 36,456.86）。
         # （max_beta_invested 仍已在上方刷新。）
-        if row.get("stock_pnl") is not None and row.get("repo_in_round") is not None:
+        try:
+            split_version = int(row.get("pnl_split_version") or 0)
+        except (TypeError, ValueError):
+            split_version = 0
+        if (row.get("stock_pnl") is not None and row.get("repo_in_round") is not None
+                and split_version >= PNL_SPLIT_VERSION):
             continue
         # 旧引擎只写 stock_pnl（未剔逆回购利息）、没有 repo_in_round → 重算修正，
         # 让存量报告读时即得到「个股腿不含逆回购利息」的正确口径。
-        beta_start = money(beta_by_date.get(previous, 0.0)) if previous else 0.0
+        # 起点对齐 start_equity（首笔个股买入成交后的权益，已含建仓日 ETF 市值）：
+        # 取建仓日当日收盘 beta 市值，而非前一交易日；建仓日当天的 ETF 成交也已含在
+        # start_equity 里，不再计入现金流，否则重复扣减、把 ETF 日内盈亏记到个股腿。
+        beta_start = money(beta_value_on(start))
         beta_end = money(beta_value_on(end))
-        buy, sell = _beta_fill_cash_flows(beta_fills, start, end)
+        buy, sell = _beta_fill_cash_flows(beta_fills, start, end, include_start=False)
         beta_pnl = money(beta_end - beta_start - buy + sell)
         withdraw = _round_withdraw_total(withdrawals, start, end)
         # 轮内逆回购利息：与引擎口径一致——CLOSED 轮次平仓当日不计（pnl 先于当日
@@ -1001,6 +1029,7 @@ def decompose_round_pnl(
         row["withdraw_in_round"] = withdraw
         row["beta_pnl"] = beta_pnl
         row["stock_pnl"] = money(float(pnl) + withdraw - beta_pnl - repo_in_round)
+        row["pnl_split_version"] = PNL_SPLIT_VERSION
     return rows
 
 
@@ -2210,7 +2239,8 @@ class FunnelRotationBacktest:
         """轮次闭合 / 收尾时写入分腿字段（口径见 ``decompose_round_pnl``）。
 
         与读时离线重算同一套恒等式：``stock_pnl = pnl + 轮内提现 - ETF腿 - 轮内逆回购``，
-        ETF 腿 = 末日市值 - 前一日市值 - 买入现金流 + 卖出现金流。
+        ETF 腿 = 末日市值 - 建仓日市值 - 买入现金流 + 卖出现金流；起点取建仓日当日
+        （与 ``start_equity`` 时点对齐），建仓日当天成交不计入现金流。
         """
         start = str(item.get("start_date") or "")
         end = str(end_date or item.get("end_date") or "")
@@ -2222,14 +2252,18 @@ class FunnelRotationBacktest:
         item["max_beta_invested"] = beta_peak_capital(
             self._beta_fills, start, end, previous_day=previous,
         )
-        beta_start = money(self._beta_value_by_date.get(previous, 0.0)) if previous else 0.0
+        # 起点对齐 start_equity（首笔个股买入成交后的权益，已含建仓日 ETF 市值）：
+        # 取建仓日当日收盘 beta 市值，而非前一交易日；建仓日当天的 ETF 成交也已含在
+        # start_equity 里，不再计入现金流，否则重复扣减、把 ETF 日内盈亏记到个股腿。
+        # （beta_peak_capital 仍用前一交易日 previous，那是资金占用峰值口径，不改。）
+        beta_start = money(self._beta_value_by_date.get(start, 0.0))
         if end in self._beta_value_by_date:
             beta_end = money(self._beta_value_by_date[end])
         else:
             # 轮次在当天盘中闭合：当日净值点尚未追加，用当前 beta 持仓市值
             # （已按 ETF 当日收盘价盯市，与随后写入 equity_curve 的值一致）。
             beta_end = self._current_beta_value()
-        buy, sell = _beta_fill_cash_flows(self._beta_fills, start, end)
+        buy, sell = _beta_fill_cash_flows(self._beta_fills, start, end, include_start=False)
         beta_pnl = money(beta_end - beta_start - buy + sell)
         withdraw = _round_withdraw_total(self.account.withdrawals, start, end)
         repo_in_round = money(item.get("repo_in_round", 0.0))
@@ -2239,6 +2273,7 @@ class FunnelRotationBacktest:
         # 个股腿残差剔除轮内逆回购利息：权益变化里混入了闲置资金利息，
         # 那不属于个股（也非 ETF 腿），单独列 repo_in_round，个股腿只留真实个股盈亏。
         item["stock_pnl"] = money(float(item["pnl"]) + withdraw - beta_pnl - repo_in_round)
+        item["pnl_split_version"] = PNL_SPLIT_VERSION
 
     def _build_close_diagnostic(self, close_fill: Fill | None, bar: Bar) -> dict[str, Any]:
         """轮次闭合时的「止盈执行诊断」：拆出信号价 → 成交价 的落差。
