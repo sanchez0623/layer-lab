@@ -734,11 +734,21 @@ class BrokerAccount:
                 if position.reverse_t_qty < quantity:
                     raise RuntimeError("逆T缺口账本数量校验失败")
                 gap_before = position.reverse_t_qty
-                cost_basis = money(position.reverse_t_cost * quantity / gap_before) if gap_before > 0 else 0.0
+                ratio = quantity / gap_before if gap_before > 0 else 0.0
+                cost_basis = money(position.reverse_t_cost * ratio)
                 realized = money(cost_basis - amount - total_fee)
                 position.permanent_qty += quantity
                 position.reverse_t_qty -= quantity
                 position.reverse_t_cost = money(max(0.0, position.reverse_t_cost - cost_basis))
+                # 原样归还 SELL RT 借走的成本/费用（按比例，支持分批回补）。
+                # 不归还会导致成本账本永久腰斩：后续卖出的 realized_pnl 虚高、
+                # price_return 分母变小误触发移动止盈（实测 R001 峰值虚报到 111%）。
+                restore_cost = money(position.reverse_t_cost_basis * ratio)
+                restore_fee = money(position.reverse_t_fee_basis * ratio)
+                position.permanent_cost = money(position.permanent_cost + restore_cost)
+                position.permanent_fee = money(position.permanent_fee + restore_fee)
+                position.reverse_t_cost_basis = money(max(0.0, position.reverse_t_cost_basis - restore_cost))
+                position.reverse_t_fee_basis = money(max(0.0, position.reverse_t_fee_basis - restore_fee))
                 position.today_reverse_t_buy_qty += quantity
                 self.t_net_profit = money(self.t_net_profit + realized)
                 self.reverse_t_net_profit = money(self.reverse_t_net_profit + realized)
@@ -789,6 +799,10 @@ class BrokerAccount:
             position.permanent_fee = money(max(0.0, position.permanent_fee - fee_allocated))
             position.reverse_t_cost = money(position.reverse_t_cost + net_proceeds)
             position.reverse_t_qty += quantity
+            # 冻结被冲减的成本/费用，供 BUY RT 原样加回（成本账本守恒）。
+            # 逆T盈亏已由 reverse_t_cost（卖出净所得）单独记账，此处只记「借走的成本」。
+            position.reverse_t_cost_basis = money(position.reverse_t_cost_basis + cost_allocated)
+            position.reverse_t_fee_basis = money(position.reverse_t_fee_basis + fee_allocated)
             realized = 0.0
         else:
             if position.t_qty < quantity or position.permanent_sellable_qty < quantity:
@@ -819,6 +833,8 @@ class BrokerAccount:
             position.reverse_t_qty = 0
             position.reverse_t_cost = 0.0
             position.today_reverse_t_buy_qty = 0
+            position.reverse_t_cost_basis = 0.0
+            position.reverse_t_fee_basis = 0.0
         return realized
 
     def mark(self, symbol: str, last_price: float) -> None:

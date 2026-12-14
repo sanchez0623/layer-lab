@@ -898,6 +898,11 @@ class Position:
     reverse_t_qty: int = 0
     reverse_t_cost: float = 0.0
     today_reverse_t_buy_qty: int = 0
+    # 逆T高抛时被冲减的 permanent_cost/permanent_fee（按缺口股数分摊，开仓即定格）。
+    # BUY RT 回补时必须原样加回，否则成本账本永久丢失 → 后续卖出 realized_pnl 虚高、
+    # price_return 分母腰斩误触发止盈。新增字段放末尾并带默认值，兼容旧账户反序列化。
+    reverse_t_cost_basis: float = 0.0
+    reverse_t_fee_basis: float = 0.0
 
     @property
     def total_qty(self) -> int:
