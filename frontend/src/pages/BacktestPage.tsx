@@ -1208,12 +1208,15 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     }
   };
 
-  /** 关闭详情：批次内单报告回批次横评，普通单报告回列表；清详情态并把 hash 同步。 */
+  /** 关闭详情：批次内单报告回批次横评，普通单报告回列表；清详情态并把 hash 同步。
+   *  回列表时顺带刷新回测列表（点击「返回报告列表」/浏览器后退/删报告等路径），
+   *  避免详情期间其它会话新增/删除的报告在列表里不可见。 */
   const closeDetail = () => {
     setViewingReport(false);
     setReport(null);
     setTrailData(null);
     setRecordData(null);
+    setReportListVersion((current) => current + 1);
     const batchOrigin = readBatchHashId();
     if (batchOrigin) setBatchHash(batchOrigin);
     else setBacktestHash();
