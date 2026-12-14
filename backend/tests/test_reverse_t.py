@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.broker import BrokerAccount
-from app.domain import Bar, Fill, Position, StrategyConfig
+from app.domain import Bar, Fill, OrderRequest, Position, StrategyConfig
 from app.strategy import LayeredTStrategy, STRATEGY_STATE_FIELDS
 
 SYM = "sz.301205"  # 创业板：min_qty=100 / step=100
@@ -291,6 +291,9 @@ def test_broker_reverse_t_ledger_roundtrip_and_qty_conservation():
     assert gap_cost > 0
     assert pos.total_qty == 500  # 守恒：永久仓减少
     assert acct.t_net_profit == 0.0  # 半个往返不实现盈亏
+    # 成本被借走（冻结），待回补原样归还——不能凭空消失
+    assert pos.reverse_t_cost_basis > 0
+    assert pos.permanent_cost < 10000.0
 
     # BUY RT 500 股 @19 → 还原底仓，实现盈亏 = 缺口成本 − 回补成本。
     acct.submit_split(OrderRequest_rt_buy(500), ts)
@@ -305,6 +308,63 @@ def test_broker_reverse_t_ledger_roundtrip_and_qty_conservation():
     # 盈亏 = 缺口成本 − 回补成本 > 0（高价卖、低价买回）
     assert acct.t_net_profit > 0
     assert acct.reverse_t_net_profit == acct.t_net_profit > 0
+    # 成本账本守恒：回补把 SELL RT 借走的成本原样还回（修复成本腰斩 bug）
+    assert pos.permanent_cost == pytest.approx(10000.0, abs=0.01)
+    assert pos.reverse_t_cost_basis == pytest.approx(0.0, abs=0.01)
+    assert pos.reverse_t_fee_basis == pytest.approx(0.0, abs=0.01)
+
+
+def test_broker_reverse_t_cost_restored_when_buyback_price_higher():
+    """回补价高于卖出价（逆T亏损）时成本仍守恒，最终卖出 realized_pnl 不含虚增。
+
+    回归 bug：BUY RT 只还原 permanent_qty 未加回成本 → 成本腰斩 → 后续
+    SELL PERMANENT 的 realized_pnl 虚高、price_return 分母变小误触发止盈。
+    """
+    acct = BrokerAccount(initial_cash=1_000_000.0, config=StrategyConfig())
+    acct.positions[SYM] = Position(symbol=SYM, permanent_qty=1000, permanent_cost=10000.0)
+    acct.new_day("2026-01-01")
+    ts = datetime(2026, 1, 1, 10, 0)
+    pos = acct.position(SYM)
+
+    def bar_at(t: datetime, px: float) -> Bar:
+        return Bar(timestamp=t, symbol=SYM, open=px, high=px, low=px, close=px,
+                   volume=100_000, amount=px * 100_000, prev_close=px)
+
+    # SELL RT 500 @20 → 成本按比例借走一半
+    acct.submit_split(OrderRequest_rt_sell(500), ts)
+    acct.process_bar(bar_at(ts, 20.0))
+    assert pos.permanent_cost == pytest.approx(5000.0, abs=1.0)
+    assert pos.reverse_t_cost_basis == pytest.approx(5000.0, abs=1.0)
+
+    # BUY RT 500 @21（买回更贵，逆T亏钱）→ 成本必须原样归还到 10000
+    acct.submit_split(OrderRequest_rt_buy(500), ts.replace(hour=10, minute=5))
+    acct.process_bar(bar_at(ts.replace(hour=10, minute=5), 21.0))
+    assert pos.permanent_qty == 1000
+    assert pos.permanent_cost == pytest.approx(10000.0, abs=1.0)
+    assert acct.reverse_t_net_profit < 0  # 亏损的逆T独立账本为负
+
+    # 随后清仓：realized_pnl 应基于完整成本，不含腰斩虚增。
+    # 用「不做逆T、一路持有到 21 元清仓」的对照账户校验总盈亏一致性：
+    # 逆T组 = 对照盈亏 + 逆T净利（−518），不该多出约 5000 的腰斩虚增。
+    ctrl = BrokerAccount(initial_cash=1_000_000.0, config=StrategyConfig())
+    ctrl.positions[SYM] = Position(symbol=SYM, permanent_qty=1000, permanent_cost=10000.0)
+    ctrl.new_day("2026-01-01")
+    ctrl.submit_split(OrderRequest(
+        symbol=SYM, side="SELL", quantity=1000, purpose="PERMANENT",
+        execution_mode="NEXT_BAR", reason="清仓",
+    ), ts.replace(hour=11, minute=0))
+    ctrl.process_bar(bar_at(ts.replace(hour=11, minute=0), 21.0))
+
+    acct.submit_split(OrderRequest(
+        symbol=SYM, side="SELL", quantity=1000, purpose="PERMANENT",
+        execution_mode="NEXT_BAR", reason="清仓",
+    ), ts.replace(hour=11, minute=0))
+    acct.process_bar(bar_at(ts.replace(hour=11, minute=0), 21.0))
+    # 逆T组总 realized ≈ 对照组 + 逆T净利（费用口径略有差异，放宽到 100 元）
+    expected = ctrl.realized_pnl + acct.reverse_t_net_profit
+    assert abs(acct.realized_pnl - expected) < 100.0, (
+        f"成本未守恒导致 realized 虚增: 实际 {acct.realized_pnl:.2f}, 期望 {expected:.2f}"
+    )
 
 
 def OrderRequest_rt_sell(quantity: int):
