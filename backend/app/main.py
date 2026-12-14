@@ -506,7 +506,15 @@ class AccountConfigRequest(BaseModel):
     stop_loss_atr_floor: float | None = Field(default=None, gt=0, le=1)
     stop_loss_atr_cap: float | None = Field(default=None, gt=0, le=1)
     # 加仓按档位先松后紧（A3 浮亏信号逐档加严）；false = 全档统一原始 A3。
+    # 保留字段以兼容旧调用；新 UI 用 installment_pattern 一次设定金额曲线+严格度。
     add_tier_strict: bool | None = None
+    # 16 笔加仓模式（v3.19）：tier_increasing=少到多 / tier_decreasing=多到少 /
+    # tier_flat=平均 / uniform=全档统一旧行为。传入后由 StrategyConfig 派生金额序列与
+    # add_tier_strict；null = 不改用模式（保持账户原配置）。
+    installment_pattern: str | None = Field(
+        default=None,
+        pattern=r"^(tier_increasing|tier_decreasing|tier_flat|uniform)$",
+    )
     # 浮盈右侧回撤加仓节流（仅回撤信号，A3 浮亏加仓不受限）：
     # 单轮最多 right_drawdown_max_adds 次；两次回撤加仓至少隔 right_drawdown_gap_days 个
     # 交易日（默认 2 = 相邻交易日不能连加）。由 StrategyConfig.__post_init__ 校验须 >=1（非法值 400）。
@@ -1033,7 +1041,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="3.18.1",
+        version="3.19.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

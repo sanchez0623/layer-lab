@@ -44,6 +44,36 @@ FEE_RATE_FIELDS = (
     "handling_fee_rate", "regulatory_fee_rate", "transfer_fee_rate",
 )
 
+# 16 笔加仓模式（v3.19）：金额曲线与 A3 信号严格度合并为一个可枚举选项。
+# tier_increasing=少到多（现行默认，10/20/30/40 万各 4 笔，A3 逐档加严）
+# tier_decreasing=多到少（40/30/20/10 万各 4 笔，A3 逐档加严）
+# tier_flat=平均（25 万 ×16 笔，A3 逐档加严）
+# uniform=全档统一（旧 add_tier_strict=False 行为；金额沿用少到多）
+# None = 老账户/旧报告未设置，完全沿用 config 里已有的 amounts/strict（向后兼容）。
+INSTALLMENT_PATTERNS = ("tier_increasing", "tier_decreasing", "tier_flat", "uniform")
+
+
+def installment_pattern_presets() -> dict[str, dict]:
+    """四种模式的金额序列与信号严格度（单一真相源，UI 预览与后端派生共用）。"""
+    return {
+        "tier_increasing": {
+            "amounts": [100000.0] * 4 + [200000.0] * 4 + [300000.0] * 4 + [400000.0] * 4,
+            "add_tier_strict": True,
+        },
+        "tier_decreasing": {
+            "amounts": [400000.0] * 4 + [300000.0] * 4 + [200000.0] * 4 + [100000.0] * 4,
+            "add_tier_strict": True,
+        },
+        "tier_flat": {
+            "amounts": [250000.0] * 16,
+            "add_tier_strict": True,
+        },
+        "uniform": {
+            "amounts": [100000.0] * 4 + [200000.0] * 4 + [300000.0] * 4 + [400000.0] * 4,
+            "add_tier_strict": False,
+        },
+    }
+
 
 @dataclass(slots=True)
 class FeeConfig:
@@ -125,6 +155,10 @@ class StrategyConfig:
         default_factory=lambda: [100000.0] * 4 + [200000.0] * 4
         + [300000.0] * 4 + [400000.0] * 4
     )
+    # 16 笔加仓模式（v3.19）：None=老配置（沿用已有 amounts/strict，不回填）；
+    # 显式指定则从 installment_pattern_presets 派生金额序列与 A3 严格度（单一真相源）。
+    # 切换只影响新轮次：strategy_state.round_installment_snapshot 在首仓时定格本配置。
+    installment_pattern: str | None = None
     # 16 笔金额的规模口径：
     #   fixed（默认，向后兼容）——绝对金额，不随账户权益变化。
     #     问题：账户盈利/提现后相对敞口被稀释（4M 阶梯在权益 6.5M 时只覆盖 ~62%）。
@@ -402,6 +436,17 @@ class StrategyConfig:
     reverse_t_daily_loss_cap: float | None = None
 
     def __post_init__(self) -> None:
+        # 16 笔加仓模式派生（v3.19）：显式指定 pattern 时，金额序列与 A3 严格度
+        # 一律从预设派生（pattern 是真相源，覆盖同时传入的 amounts/strict）；
+        # None（旧账户/旧报告/旧预设）保持原字段不动，零行为变化。
+        if self.installment_pattern is not None:
+            if self.installment_pattern not in INSTALLMENT_PATTERNS:
+                raise ValueError(
+                    f"installment_pattern 必须是 {('/'.join(INSTALLMENT_PATTERNS))} 之一或 None"
+                )
+            preset = installment_pattern_presets()[self.installment_pattern]
+            self.installment_amounts = [float(x) for x in preset["amounts"]]
+            self.add_tier_strict = bool(preset["add_tier_strict"])
         if len(self.installment_amounts) != 16:
             raise ValueError("installment_amounts 必须恰好包含16笔")
         if any(float(x) <= 0 for x in self.installment_amounts):

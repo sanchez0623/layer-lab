@@ -83,6 +83,11 @@ export interface StrategyConfig {
   stop_loss_atr_cap?: number;
   /** 加仓按档位先松后紧：A3 浮亏信号随 16 笔序列档位逐级加严（false = 全档统一原始 A3） */
   add_tier_strict?: boolean;
+  /** 16 笔加仓模式（v3.19）：金额曲线 + A3 严格度一次设定。
+   *  tier_increasing=少到多（10/20/30/40 万各 4 笔，默认历史口径）；
+   *  tier_decreasing=多到少（40/30/20/10 万各 4 笔）；tier_flat=平均（25 万 ×16）；
+   *  uniform=全档统一旧版 A3。None/缺省 = 老配置，沿用后端已有金额序列。 */
+  installment_pattern?: 'tier_increasing' | 'tier_decreasing' | 'tier_flat' | 'uniform' | null;
   /** 浮盈右侧回撤加仓单轮次数上限（默认 3）；仅回撤信号，A3 浮亏加仓不受限 */
   right_drawdown_max_adds?: number;
   /** 两次浮盈右侧回撤加仓的最小交易日间隔（默认 2 = 相邻交易日不能连加） */

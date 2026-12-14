@@ -73,6 +73,7 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   right_drawdown_max_adds: '回撤加仓单轮上限',
   right_drawdown_gap_days: '回撤加仓最小间隔',
   a3_require_new_low: 'A3 档3 要求破新低',
+  installment_pattern: '16 笔加仓模式',
 };
 
 /** 把「字段 + 文案」拼成一句可读提示：`深跌幅当日做T：须为大于 0 且不超过 100% 的小数…`。 */
@@ -333,6 +334,14 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
     if (isNum(repoMax) && !(repoMax >= 0 && repoMax <= 0.1)) {
       issue('repo_yield_max', '须为 0~10% 的年化小数（上限最多 10%，防误填成 100%）');
     }
+  }
+
+  // ---- 16 笔加仓模式（v3.19）-------------------------------------------------
+  if (
+    config.installment_pattern !== undefined && config.installment_pattern !== null
+    && !['tier_increasing', 'tier_decreasing', 'tier_flat', 'uniform'].includes(config.installment_pattern)
+  ) {
+    issue('installment_pattern', '须为少到多 / 多到少 / 平均 / 全档统一之一');
   }
 
   // ---- 16 笔金额的规模口径 --------------------------------------------------

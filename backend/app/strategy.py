@@ -156,6 +156,10 @@ STRATEGY_STATE_FIELDS: list[tuple[str, str, object]] = [
     # 模拟盘没有独立的收尾事件，轮次明细是读时从成交流水重建的，所以必须把「决策
     # 瞬间」的信号落进账户状态，下一次轮次开始时才清空（见 on_fill 首笔建仓分支）。
     ("last_close_signal", "json", None),
+    # 本轮加仓配置快照（架构原则 3，v3.19）：首仓成交时把 installment_pattern /
+    # installment_amounts / add_tier_strict / 规模口径 定格，轮次内改配置不回填在途交易，
+    # 下一轮首仓重新取当前 config。老账户无此字段 → 回落 config，不崩、不回填。
+    ("round_installment_snapshot", "json", None),
 ]
 
 
@@ -319,6 +323,13 @@ class LayeredTStrategy(Strategy):
         # 模拟盘轮次是事后从成交流水重建的，只能把信号留在账户状态里，等 paper_rounds
         # 读走后再由下一轮首笔建仓清空（见 on_fill）。
         self.last_close_signal: dict | None = None
+        # 本轮加仓配置快照：见 STRATEGY_STATE_FIELDS；首仓成交时定格，reset_round 清零。
+        self.round_installment_snapshot: dict | None = None
+
+    def _round_config(self, name: str, default: object = None) -> object:
+        """读取本轮定格的加仓配置；无快照（老账户/空仓）时回落当前 config。"""
+        snapshot = self.round_installment_snapshot
+        return snapshot.get(name, default) if isinstance(snapshot, dict) else default
 
     def _installment_amount(self, account: BrokerAccount, index: int) -> float:
         """取第 ``index`` 笔的实际下注金额（应用 16 笔规模口径）。
@@ -335,10 +346,15 @@ class LayeredTStrategy(Strategy):
 
         四处读 ``installment_amounts``（首仓/加仓/尾盘首笔/做T）统一走这里，
         单一真相源（架构原则 1）；新增口径时只改这一处。
+
+        v3.19：轮次进行中优先读 ``round_installment_snapshot``（首仓时定格），
+        中途切换加仓模式不影响在途轮次（架构原则 3）；老账户无快照则回落 config。
         """
-        index = max(0, min(int(index), len(self.config.installment_amounts) - 1))
-        base = float(self.config.installment_amounts[index])
-        if self.config.installment_scale_mode != "equity":
+        amounts = self._round_config("installment_amounts", self.config.installment_amounts)
+        index = max(0, min(int(index), len(amounts) - 1))
+        base = float(amounts[index])
+        scale_mode = self._round_config("installment_scale_mode", self.config.installment_scale_mode)
+        if scale_mode != "equity":
             return base
         # 缩放基数只用当前在场权益（cash + 持仓市值），不含已提现金额：
         # 提现已离场，不再承担波动，也不应作为加仓规模的依据；加回它会虚高 scale。
@@ -347,7 +363,8 @@ class LayeredTStrategy(Strategy):
         if initial <= 0 or base_equity <= 0:
             return base
         scale = base_equity / initial
-        return base * max(scale, float(self.config.installment_scale_floor))
+        scale_floor = self._round_config("installment_scale_floor", self.config.installment_scale_floor)
+        return base * max(scale, float(scale_floor))
 
     def state_dict(self) -> dict:
         dump: dict = {"state_version": STATE_VERSION}
@@ -412,6 +429,7 @@ class LayeredTStrategy(Strategy):
         self.add_submitted_date = None
         self.round_entry_date = None
         self.round_first_entry_cost = None
+        self.round_installment_snapshot = None
         account.sequence_index = 0
         account.armed_state = "OFF"
 
@@ -467,6 +485,15 @@ class LayeredTStrategy(Strategy):
             if self.round_entry_date is None:
                 self.round_entry_date = fill.timestamp[:10]
                 self.round_first_entry_cost = float(fill.price) * float(fill.quantity)
+                # 加仓配置随本轮定格（v3.19，架构原则 3）：轮次中途改模式/金额口径
+                # 不影响在途交易，下一轮首仓重新取当时的 config。
+                self.round_installment_snapshot = {
+                    "installment_pattern": self.config.installment_pattern,
+                    "installment_amounts": [float(x) for x in self.config.installment_amounts],
+                    "installment_scale_mode": self.config.installment_scale_mode,
+                    "installment_scale_floor": float(self.config.installment_scale_floor),
+                    "add_tier_strict": bool(self.config.add_tier_strict),
+                }
         if fill.purpose == "T":
             if fill.side == "BUY":
                 # 一个新做T回合开始：当日已成交回合 +1（_t_eligible 以「已达 t_daily_count
@@ -948,16 +975,17 @@ class LayeredTStrategy(Strategy):
             # 档3 +此前破过新低（a3_require_new_low 默认 True = 要求），档4 +缩量收紧到
             # oversold_volume_ratio（默认 0.80，最严）。
             # add_tier_strict=False 时全档统一用原始 A3（含破新低前置，向后兼容）。
-            if self.config.add_tier_strict:
+            # v3.19：轮次进行中读首仓定格的严格度（架构原则 3），中途切换模式不回填。
+            tier_strict = bool(self._round_config("add_tier_strict", self.config.add_tier_strict))
+            if tier_strict:
                 tier = min(account.sequence_index // 4, 3)  # 0..3
             else:
                 tier = 3
-            # 「先破新低」前置：仅档位路径（add_tier_strict=True）受 a3_require_new_low 控制，
+            # 「先破新低」前置：仅档位路径（tier_strict=True）受 a3_require_new_low 控制，
             # 默认 True 时要求 had_new_low（档3 真正区别于档2）；设 False 时不再要求；
-            # add_tier_strict=False 的全档统一路径保持原始 A3 的严格口径（必须 had_low_before），
-            # 向后兼容。
+            # 全档统一路径保持原始 A3 的严格口径（必须 had_low_before），向后兼容。
             new_low_ok = had_low_before or (
-                self.config.add_tier_strict and not self.config.a3_require_new_low
+                tier_strict and not self.config.a3_require_new_low
             )
             a3 = (
                 bar.volume < previous_five_volume
