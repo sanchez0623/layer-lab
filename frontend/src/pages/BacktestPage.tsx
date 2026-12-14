@@ -42,6 +42,14 @@ import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
 import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
+/** 列表总耗时展示：与耗时分析页 fmtMs 同口径（毫秒 → s / ms）。 */
+const formatPerfMs = (ms?: number | null): string => {
+  if (ms == null || !Number.isFinite(ms)) return '—';
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 1) return `${ms.toFixed(ms >= 100 ? 0 : 1)} ms`;
+  return `${ms.toFixed(2)} ms`;
+};
+
 const fallbackConfig: StrategyConfig = {
   enable_t: true,
   commission_rate: 0.00005,
@@ -1432,17 +1440,22 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
   const updateConfig = <K extends keyof StrategyConfig>(key: K, value: StrategyConfig[K]) => setConfig((current) => ({ ...current, [key]: value }));
 
-  /** 报告详情「带入回测」：把报告快照里的参数回填到运行表单（含日期/费率/选股阈值/模式/标的）。 */
-  const applyReportToForm = () => {
-    if (!report) return;
-    const saved = report.config as ReportConfig;
+  /** 「带入回测」单一实现：详情按钮与列表操作列共用，报告由调用方传入（避免两份逻辑漂移）。 */
+  const applyReportToForm = (target: Report) => {
+    const saved = target.config as ReportConfig;
     const reportFees = strategyToFeeConfig(saved);
+    // 模式判定必须从入参报告派生，不能读详情态的 report / isRandomReport（列表调用时详情为空）。
+    const targetMode = String(target.data_info?.mode ?? '');
+    const targetSelection = (target.data_info?.selection ?? null) as ManualSelectionInfo | null;
+    const targetIsRandom = String(targetSelection?.policy ?? '') === 'random'
+      || targetMode === 'random' || targetMode === 'random_symbols';
+    const targetIsManual = targetMode === 'manual_symbols' || targetIsRandom;
     setConfig({ ...mergeKnown(fallbackConfig, saved), ...feeConfigToStrategyPatch(reportFees) });
     setFees(reportFees);
     if (saved.screener) setScreener(mergeKnown(fallbackScreener, saved.screener));
     // 「带入回测」时实验名称自动更新为「基于」+ 回测 id 前 8 位（如 3a22d7e1-… → 基于3a22d7e1）；
     // 并同步第一个账户名，维持「实验名称 ↔ 多账户第一个账户名」恒同步的不变式。
-    const derivedName = `基于${report.id.slice(0, 8)}`;
+    const derivedName = `基于${target.id.slice(0, 8)}`;
     setName(derivedName);
     setAccounts((prev) => prev.map((a, i) => (i === 0 ? { ...a, name: derivedName } : a)));
     if (typeof saved.initial_cash === 'number') setInitialCash(saved.initial_cash);
@@ -1450,8 +1463,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     if (saved.end_date && ISO_DATE.test(saved.end_date)) setEndDate(saved.end_date.slice(0, 10));
     // 报告模式还原：手工固定标的 → mode=manual + 代码；手工随机选股 → mode=random + 板块池/种子；
     // 两者都恢复大盘门，固定标的再触发一次 profile 重新校验。
-    if (isRandomReport) {
-      const info = report.data_info as ManualReportDataInfo;
+    if (targetIsRandom) {
+      const info = target.data_info as ManualReportDataInfo;
       setBacktestMode('random');
       manualPickModeRef.current = 'random';
       // 板块池：报告自带 boards；过滤为合法双创板块，空则回落默认全选。
@@ -1463,8 +1476,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       setIndexGate(indexGateFromReport(info.index_gate));
       setDatesAutoFilled(false);
       if (!strategyTouchedRef.current) setStrategyOpen(false);
-    } else if (isManualReport) {
-      const info = report.data_info as ManualReportDataInfo;
+    } else if (targetIsManual) {
+      const info = target.data_info as ManualReportDataInfo;
       const restoredSymbol = Array.isArray(info.symbols) && info.symbols[0] ? displaySymbol(info.symbols[0]) : '';
       setBacktestMode('manual');
       manualPickModeRef.current = 'manual';
@@ -1480,8 +1493,23 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setSelectedPresetId('');
     setAdvanced(false);
     setWorkspaceTab('run');
-    toast.success(`已把报告「${report.name}」的参数带入回测配置，可直接运行或微调。`);
+    toast.success(`已把报告「${target.name}」的参数带入回测配置，可直接运行或微调。`);
   };
+
+  // 报告列表操作列「带入回测」：先拉完整报告（config/data_info 只在 payload 里），再复用上面的单一实现。
+  const [applyingReportId, setApplyingReportId] = useState<string | null>(null);
+  const applyReportFromList = async (id: string) => {
+    if (applyingReportId) return;
+    setApplyingReportId(id);
+    try {
+      applyReportToForm(await api.backtest(id));
+    } catch (cause) {
+      toast.error(`带入回测失败：${cause instanceof Error ? cause.message : '报告读取失败'}`);
+    } finally {
+      setApplyingReportId(null);
+    }
+  };
+
   const metrics = report?.metrics;
   // 现金流调整（TWR）口径指标：以 metrics.cashflow_adjusted 为主，逐字段回退顶层旧口径，
   // 兼容旧报告（无 cashflow_adjusted）与残缺块（部分字段缺失），绝不显示 NaN。
@@ -2483,7 +2511,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <Button variant="outline" size="sm" type="button" onClick={openReportPresetDialog}><Save />保存为配置</Button>
-                    <Button variant="outline" size="sm" onClick={applyReportToForm}><FlaskConical />带入回测</Button>
+                    <Button variant="outline" size="sm" onClick={() => applyReportToForm(report)}><FlaskConical />带入回测</Button>
                     <Button variant="outline" size="sm" onClick={() => void exportCsv('trades')} disabled={exporting !== null}><ArrowDownToLine />{exporting === 'trades' ? '导出中' : '导出成交'}</Button>
                     <Button variant="outline" size="sm" onClick={() => void exportCsv('orders')} disabled={exporting !== null}><ArrowDownToLine />{exporting === 'orders' ? '导出中' : '导出委托'}</Button>
                     <Button variant="outline" size="sm" onClick={() => { window.location.hash = `#/backtest/${encodeURIComponent(report.id)}/perf`; }}><Gauge />耗时分析</Button>
@@ -3091,19 +3119,30 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
               </div>
               {reportListLoading && !reportList ? <div className="px-4 pb-4"><Loading label="正在载入回测报告" /></div> : (
                 <Table>
-                  <TableHeader><TableRow><TableHead className="w-8"><input type="checkbox" aria-label="全选当前页报告" className="size-3.5 accent-primary align-middle" checked={(reportList?.items.length ?? 0) > 0 && (reportList?.items ?? []).every((item) => reportSelection.has(item.id))} onChange={toggleSelectAllReports} disabled={reportListLoading} /></TableHead><TableHead>Report ID</TableHead><TableHead>名称</TableHead><TableHead>状态</TableHead><TableHead>创建时间</TableHead><TableHead>操作</TableHead></TableRow></TableHeader>
+                  <TableHeader><TableRow>
+                    <TableHead className="w-8"><input type="checkbox" aria-label="全选当前页报告" className="size-3.5 accent-primary align-middle" checked={(reportList?.items.length ?? 0) > 0 && (reportList?.items ?? []).every((item) => reportSelection.has(item.id))} onChange={toggleSelectAllReports} disabled={reportListLoading} /></TableHead>
+                    <TableHead>Report ID</TableHead><TableHead>名称</TableHead><TableHead>状态</TableHead>
+                    <TableHead className="text-right" title="年化收益率，TWR 时间加权口径；与报告详情一致">年化收益</TableHead>
+                    <TableHead className="text-right" title="总收益率，与报告详情一致">总收益</TableHead>
+                    <TableHead className="text-right" title="各阶段埋点累计耗时（非墙钟运行时长）；旧报告未埋点显示 —">总耗时</TableHead>
+                    <TableHead>创建时间</TableHead><TableHead>操作</TableHead>
+                  </TableRow></TableHeader>
                   <TableBody>
-                    {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={6} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
+                    {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={9} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell><input type="checkbox" aria-label={`选择报告 ${item.name}`} className="size-3.5 accent-primary align-middle" checked={reportSelection.has(item.id)} onChange={() => toggleReportSelection(item.id)} /></TableCell>
                         <TableCell><code className="font-mono text-[10px] text-muted-foreground" title={item.id}>{item.id}</code></TableCell>
                         <TableCell><strong className="text-[12px]">{item.name}</strong></TableCell>
                         <TableCell><Badge tone={lower(item.status) === 'completed' ? 'green' : 'neutral'}>{statusLabel(item.status)}</Badge></TableCell>
+                        <TableCell className={cn('text-right font-mono text-[12px]', item.annualized_return != null && (item.annualized_return >= 0 ? 'text-destructive' : 'text-success'))} title="年化收益率（TWR 口径）">{signedPercent(item.annualized_return)}</TableCell>
+                        <TableCell className={cn('text-right font-mono text-[12px]', item.total_return != null && (item.total_return >= 0 ? 'text-destructive' : 'text-success'))} title="总收益率">{signedPercent(item.total_return)}</TableCell>
+                        <TableCell className="text-right font-mono text-[12px] text-muted-foreground" title="埋点累计耗时，点击「查看」后可进耗时分析页看各阶段">{formatPerfMs(item.perf_total_ms)}</TableCell>
                         <TableCell className="text-[12px]">{dateTime(item.created_at)}</TableCell>
                         <TableCell>
                           <div className="flex items-center gap-1">
-                            <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => void loadReport(item.id)} disabled={deletingId === item.id}>查看</button>
-                            <button className="rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10" type="button" onClick={() => setPendingDelete({ id: item.id, name: item.name })} disabled={deletingId === item.id}>{deletingId === item.id ? '删除中' : '删除'}</button>
+                            <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => void loadReport(item.id)} disabled={deletingId === item.id || applyingReportId === item.id}>查看</button>
+                            <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => void applyReportFromList(item.id)} disabled={deletingId === item.id || applyingReportId !== null}>{applyingReportId === item.id ? '带入中' : '带入回测'}</button>
+                            <button className="rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10" type="button" onClick={() => setPendingDelete({ id: item.id, name: item.name })} disabled={deletingId === item.id || applyingReportId === item.id}>{deletingId === item.id ? '删除中' : '删除'}</button>
                           </div>
                         </TableCell>
                       </TableRow>

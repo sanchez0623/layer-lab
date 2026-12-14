@@ -999,6 +999,12 @@ export interface BacktestSummary {
   status: string;
   created_at: string;
   dataset_id?: string;
+  /** 列表摘要：年化收益率（TWR 口径）；旧报告 / 缺指标为 null，展示「—」。 */
+  annualized_return?: number | null;
+  /** 列表摘要：总收益率（顶层口径，与报告详情一致）；旧报告为 null。 */
+  total_return?: number | null;
+  /** 列表摘要：埋点累计耗时（毫秒）；旧报告未埋点为 null。 */
+  perf_total_ms?: number | null;
   metrics?: Partial<ReportMetrics>;
   [key: string]: unknown;
 }

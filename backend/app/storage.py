@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import zlib
@@ -35,6 +36,35 @@ def _equity_quantity(value: Any) -> int | None:
 # - 新行：zlib 压缩字节流（首字节 0x78）
 # - 旧行（升级前写入）：明文 JSON 文本，直接按文本解析
 _REPORT_ZLIB_MAGIC = 0x78
+
+
+def _summary_float(value: Any) -> float | None:
+    """列表摘要数值归一化：None / NaN / 非数值 → None，前端据此显示「—」。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _summary_metrics(report: dict[str, Any]) -> tuple[float | None, float | None]:
+    """回测列表两列收益的单一口径：总收益取顶层，年化优先 TWR 块。
+
+    与详情页一致：总收益 = ``metrics.total_return``；年化 = ``cashflow_adjusted.annualized_return``
+    优先，缺块 / 缺值时回退顶层 ``metrics.annualized_return``（旧报告无 TWR 块）。
+    """
+    metrics = report.get("metrics")
+    if not isinstance(metrics, dict):
+        return None, None
+    cfa = metrics.get("cashflow_adjusted")
+    annualized = None
+    if isinstance(cfa, dict):
+        annualized = _summary_float(cfa.get("annualized_return"))
+    if annualized is None:
+        annualized = _summary_float(metrics.get("annualized_return"))
+    return annualized, _summary_float(metrics.get("total_return"))
 
 
 def _compress_report_payload(text: str) -> bytes:
@@ -109,7 +139,10 @@ class SQLiteStorage:
                 );
                 CREATE TABLE IF NOT EXISTS backtests (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
-                    created_at TEXT NOT NULL, payload TEXT NOT NULL
+                    created_at TEXT NOT NULL, payload TEXT NOT NULL,
+                    -- 列表摘要冗余列：写入时从 metrics 物化，旧报告由列表读取时按需回填；
+                    -- 不进 payload，列表无需解压 / 解析十几 MB 的大报告。
+                    annualized_return REAL, total_return REAL
                 );
                 CREATE TABLE IF NOT EXISTS paper_accounts (
                     id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL
@@ -197,6 +230,15 @@ class SQLiteStorage:
                     )
                 except sqlite3.OperationalError:
                     pass  # 列已存在
+            # 回测列表摘要列：旧库补列后值为 NULL，由 query_backtests 按页惰性回填，
+            # 不需要一次性解压全量 payload（线上库可能很大）。
+            for column in ("annualized_return", "total_return"):
+                try:
+                    connection.execute(
+                        f"ALTER TABLE backtests ADD COLUMN {column} REAL"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # 列已存在
 
     def get_setting(self, key: str) -> str | None:
         with self._connect() as connection:
@@ -234,10 +276,16 @@ class SQLiteStorage:
 
     def save_backtest(self, report: dict[str, Any]) -> None:
         payload = _compress_report_payload(json.dumps(report, ensure_ascii=False, allow_nan=False))
+        annualized, total = _summary_metrics(report)
         with self._lock, self._connect() as connection:
             connection.execute(
-                "INSERT OR REPLACE INTO backtests(id,name,status,created_at,payload) VALUES(?,?,?,?,?)",
-                (report["id"], report["name"], report["status"], report["created_at"], sqlite3.Binary(payload)),
+                "INSERT OR REPLACE INTO backtests"
+                "(id,name,status,created_at,payload,annualized_return,total_return)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (
+                    report["id"], report["name"], report["status"], report["created_at"],
+                    sqlite3.Binary(payload), annualized, total,
+                ),
             )
 
     def get_backtest(self, backtest_id: str) -> dict[str, Any] | None:
@@ -250,10 +298,12 @@ class SQLiteStorage:
     def query_backtests(
         self, query: str | None = None, page: int = 1, page_size: int = 20
     ) -> dict[str, Any]:
-        """回测报告列表：按 Report ID / 名称筛选 + 后台分页。
+        """回测报告列表：按 Report ID / 名称筛选 + 后台分页 + 轻量指标摘要。
 
-        只查摘要列，不解析 payload：长回测单份 payload 可能达十几 MB，
-        列表若逐份读取并 JSON 解析会拖慢接口；指标与 data_info 由详情端点下发。
+        主查询只读摘要列，不解析 payload：长回测单份 payload 可能达十几 MB。
+        收益两列写入时已物化到 backtests 表；旧报告（列值 NULL）只对**当前页**解压
+        解析一次并回写，翻页逐页消化，避免一次性全库解压。总耗时从 perf_logs 按当前页
+        ID 聚合（走 idx_perf_logs_backtest 索引），与耗时分析页同一口径。
         """
         where = ""
         args: list[Any] = []
@@ -266,17 +316,57 @@ class SQLiteStorage:
             args = [pattern, pattern]
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT id,name,status,created_at FROM backtests{where} ORDER BY created_at DESC,id",
+                "SELECT id,name,status,created_at,annualized_return,total_return,payload"
+                f" FROM backtests{where} ORDER BY created_at DESC,id",
                 args,
             ).fetchall()
+        payloads = {row["id"]: row["payload"] for row in rows}
         headers = [
             {
                 "id": row["id"], "name": row["name"],
                 "status": row["status"], "created_at": row["created_at"],
+                "annualized_return": _summary_float(row["annualized_return"]),
+                "total_return": _summary_float(row["total_return"]),
             }
             for row in rows
         ]
-        return paginate(headers, page=page, page_size=page_size)
+        result = paginate(headers, page=page, page_size=page_size)
+        items: list[dict[str, Any]] = result["items"]
+
+        # 旧报告惰性回填：只处理当前页、只在缺值时解压 payload；写库持锁与并发落库互斥。
+        missing = [item for item in items
+                   if item["annualized_return"] is None or item["total_return"] is None]
+        if missing:
+            with self._lock, self._connect() as connection:
+                for item in missing:
+                    try:
+                        report = json.loads(_decompress_report_payload(payloads[item["id"]]))
+                    except (ValueError, TypeError, zlib.error):
+                        continue  # 损坏 / 空 payload：保持 None，前端显示「—」
+                    annualized, total = _summary_metrics(report)
+                    if item["annualized_return"] is None:
+                        item["annualized_return"] = annualized
+                    if item["total_return"] is None:
+                        item["total_return"] = total
+                    connection.execute(
+                        "UPDATE backtests SET annualized_return=?,total_return=? WHERE id=?",
+                        (item["annualized_return"], item["total_return"], item["id"]),
+                    )
+
+        # 总耗时：按当前页 ID 一次聚合，缺埋点的旧报告映射不到，保持 None。
+        perf_total: dict[str, float] = {}
+        if items:
+            placeholders = ",".join("?" for _ in items)
+            with self._connect() as connection:
+                perf_rows = connection.execute(
+                    f"SELECT backtest_id, SUM(total_ms) AS ms FROM backtest_perf_logs"
+                    f" WHERE backtest_id IN ({placeholders}) GROUP BY backtest_id",
+                    [item["id"] for item in items],
+                ).fetchall()
+            perf_total = {row["backtest_id"]: float(row["ms"] or 0.0) for row in perf_rows}
+        for item in items:
+            item["perf_total_ms"] = perf_total.get(item["id"])
+        return result
 
     def delete_backtest(self, backtest_id: str) -> bool:
         """删除回测报告，并级联清理同 ID 的后台任务与断点。

@@ -61,8 +61,15 @@ def test_list_backtests_paginated_envelope(api):
     assert body["total_pages"] == 1
     assert body["has_prev"] is False and body["has_next"] is False
     assert [item["id"] for item in body["items"]] == ["bt-gamma-003", "bt-beta-002", "bt-alpha-001"]
-    # 列表只下发轻量摘要，不解析 / 传输大 payload 与指标。
-    assert set(body["items"][0]) == {"id", "name", "status", "created_at"}
+    # 列表只下发轻量摘要（收益两列为物化列、耗时按页聚合），不解析 / 传输大 payload。
+    assert set(body["items"][0]) == {
+        "id", "name", "status", "created_at",
+        "annualized_return", "total_return", "perf_total_ms",
+    }
+    # 最小报告没有 metrics / 耗时埋点：三列均为 null，前端显示「—」。
+    assert body["items"][0]["annualized_return"] is None
+    assert body["items"][0]["total_return"] is None
+    assert body["items"][0]["perf_total_ms"] is None
 
 
 def test_search_by_name_and_report_id(api):
@@ -304,3 +311,97 @@ def test_buy_hold_benchmarks_empty_timeline_and_insufficient_bars():
         ["2025-01-02"],
     )
     assert result[0]["return"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 列表新增列：年化收益 / 总收益 / 总耗时（v3.19.1）
+# ---------------------------------------------------------------------------
+
+def test_list_summary_metrics_materialized_on_save(api):
+    """新报告落库即物化两列；年化取 TWR 口径、总收益取顶层，与详情页一致。"""
+    application, client = api
+    report = _report("bt-metrics", "收益口径校验")
+    report["metrics"] = {
+        "annualized_return": 0.10,
+        "total_return": 0.25,
+        "cashflow_adjusted": {"annualized_return": 0.12, "total_return": 0.30},
+    }
+    application.state.storage.save_backtest(report)
+
+    item = client.get("/api/backtests").json()["items"][0]
+    assert item["annualized_return"] == pytest.approx(0.12)   # TWR 优先
+    assert item["total_return"] == pytest.approx(0.25)        # 顶层总收益
+    assert item["perf_total_ms"] is None
+
+    # 无 TWR 块时回退顶层年化（旧报告口径）。
+    report["metrics"].pop("cashflow_adjusted")
+    application.state.storage.save_backtest(report)
+    item = client.get("/api/backtests").json()["items"][0]
+    assert item["annualized_return"] == pytest.approx(0.10)
+
+
+def test_list_summary_backfills_legacy_only_current_page(api):
+    """旧报告冗余列为 NULL：首次访问当前页解压回填（含损坏行降级），二次不再重复解析。"""
+    application, client = api
+    storage = application.state.storage
+    old = _report("bt-old", "旧报告")
+    old["metrics"] = {"annualized_return": 0.08, "total_return": 0.15}
+    storage.save_backtest(old)
+    # 模拟历史库：payload 完整但摘要列为 NULL（埋点表独立保留）。
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET annualized_return=NULL,total_return=NULL WHERE id=?",
+            ("bt-old",),
+        )
+    storage.save_perf_logs("bt-old", {
+        "fetch_daily": {"count": 3, "total_seconds": 1.5, "max_seconds": 0.7},
+        "replay": {"count": 1, "total_seconds": 0.5, "max_seconds": 0.5},
+    })
+
+    first = client.get("/api/backtests").json()["items"][0]
+    assert first["annualized_return"] == pytest.approx(0.08)
+    assert first["total_return"] == pytest.approx(0.15)
+    assert first["perf_total_ms"] == pytest.approx(2000.0)  # 两阶段合计
+
+    # 已回填：把 payload 改成损坏内容也应当继续用冗余列，证明二次访问不再解析。
+    with storage._connect() as connection:
+        connection.execute("UPDATE backtests SET payload=? WHERE id=?", (b"corrupt", "bt-old"))
+    second = client.get("/api/backtests").json()["items"][0]
+    assert second["annualized_return"] == pytest.approx(0.08)
+    assert second["total_return"] == pytest.approx(0.15)
+    assert second["perf_total_ms"] == pytest.approx(2000.0)
+
+
+def test_list_summary_backfill_skips_unparseable_payload(api):
+    """payload 损坏且无摘要值时保持 null，列表接口不 500。"""
+    application, client = api
+    application.state.storage.save_backtest(_report("bt-broken", "损坏报告"))
+    with application.state.storage._connect() as connection:
+        connection.execute("UPDATE backtests SET payload=? WHERE id=?", (b"corrupt", "bt-broken"))
+    item = client.get("/api/backtests").json()["items"][0]
+    assert item["annualized_return"] is None
+    assert item["total_return"] is None
+    assert item["perf_total_ms"] is None
+
+
+def test_list_summary_fields_follow_pagination_and_search(api):
+    """新增列随分页 / 搜索正确归属到对应报告，不串行。"""
+    application, client = api
+    storage = application.state.storage
+    for rid, name, annualized, total, created_at in (
+        ("bt-a", "A 实验", 0.10, 0.20, "2026-11-13T10:00:00"),
+        ("bt-b", "B 实验", -0.05, -0.08, "2026-11-13T11:00:00"),
+    ):
+        report = _report(rid, name, created_at)
+        report["metrics"] = {"annualized_return": annualized, "total_return": total}
+        storage.save_backtest(report)
+
+    all_items = client.get("/api/backtests?page_size=1").json()["items"]
+    assert all_items[0]["id"] == "bt-b"
+    assert all_items[0]["annualized_return"] == pytest.approx(-0.05)
+    assert all_items[0]["total_return"] == pytest.approx(-0.08)
+
+    searched = client.get("/api/backtests?q=A%20%E5%AE%9E%E9%AA%8C").json()["items"]
+    assert searched[0]["id"] == "bt-a"
+    assert searched[0]["annualized_return"] == pytest.approx(0.10)
+    assert searched[0]["total_return"] == pytest.approx(0.20)
