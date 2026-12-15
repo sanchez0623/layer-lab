@@ -421,6 +421,13 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [reportQuery, setReportQuery] = useState('');
   const [reportListLoading, setReportListLoading] = useState(false);
   const [reportListVersion, setReportListVersion] = useState(0);
+  // 「用户当前是否正停在报告详情看某份报告」的实时镜像。settleJob 由轮询 interval 的闭包调用，
+  // 直接读 workspaceTab/viewingReport/report state 会拿到建 interval 时的过期快照，故用 ref 同步。
+  // 用途：后台新回测完成时，不抢占用户正在看的旧报告详情，只刷新列表 + toast 提示。
+  const viewStateRef = useRef({ tab: workspaceTab, viewing: viewingReport, reportId: (report?.id ?? null) as string | null });
+  useEffect(() => {
+    viewStateRef.current = { tab: workspaceTab, viewing: viewingReport, reportId: report?.id ?? null };
+  }, [workspaceTab, viewingReport, report?.id]);
   // 批次结果列表（报告页入口）：已完成的多账户作业，点行进批次横评。
   const [batchList, setBatchList] = useState<BacktestJobView[]>([]);
   const [batchListLoading, setBatchListLoading] = useState(false);
@@ -922,7 +929,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     }
   };
 
-  /** 作业到达终态后的收尾：COMPLETED 拉全量报告并切到报告详情；终态保留在 jobView 供继续/放弃，直到用户处理。 */
+  /** 作业到达终态后的收尾：COMPLETED 拉全量报告并切到报告详情；终态保留在 jobView 供继续/放弃，直到用户处理。
+   *  抢视图前先看用户当前是否正停在另一份报告详情：是则只刷新列表 + toast 提示，不打断阅读。 */
   const settleJob = async (view: BacktestJobView) => {
     stopPolling();
     jobIdRef.current = view.id;
@@ -930,31 +938,46 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setRunning(false);
     if (view.status === 'COMPLETED') {
       settledJobIdsRef.current.add(view.id);
+      // 新报告是最新一份：清空搜索并刷新列表，返回列表时立即可见（无论是否跳转都要做）。
+      const refreshList = () => {
+        setReportSearch('');
+        setReportQuery('');
+        setReportPage(1);
+        setReportListVersion((current) => current + 1);
+      };
+      // 实时读取（非闭包快照）：用户正停在报告 tab 的某份详情上 → 不抢占视图。
+      const { tab, viewing, reportId } = viewStateRef.current;
+      const busyReadingReport = tab === 'reports' && viewing && !!reportId;
       if (view.result?.batch) {
+        if (busyReadingReport) {
+          // 多账户新作业完成，但用户在看旧报告详情：只刷新列表让批次入口可见，不切到横评。
+          refreshList();
+          toast.success(`多账户回测「${view.name || '新回测'}」已完成，可到批次结果查看。`);
+          return;
+        }
         // 多账户作业：job_id 不是报告 id（每账户各有一份报告），切到「批次结果」模块展示横评，
         // 用户从横评里逐账户「查看报告」再进详情。同步进 URL hash，刷新/分享可停留。
         loadedBatchRef.current = view.id; // 已就绪，hash 回流时批次路由 effect 跳过重复拉取
         setBatchResult(view.result);
         setBatchHash(view.id);
         setWorkspaceTab('batches');
-        setReportSearch('');
-        setReportQuery('');
-        setReportPage(1);
-        setReportListVersion((current) => current + 1);   // N 份新报告落库，回列表即可见
+        refreshList();
         return;
       }
       try {
         const result = await api.backtest(view.id);
+        // 用户正在看另一份报告详情（reportId 与本次完成的不同）：不覆盖、不跳 hash、不切 tab。
+        if (busyReadingReport && reportId !== result.id) {
+          refreshList();
+          toast.success(`回测「${result.name || view.name || '新回测'}」已完成，可到报告列表查看。`);
+          return;
+        }
         setReport(result);
         setViewingReport(true);
         setWorkspaceTab('reports');
         setTableTab('trades');
         setBacktestHash(result.id); // 新报告详情也映射进 URL，刷新可停留
-        // 新报告是最新一份：清空搜索并刷新列表，返回列表时立即可见。
-        setReportSearch('');
-        setReportQuery('');
-        setReportPage(1);
-        setReportListVersion((current) => current + 1);
+        refreshList();
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : '回测报告读取失败。');
       }
