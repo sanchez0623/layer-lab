@@ -873,7 +873,10 @@ class LayeredTStrategy(Strategy):
                 return []
             if not self.daily_entry_gate_open(index_history):
                 return []
-            return [self._buy_request(bar, self._installment_amount(account, 0), "换票日首笔")]
+            amount = self._installment_amount(account, 0)
+            # 首仓也要让位：现金不足时先整体卖补位 ETF，回款优先到账再建个股。
+            funding = self._beta_funding_requests(account, amount)
+            return [*funding, self._buy_request(bar, amount, "换票日首笔")]
         if (
             position.permanent_qty <= 0 or self.last_add_price is None
             or self.last_add_session is None or account.sequence_index >= 16
@@ -887,11 +890,9 @@ class LayeredTStrategy(Strategy):
         signal = self._add_signal(history, account)
         if signal and not self._add_cap_blocked(account):
             amount = self._installment_amount(account, account.sequence_index)
-            # 个股优先、ETF 补流动性（并存模式）：现金不足时先卖 ETF 套钱（排在 BUY 前）。
-            funding = self._beta_funding_request(account, amount)
-            if funding is not None:
-                return [funding, self._buy_request(bar, amount, signal)]
-            return [self._buy_request(bar, amount, signal)]
+            # 个股优先：现金不足时先整体卖补位 ETF 套钱（排在 BUY 前，回款先到账）。
+            funding = self._beta_funding_requests(account, amount)
+            return [*funding, self._buy_request(bar, amount, signal)]
         return []
 
     def _add_cap_blocked(self, account: BrokerAccount) -> bool:
@@ -909,57 +910,55 @@ class LayeredTStrategy(Strategy):
         budget = float(self.config.max_invested_pct) * float(account.equity)
         return float(account.permanent_cost) >= budget
 
-    def _beta_funding_request(self, account: BrokerAccount, needed_amount: float) -> OrderRequest | None:
-        """个股优先、ETF 补流动性（并存模式）：个股买入现金不足时卖 ETF 套钱补缺口。
+    def _beta_funding_requests(self, account: BrokerAccount, needed_amount: float) -> list[OrderRequest]:
+        """个股优先：买入现金不足时，先让位卖出 ETF 腾现金（返回排在个股 BUY 之前的卖单）。
 
-        新双腿预算语义下个股腿可满仓（max_invested_pct 可到 1.0），ETF 底仓是个股的
-        资金储备池——被个股挤占时让位。当一笔个股买入（加仓/首仓）的 ``needed_amount``
-        超出 ``available_cash`` 时，按 ETF 现价把缺口折算成 BETA 卖出份数（向上取整到
-        step、封顶全部 T+1 可卖 BETA 仓位），返回一笔 BETA SELL。调用方须把它排在个股
-        BUY 之前：日线加仓/首仓的个股 BUY 是 NEXT_OPEN（次开执行），而本 ETF 卖单在
-        回测日循环里随隔夜 NEXT_OPEN 先于个股次开撮合（backtest.py「卖出回款优先到账」），
-        共用同一现金池的 broker 因此能在个股买单成交前拿到回款。
+        两套语义：
+        - cash_parking（补位 ETF）：**整体卖出全部补位腿**。停车场是临时资金位，
+          个股要用钱就必须全部退出，不留零碎尾巴。可与个股共存，靠这里保证资金优先。
+        - 旧并存模式（etf_beta_coexist）：按缺口部分卖主腿，保持老行为不变。
 
-        仅在 ``etf_beta_coexist=True``（并存模式，个股持仓期间仍持 ETF）且确有缺口时发单；
-        互斥模式（默认）选到个股已先清 ETF、持仓期间无 ETF 可卖，返回 None。缺口 ≤0 /
-        无 BETA 仓位 / 无有效价 → None。份数不足板块最小申报（min_qty）则放弃（凑不出整手）。
+        两笔单都是 NEXT_OPEN；回测主循环先撮合 ETF 隔夜单（卖出回款到账），再撮合
+        个股 NEXT_OPEN 买单（backtest.py「卖出回款优先到账」），因此个股买单能拿到回款。
         """
-        if not self.config.etf_beta_coexist:
-            return None
-        # 双 ETF 互补时卖「实际持有 BETA 份额的那条腿」：主腿默认，防御腿开启后
-        # 按持仓反查，避免并存模式下误卖一个空仓位而漏掉真正的资金来源。
-        candidates = [self.config.etf_symbol]
-        if self.config.etf_defensive_enabled:
-            configured = list(self.config.etf_defensive_symbols or [])
-            if not configured and self.config.etf_defensive_symbol:
-                configured = [self.config.etf_defensive_symbol]
-            candidates.extend(configured)
-        symbol, position, sellable = "", None, 0
-        for candidate in candidates:
-            held = account.positions.get(candidate)
-            count = held.beta_sellable_qty if held else 0
-            if count > 0:
-                symbol, position, sellable = candidate, held, count
-                break
-        if sellable <= 0:
-            return None
-        price = float(position.last_price or 0.0)
-        if price <= 0:
-            return None
         # 1.002 预留费用，与 broker/_beta_target_quantity 的「留 0.2% 给费用」口径一致。
         gap = needed_amount * 1.002 - float(account.available_cash)
         if gap <= 0:
-            return None
-        rules = rules_for(symbol)
+            return []
+
+        # ---- cash_parking：整体卖出全部补位腿 ----
+        if self.config.etf_defensive_enabled:
+            orders: list[OrderRequest] = []
+            for symbol in (self.config.etf_defensive_symbols or []):
+                held = account.positions.get(symbol)
+                count = held.beta_sellable_qty if held else 0
+                if count > 0:
+                    orders.append(OrderRequest(
+                        symbol=symbol, side="SELL", quantity=count, purpose="BETA",
+                        execution_mode="NEXT_OPEN", reason="个股买入现金不足，补位ETF整体让位",
+                    ))
+            return orders
+
+        # ---- 旧并存模式：按缺口部分卖主腿（保持兼容）----
+        if not self.config.etf_beta_coexist:
+            return []
+        held = account.positions.get(self.config.etf_symbol)
+        sellable = held.beta_sellable_qty if held else 0
+        if sellable <= 0:
+            return []
+        price = float(held.last_price or 0.0)
+        if price <= 0:
+            return []
+        rules = rules_for(self.config.etf_symbol)
         step = rules.step or 100
         min_qty = rules.min_qty or step
         quantity = min(int(math.ceil(gap / price / step) * step), sellable)
         if quantity < min_qty:
-            return None
-        return OrderRequest(
-            symbol=symbol, side="SELL", quantity=quantity, purpose="BETA",
+            return []
+        return [OrderRequest(
+            symbol=self.config.etf_symbol, side="SELL", quantity=quantity, purpose="BETA",
             execution_mode="NEXT_OPEN", reason="个股买入现金不足，卖ETF补流动性",
-        )
+        )]
 
     def _add_signal(self, history: list[Bar], account: BrokerAccount) -> str:
         """加仓信号：浮盈右侧回撤 / 浮亏超跌A3（日线与盘中合成日线共用同一口径）。"""

@@ -14,8 +14,8 @@ from statistics import mean, stdev
 from typing import Any, Callable, Literal, Sequence
 
 from .beta_sleeve import (
-    entry_allowed, exit_reason, exit_reason_from_closes, reentry_cooldown_ready,
-    target_quantity, weak_trend_entry_allowed,
+    cash_parking_entry_allowed, cash_parking_exit_reason, entry_allowed, exit_reason,
+    exit_reason_from_closes, reentry_cooldown_ready, target_quantity,
 )
 from .broker import BrokerAccount, add_position_buy_cost, allocate_ledger_on_sell
 from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, price, utc_now
@@ -1301,17 +1301,14 @@ class FunnelRotationBacktest:
         # （beta_sleeve，模拟盘复用），ETF 成交记 BETA 账本，不占轮动序列。
         self.etf_enabled = bool(self.config.etf_beta_enabled)
         self.etf_symbol = self.config.etf_symbol
-        # 双 ETF 互补（A 弱势补位）：默认关闭，老配置仍是单一 159915 腿。
-        # 同一时刻最多持一条 ETF；防御腿走弱才补位，主腿恢复后切回。
+        # 补位 ETF（cash_parking）：默认关闭，老配置仍是单一 159915 腿。
+        # 个股与 159915 双空仓 → T+1 等权买入；159915 要买 / 个股资金不足 → 整体让位。
         self.etf_defensive_enabled = bool(
             self.etf_enabled and self.config.etf_defensive_enabled
         )
-        self.etf_defensive_symbol = str(self.config.etf_defensive_symbol or "").strip().lower()
-        # 多选补位标的：列表优先；空列表回落旧的单标的字段（兼容已落库的单补位回测）。
-        configured = list(self.config.etf_defensive_symbols or [])
-        if not configured and self.etf_defensive_enabled and self.etf_defensive_symbol:
-            configured = [self.etf_defensive_symbol]
-        self.etf_defensive_symbols: tuple[str, ...] = tuple(dict.fromkeys(configured))
+        self.etf_defensive_symbols: tuple[str, ...] = tuple(dict.fromkeys(
+            list(self.config.etf_defensive_symbols or [])
+        ))
         self.etf_bars: list[Bar] = []
         self.etf_bars_by_date: dict[str, Bar] = {}
         # 全部 ETF 标的的日线：symbol → {date: Bar}；主腿也登记在此，统一取价入口。
@@ -1478,10 +1475,10 @@ class FunnelRotationBacktest:
                     by_date[bar.date] = list(rolling[-250:])
                 self._defensive_closes_upto[symbol] = by_date
                 self.warnings.append(
-                    f"弱势补位候选 {symbol}：创业板指<{self.config.etf_defensive_weak_ma_days}日线 且 "
-                    f"自身>{self.config.etf_defensive_entry_ma_days}日线才补位，"
-                    f"自身<{self.config.etf_defensive_exit_ma_days}日线或创业板转强切回主腿"
-                    f"（数据源 {source}）"
+                    f"补位 ETF（cash_parking）{symbol}：个股与159915双空仓次日等权买入，"
+                    f"自身硬止损 {self.config.etf_defensive_hard_stop_pct * 100:.1f}% 或"
+                    f"跌破 {self.config.etf_defensive_exit_ma_days} 日线出场，"
+                    f"主腿恢复/个股资金不足时整体让位（数据源 {source}）"
                 )
                 continue
             # ---- 主 ETF 原有口径（保持不变）--------------------------------
@@ -1534,14 +1531,11 @@ class FunnelRotationBacktest:
             )
         if self.etf_defensive_enabled and self.etf_defensive_symbols:
             budget = float(self.config.etf_defensive_budget_pct or 0.0)
-            sizing = (
-                f"总预算=可用现金×{budget * 100:.0f}%，满足条件者等权分摊"
-                if budget > 0
-                else "沿用主腿仓位口径（单标的兼容模式）"
-            )
             self.warnings.append(
-                f"弱势补位 ETF 候选 {len(self.etf_defensive_symbols)} 只："
-                f"{'、'.join(self.etf_defensive_symbols)}；{sizing}；每只独立计算冷却"
+                f"补位 ETF（cash_parking）候选 {len(self.etf_defensive_symbols)} 只："
+                f"{'、'.join(self.etf_defensive_symbols)}；"
+                f"总预算=可用现金×{budget * 100:.0f}%，未持仓者等权分摊；"
+                f"T日选股当晚不发补位买单（避免与个股买单抢现金）"
             )
 
     def _etf_bar_for(self, day: str, symbol: str | None = None) -> Bar | None:
@@ -1566,9 +1560,18 @@ class FunnelRotationBacktest:
         """
         return [bar for bar in self._beta_index_bars() if bar.date <= day]
 
-    def _has_pending_beta(self, side: str) -> bool:
+    def _has_pending_beta(self, side: str, symbol: str | None = None) -> bool:
         return any(
             order.purpose == "BETA" and order.side == side
+            and (symbol is None or order.symbol == symbol)
+            and order.status in {"PENDING", "PARTIALLY_FILLED"}
+            for order in self.account.orders
+        )
+
+    def _has_pending_stock_buy(self) -> bool:
+        """是否有未成交的个股买单（含当日已发、次日开盘撮合的 NEXT_OPEN）。"""
+        return any(
+            order.side == "BUY" and order.purpose != "BETA"
             and order.status in {"PENDING", "PARTIALLY_FILLED"}
             for order in self.account.orders
         )
@@ -1586,13 +1589,29 @@ class FunnelRotationBacktest:
                 return symbol
         return None
 
+    def _defensive_held(self, symbol: str) -> bool:
+        position = self.account.positions.get(symbol)
+        return bool(position and position.beta_qty > 0)
+
+    def _defensive_positions(self) -> list[tuple[str, Any]]:
+        """当前持有 BETA 份额的补位腿（cash_parking 允许多只同时持有）。"""
+        return [
+            (symbol, position)
+            for symbol in self.etf_defensive_symbols
+            if (position := self.account.positions.get(symbol)) and position.beta_qty > 0
+        ]
+
     def _beta_position(self):
         symbol = self._beta_active_symbol() or self.etf_symbol
         return self.account.positions.get(symbol)
 
     def _beta_qty(self) -> int:
-        position = self._beta_position()
-        return position.beta_qty if position else 0
+        """全部 ETF 腿的 BETA 持仓合计（cash_parking 可同时持多只补位腿）。"""
+        return sum(
+            position.beta_qty
+            for position in self.account.positions.values()
+            if position.beta_qty > 0
+        )
 
     def _beta_last_exit_date(self, symbol: str | None = None) -> str | None:
         """指定 ETF 最近一次清仓日；旧成交无 symbol 时归到主腿。"""
@@ -1621,30 +1640,27 @@ class FunnelRotationBacktest:
         self, day: str, symbol: str, entry_cost: float, last_price: float,
         primary_entry_ok: bool,
     ) -> str | None:
-        """防御腿出场：自身跌破 MA / 硬止损 / 创业板转强切回主腿。
+        """补位腿出场：让位优先 → 自身硬止损 / 跌破自身 MA（cash_parking 口径）。
 
-        切回条件是「主腿此刻已满足自己的入场规则」，不是「指数刚站上 MA60」——
-        否则常出现主腿还被 MA20/不追高挡着、防御腿却被清成空仓的无效换手。
+        个股资金不足的让位由 strategy._beta_funding_request 在其 BUY 前发单，
+        这里只管主腿恢复的让位与自身风险信号，避免两处重复发单。
         """
         closes = self._defensive_closes_upto.get(symbol, {}).get(day, [])
-        reason = exit_reason_from_closes(
+        reason = cash_parking_exit_reason(
             closes, entry_cost, last_price,
             exit_ma_days=self.config.etf_defensive_exit_ma_days,
-            hard_stop_pct=self.config.etf_hard_stop_pct,
+            hard_stop_pct=self.config.etf_defensive_hard_stop_pct,
+            primary_entry_ok=primary_entry_ok,
+            stock_funding_needed=False,
         )
         if reason and reason.startswith("指数跌破"):
-            reason = f"防御ETF跌破{self.config.etf_defensive_exit_ma_days}日线"
-        if reason is None and primary_entry_ok:
-            reason = f"创业板转强，切回主ETF {self.etf_symbol}"
+            reason = f"补位ETF跌破{self.config.etf_defensive_exit_ma_days}日线"
         return reason
 
     def _manage_beta(self, day: str) -> None:
         """收盘后的 ETF 决策：先处理持仓出场/切腿，再处理空仓入场。"""
         if not self.etf_enabled:
             return
-        active = self._beta_active_symbol()
-        position = self.account.positions.get(active) if active else None
-        beta_qty = position.beta_qty if position else 0
         index_bars = self._beta_index_history(day)
         primary_entry_ok = entry_allowed(
             index_bars, self.config.etf_entry_ma_days,
@@ -1652,39 +1668,52 @@ class FunnelRotationBacktest:
             max_deviation=self.config.etf_entry_max_deviation,
             require_exit_ma=self.config.etf_entry_require_exit_ma,
         )
-        if beta_qty > 0:
-            assert active is not None and position is not None
-            etf_bar = self._etf_bar_for(day, active)
-            entry_cost = position.beta_cost / position.beta_qty if position.beta_qty else 0.0
-            last_price = etf_bar.close if etf_bar else position.last_price
-            if active == self.etf_symbol:
-                reason = exit_reason(
-                    index_bars, entry_cost, last_price,
-                    exit_ma_days=self.config.etf_exit_ma_days,
-                    hard_stop_pct=self.config.etf_hard_stop_pct,
-                )
-            else:
-                reason = self._defensive_exit_reason(
-                    day, active, entry_cost, last_price, primary_entry_ok,
-                )
+
+        # ---- 出场：主腿与补位腿分别判定（可同时持有多条补位腿）---------------
+        primary_position = self.account.positions.get(self.etf_symbol)
+        primary_qty = primary_position.beta_qty if primary_position else 0
+        if primary_qty > 0:
+            assert primary_position is not None
+            etf_bar = self._etf_bar_for(day, self.etf_symbol)
+            entry_cost = (
+                primary_position.beta_cost / primary_position.beta_qty
+                if primary_position.beta_qty else 0.0
+            )
+            last_price = etf_bar.close if etf_bar else primary_position.last_price
+            reason = exit_reason(
+                index_bars, entry_cost, last_price,
+                exit_ma_days=self.config.etf_exit_ma_days,
+                hard_stop_pct=self.config.etf_hard_stop_pct,
+            )
             if reason is None and not self.config.etf_beta_coexist \
                 and (self._has_stock_target() or self.account.has_stock_position):
-                # 互斥模式：一旦选出个股（或个股已建仓），ETF 立即清仓让位。
-                # 并存模式（etf_beta_coexist）下 ETF 只由指数均线/硬止损决定进出。
+                # 主腿仍守旧互斥口径；补位腿不受此限（可与个股共存）。
                 reason = "选到个股换仓"
-            if reason and not self._has_pending_beta("SELL"):
+            if reason and not self._has_pending_beta("SELL", self.etf_symbol):
                 self._beta_last_exit_reason = reason
-                self._submit_beta_sell(day, beta_qty, reason, symbol=active)
-            return
-        # 空仓（或并存模式下的空 beta 腿）且指数趋势向上 → 建主 beta 腿。
-        # 互斥模式要求个股腿完全空仓；并存模式不看个股，只按可用现金定额度。
+                self._submit_beta_sell(day, primary_qty, reason, symbol=self.etf_symbol)
+
+        for symbol, position in self._defensive_positions():
+            if self._has_pending_beta("SELL", symbol):
+                continue
+            etf_bar = self._etf_bar_for(day, symbol)
+            entry_cost = position.beta_cost / position.beta_qty if position.beta_qty else 0.0
+            last_price = etf_bar.close if etf_bar else position.last_price
+            reason = self._defensive_exit_reason(
+                day, symbol, entry_cost, last_price, primary_entry_ok,
+            )
+            if reason:
+                self._beta_last_exit_reason = reason
+                self._submit_beta_sell(day, position.beta_qty, reason, symbol=symbol)
+        if self._has_pending_beta("SELL"):
+            return  # 已有让位/止损卖单在途，当日不再开新仓（回款次日才到）
+        # ---- 入场：主腿优先；主腿不能买且双空仓才启用 cash_parking -----------
         if not self.config.etf_beta_coexist:
             if self.account.has_stock_position or self._has_stock_target():
                 return
         if self._has_pending_beta("BUY"):
             return
         if primary_entry_ok:
-            # 主腿优先：能买 159915 就不启用补位，避免与主腿抢预算。
             if not self._beta_cooldown_ready(day, self.etf_symbol):
                 return
             etf_bar = self._etf_bar_for(day, self.etf_symbol)
@@ -1699,49 +1728,34 @@ class FunnelRotationBacktest:
             return
         if not self.etf_defensive_enabled:
             return
-        # 补位候选：每只独立判冷却 + 「指数弱势 & 自身站上均线」；每只独立算冷却。
-        primary_closes = [bar.close for bar in index_bars]
+        # cash_parking：双空仓 + T 日未选股（含未成交个股买单）才买，不读均线。
+        if not cash_parking_entry_allowed(
+            stock_held=self.account.has_stock_position,
+            primary_held=primary_qty > 0,
+            stock_target_selected=self._has_stock_target() or self._has_pending_stock_buy(),
+        ):
+            return
+        # 已持有者不重复买；总预算在「当日仍空仓」的候选间等权分摊。
         eligible = [
-            symbol for symbol in self.etf_defensive_symbols
-            if self._beta_cooldown_ready(day, symbol)
-            and weak_trend_entry_allowed(
-                primary_closes, self.config.etf_defensive_weak_ma_days,
-                self._defensive_closes_upto.get(symbol, {}).get(day, []),
-                self.config.etf_defensive_entry_ma_days,
-            )
+            symbol for symbol in self.etf_defensive_symbols if not self._defensive_held(symbol)
         ]
         if not eligible:
             return
         budget_pct = float(self.config.etf_defensive_budget_pct or 0.0)
-        if budget_pct > 0:
-            # 多选等权：总预算 = 可用现金 × 比例（预留 0.2% 费用），
-            # 在「当日确实满足条件」的候选间平均分配，买入不足一手的标的自动放弃。
-            per_symbol_budget = self.account.available_cash / 1.002 * budget_pct / len(eligible)
-            for symbol in eligible:
-                etf_bar = self._etf_bar_for(day, symbol)
-                if etf_bar is None or etf_bar.close <= 0:
-                    continue
-                rules = rules_for(symbol)
-                qty = target_quantity(
-                    per_symbol_budget, 1.0, etf_bar.close,
-                    min_qty=rules.min_qty, step=rules.step,
-                )
-                if qty > 0:
-                    self._submit_beta_order(
-                        day, "BUY", qty, f"创业板弱势，{symbol}等权补位", symbol=symbol,
-                    )
-            return
-        # 兼容模式：老的单补位配置按主腿仓位口径买入（已落库的 A 方案回测即此口径）。
-        symbol = eligible[0]
-        etf_bar = self._etf_bar_for(day, symbol)
-        if etf_bar is None or etf_bar.close <= 0:
-            return
-        rules = rules_for(symbol)
-        qty = self._beta_target_quantity(etf_bar.close, rules.min_qty, rules.step)
-        if qty > 0:
-            self._submit_beta_order(
-                day, "BUY", qty, "创业板弱势，红利低波补位", symbol=symbol,
+        per_symbol_budget = self.account.available_cash / 1.002 * budget_pct / len(eligible)
+        for symbol in eligible:
+            etf_bar = self._etf_bar_for(day, symbol)
+            if etf_bar is None or etf_bar.close <= 0:
+                continue
+            rules = rules_for(symbol)
+            qty = target_quantity(
+                per_symbol_budget, 1.0, etf_bar.close,
+                min_qty=rules.min_qty, step=rules.step,
             )
+            if qty > 0:
+                self._submit_beta_order(
+                    day, "BUY", qty, "双空仓，cash_parking 补位", symbol=symbol,
+                )
 
     def _beta_target_quantity(self, price: float, min_qty: int, step: int) -> int:
         """beta 腿建仓份数：按权益×仓位比例，并存模式下再以可用现金封顶。
@@ -1851,9 +1865,10 @@ class FunnelRotationBacktest:
         return {
             "enabled": self.etf_enabled, "symbol": self.etf_symbol,
             "defensive_enabled": self.etf_defensive_enabled,
-            "defensive_symbol": self.etf_defensive_symbol if self.etf_defensive_enabled else None,
             "defensive_symbols": list(self.etf_defensive_symbols) if self.etf_defensive_enabled else [],
             "defensive_budget_pct": float(self.config.etf_defensive_budget_pct or 0.0),
+            "defensive_hard_stop_pct": float(self.config.etf_defensive_hard_stop_pct),
+            "defensive_exit_ma_days": int(self.config.etf_defensive_exit_ma_days),
             "by_symbol": by_symbol,
             "source": self._beta_source,
             "trade_count": len(self._beta_fills),
@@ -3299,7 +3314,11 @@ class FunnelRotationBacktest:
             held = current_symbol if current_symbol else None
             position = self.account.position(held) if held else None
             beta_position = self._beta_position()
-            beta_value = money(beta_position.beta_qty * beta_position.last_price) if beta_position else 0.0
+            # 多腿合计：主腿 + 所有补位腿（cash_parking 可同时持多只）。
+            beta_value = money(sum(
+                position.beta_qty * position.last_price
+                for position in self.account.positions.values() if position.beta_qty > 0
+            ))
             equity_curve.append({
                 "date": date_str, "equity": self.account.equity, "cash": self.account.cash,
                 "market_value": self.account.market_value,
@@ -3307,7 +3326,7 @@ class FunnelRotationBacktest:
                 "drawdown": 0.0,
                 "position_qty": position.total_qty if position else 0,
                 "symbol": held,
-                "beta_qty": beta_position.beta_qty if beta_position else 0,
+                "beta_qty": self._beta_qty(),
                 "beta_value": beta_value,
                 "beta_symbol": (
                     (self._beta_active_symbol() or self.etf_symbol)

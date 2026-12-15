@@ -151,6 +151,12 @@ class StrategyConfig:
     _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {
         "t_target_spread": "t_target_net_spread",
     }
+    # 已整体废弃的字段（weak_trend 弱势补位模式）：加载老账户/老回测快照时直接丢弃，
+    # 不进入未知键校验。老配置若开了 enabled 但没有新的 symbols，则在 from_dict /
+    # from_snapshot 里强制关掉——避免旧账户在新语义下意外自动交易（架构原则 3）。
+    _RETIRED_FIELD_KEYS: ClassVar[frozenset[str]] = frozenset({
+        "etf_defensive_symbol", "etf_defensive_entry_ma_days", "etf_defensive_weak_ma_days",
+    })
     installment_amounts: list[float] = field(
         default_factory=lambda: [100000.0] * 4 + [200000.0] * 4
         + [300000.0] * 4 + [400000.0] * 4
@@ -370,23 +376,21 @@ class StrategyConfig:
     #     代价：同一时点可能同时持有个股 + ETF，风格上更偏 beta 暴露。
     # 回测与模拟盘共用本开关（架构原则 1），随账户/回测快照生效（架构原则 3）。
     etf_beta_coexist: bool = False
-    # ---- 双 ETF 互补：弱势补位腿（红利低波 ETF）-----------------------------
-    # 默认关闭（False）：老配置/老账户逐字段零行为变化（架构原则 3）。
-    # 语义不是「替换 159915」，而是「159915 该买照买；159915 不该买且板块明确走弱时，
-    # 才在防御 ETF 自身站上均线的条件下买防御 ETF」。两条腿同一时刻最多持一条，
-    # 与主 ETF 互斥于个股（etf_beta_coexist=False 时）。
-    # 走弱判定用主 ETF 对应板块指数（创业板指）收盘 < etf_defensive_weak_ma_days 日均线；
-    # 防御腿自身的进/出场均用防御 ETF 自己的收盘价，不混用板块指数。
+    # ---- 补位 ETF（cash_parking 模式）：闲置资金停车场 -----------------------
+    # 默认关闭（False）。与已废弃的 weak_trend 模式无关，不再看创业板指弱势、
+    # 也不要求补位 ETF 自身站上均线。语义是资金管理而非择时：
+    #   入场：收盘时个股与 159915 均无持仓、且当日未选出个股 → T+1 开盘买入；
+    #   出场：159915 恢复入场 / 个股买入现金不足 → 整体让位卖出；
+    #         或自身硬止损 / 自身跌破 etf_defensive_exit_ma_days 日线。
+    # 补位 ETF 可与个股并存（独立于 etf_beta_coexist），资金让位由
+    # strategy._beta_funding_request 保证（个股买单排在补位卖单之后）。
     etf_defensive_enabled: bool = False
-    etf_defensive_symbol: str = "sh.512890"       # 红利低波 ETF（华泰柏瑞）
-    etf_defensive_entry_ma_days: int = 20
+    # 补位 ETF 自身出场均线（用补位 ETF 自己的收盘价，不混用板块指数）。
     etf_defensive_exit_ma_days: int = 20
-    etf_defensive_weak_ma_days: int = 60
-    # 多选补位 ETF：可勾选多只、相关系数不同的标的；空列表 = 回落上面的单标的字段
-    # （兼容已跑的单补位回测）。选中且满足弱势/自身均线条件的标的等权分摊预算。
+    # 补位 ETF 独立硬止损（0~1）；不复用主腿 etf_hard_stop_pct，避免调一个参数连带两条腿。
+    etf_defensive_hard_stop_pct: float = 0.06
+    # 可勾选多只、相关系数不同的标的；总预算 = 可用现金 × budget_pct，等权分摊。
     etf_defensive_symbols: list[str] = field(default_factory=list)
-    # 补位总预算 = 可用现金 × 该比例（0~0.70），再在当日满足条件的标的上等权分摊。
-    # 0 = 旧口径（单标的按 etf_position_pct × 权益），保证老配置零行为变化。
     etf_defensive_budget_pct: float = 0.0
     # ---- 盈利提现 ----------------------------------------------------------
     # 把已落袋盈利从账户现金中取出（模拟真实提现，减少可买资金与权益）。
@@ -640,41 +644,33 @@ class StrategyConfig:
             if not 2 <= value <= 250:
                 raise ValueError(f"{name} 必须在 2~250 个交易日之间")
             setattr(self, name, value)
-        # ---- 防御 ETF（弱势补位）校验：仅在开启时生效，老配置零行为变化 -----
+        # ---- 补位 ETF（cash_parking）校验：仅在开启时生效，老配置零行为变化 -----
         self.etf_defensive_enabled = bool(self.etf_defensive_enabled)
         if self.etf_defensive_enabled:
-            defensive_symbol = str(self.etf_defensive_symbol or "").strip().lower()
-            if not re.fullmatch(r"(sh|sz)\.\d{6}", defensive_symbol):
-                raise ValueError("etf_defensive_symbol 必须是 sh/sz 前缀的 6 位代码（如 sh.512890）")
-            if defensive_symbol == symbol:
-                raise ValueError("防御 ETF 不能与主 ETF 是同一标的（双 ETF 互补需要两条独立腿）")
-            self.etf_defensive_symbol = defensive_symbol
-            for name in (
-                "etf_defensive_entry_ma_days", "etf_defensive_exit_ma_days",
-                "etf_defensive_weak_ma_days",
-            ):
-                value = int(getattr(self, name))
-                if not 2 <= value <= 250:
-                    raise ValueError(f"{name} 必须在 2~250 个交易日之间")
-                setattr(self, name, value)
+            exit_ma = int(self.etf_defensive_exit_ma_days)
+            if not 2 <= exit_ma <= 250:
+                raise ValueError("etf_defensive_exit_ma_days 必须在 2~250 个交易日之间")
+            self.etf_defensive_exit_ma_days = exit_ma
+            hard_stop = float(self.etf_defensive_hard_stop_pct)
+            if not 0 < hard_stop < 1:
+                raise ValueError("etf_defensive_hard_stop_pct 必须在 (0,1) 内")
+            self.etf_defensive_hard_stop_pct = hard_stop
             symbols: list[str] = []
             for raw in self.etf_defensive_symbols or []:
                 item = str(raw or "").strip().lower()
                 if not re.fullmatch(r"(sh|sz)\.\d{6}", item):
                     raise ValueError(f"etf_defensive_symbols 含非法代码: {raw!r}")
-                # etf_defensive_symbol 是老配置的兼容字段：显式给列表时它的默认值
-                # （sh.512890）不应被误判为重复，只有与「主 ETF」相同或列表内重复才非法。
                 if item == symbol or item in symbols:
                     raise ValueError(f"etf_defensive_symbols 含重复或与主 ETF 相同的代码: {item}")
                 symbols.append(item)
+            if not symbols:
+                raise ValueError("cash_parking 模式必须至少勾选一只补位 ETF（etf_defensive_symbols）")
             if len(symbols) > 8:
                 raise ValueError("etf_defensive_symbols 最多 8 只（预算等权分摊，过多会摊薄到无意义）")
             self.etf_defensive_symbols = symbols
             budget_pct = float(self.etf_defensive_budget_pct or 0.0)
-            if not 0 <= budget_pct <= 0.70:
-                raise ValueError("etf_defensive_budget_pct 必须在 0~0.70 之间（占可用现金比例）")
-            if len(symbols) > 1 and budget_pct <= 0:
-                raise ValueError("勾选多只补位 ETF 时必须设置 etf_defensive_budget_pct > 0（等权分摊预算）")
+            if not 0 < budget_pct <= 0.70:
+                raise ValueError("etf_defensive_budget_pct 必须在 (0,0.70] 之间（占可用现金比例）")
             self.etf_defensive_budget_pct = budget_pct
         # ---- 盈利提现校验 ----------------------------------------------------
         if self.withdraw_mode not in {"none", "monthly", "per_trade"}:
@@ -761,6 +757,12 @@ class StrategyConfig:
             if old in value:
                 value.setdefault(new, value[old])
                 value.pop(old)
+        for old in cls._RETIRED_FIELD_KEYS:
+            value.pop(old, None)
+        # 老 weak_trend 快照只有单只字段、没有 symbols；丢弃后若 enabled 仍为 True，
+        # 必须关掉，否则会以「无标的的 cash_parking」抛错或意外改变旧账户行为。
+        if value.get("etf_defensive_enabled") and not value.get("etf_defensive_symbols"):
+            value["etf_defensive_enabled"] = False
         names = cls.__dataclass_fields__.keys()
         unknown = set(value) - set(names)
         if unknown:
@@ -783,6 +785,11 @@ class StrategyConfig:
             if old in merged:
                 merged.setdefault(new, merged[old])
                 merged.pop(old)
+        for old in cls._RETIRED_FIELD_KEYS:
+            merged.pop(old, None)
+        # 同 from_dict：旧 weak_trend 快照丢弃废弃字段后不得自动启用 cash_parking。
+        if merged.get("etf_defensive_enabled") and not merged.get("etf_defensive_symbols"):
+            merged["etf_defensive_enabled"] = False
         names = cls.__dataclass_fields__.keys()
         known = {key: item for key, item in merged.items() if key in names}
         return cls(**known)

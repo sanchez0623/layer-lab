@@ -62,38 +62,39 @@ def entry_allowed(
     return True
 
 
-def weak_trend_entry_allowed(
-    primary_closes: Sequence[float], weak_ma_days: int,
-    defensive_closes: Sequence[float], defensive_entry_ma_days: int,
+def cash_parking_entry_allowed(
+    *, stock_held: bool, primary_held: bool, stock_target_selected: bool,
 ) -> bool:
-    """A 方案「弱势补位」入场（纯函数，收盘后判定，次开执行）。
+    """cash_parking 入场（纯函数）：两只主力都空仓、且次日没有个股建仓计划才买。
 
-    两个条件缺一不可：
-    1. 主 ETF 对应的板块指数**明确走弱**：收盘 < weak_ma_days 日均线；
-    2. 防御 ETF **自身**站上 defensive_entry_ma_days 日均线（不借主指数信号）。
+    - ``stock_held``：收盘时个股仍有持仓；
+    - ``primary_held``：收盘时 159915 仍有 BETA 持仓；
+    - ``stock_target_selected``：当日已选出个股，T+1 开盘就要建仓——必须拦截，
+      否则补位买单与个股买单在同一天开盘抢同一笔现金（用户确认口径）。
 
-    只输入收盘序列、不依赖 Bar 对象，回测里可直接喂预计算的滚动收盘窗口。
-    样本不足一律返回 False（不用半截均线做决策）。
+    不读指数均线、不读补位 ETF 自身均线：这是「闲置资金停车场」，不是择时防守。
     """
-    if not primary_closes or not defensive_closes:
-        return False
-    weak_average = sma(primary_closes, weak_ma_days)
-    if weak_average is None or weak_average <= 0 or float(primary_closes[-1]) >= weak_average:
-        return False
-    defensive_average = sma(defensive_closes, defensive_entry_ma_days)
-    if defensive_average is None or defensive_average <= 0:
-        return False
-    return float(defensive_closes[-1]) > defensive_average
+    return not (stock_held or primary_held or stock_target_selected)
 
 
-def defensive_entry_allowed(
-    primary_index_bars: Sequence[Bar], weak_ma_days: int,
-    defensive_bars: Sequence[Bar], defensive_entry_ma_days: int,
-) -> bool:
-    """:func:`weak_trend_entry_allowed` 的 Bar 版包装，供模拟盘直接调用。"""
-    return weak_trend_entry_allowed(
-        index_closes(primary_index_bars), weak_ma_days,
-        index_closes(defensive_bars), defensive_entry_ma_days,
+def cash_parking_exit_reason(
+    defensive_closes: Sequence[float], entry_cost: float, last_price: float,
+    *, exit_ma_days: int, hard_stop_pct: float, primary_entry_ok: bool,
+    stock_funding_needed: bool,
+) -> str | None:
+    """cash_parking 出场：让位优先，其次自身硬止损 / 跌破自身 MA。
+
+    让位是「停车场」语义的核心：159915 要买、或个股买入现金不足时，补位 ETF
+    必须整体卖出腾现金——比自身技术信号优先。硬止损与 MA 出场用补位 ETF 自己的
+    收盘价，与主腿的指数信号无关。
+    """
+    if primary_entry_ok:
+        return "腾现金买159915"
+    if stock_funding_needed:
+        return "个股资金不足，补位ETF整体让位"
+    return exit_reason_from_closes(
+        defensive_closes, entry_cost, last_price,
+        exit_ma_days=exit_ma_days, hard_stop_pct=hard_stop_pct,
     )
 
 
