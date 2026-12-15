@@ -31,6 +31,7 @@
 
 | # | 文件 | 做什么 | 何时必做 |
 |---|---|---|---|
+| 0 | `frontend/src/pages/BacktestPage.tsx` `fallbackConfig` + `types.ts` `StrategyConfig` | ★ 加字段声明与默认值。前端 `mergeKnown` 只拷 `fallbackConfig` 已有键，**漏登记 = 「带入回测 / 应用预设」时该字段被静默丢弃、回落默认**（曾致同参回测 213.6% vs 225.3%）。后端字段集 ⊆ 前端键集由 `backend/tests/test_config_field_sync.py` 守卫 | **必做**（任何 StrategyConfig 字段） |
 | 1 | `backend/app/domain.py` | `StrategyConfig` dataclass 加字段 + `__post_init__` 源头校验（非法值 400） | **必做**（单一真相源） |
 | 2 | `backend/app/main.py` `AccountConfigRequest` | 加 `Optional` 字段 + Pydantic `Field` 约束（`ge/le/pattern`），模拟盘才能局部更新 | 若模拟盘要可调 |
 | 3 | `frontend/src/types.ts` `StrategyConfig` | ★ 加字段声明 + 中文注释 | **必做** |
@@ -44,8 +45,8 @@
 | 11 | `docs/agents/domain-trading.md` | 记一笔「已可视化 / 在哪调」 | 建议做 |
 | 12 | 版本号三处 | `backend/app/__init__.py` + `frontend/package.json` + `main.py FastAPI(version=)` | **必做**（AGENTS.md 铁律） |
 
-## 治本加固（待办，能把「靠 grep」升级成「靠 CI」）
+## 治本加固（能把「靠 grep」升级成「靠 CI」）
 
-1. **配置字段登记清单 + 守卫测试**：仿 `strategy.py::STRATEGY_STATE_FIELDS` + `test_strategy_state.py`（新增状态字段漏登记即红），给配置字段做一个「`AccountConfigRequest` 有的字段 → api.ts `Pick` 也得有；两边都该可调的字段 → 两页都得有控件」的断言测试。
+1. ✅ **已落地（2026-12-15）**：`backend/tests/test_config_field_sync.py` 守卫「后端 `StrategyConfig` 字段集 ⊆ 前端 fallbackConfig 键集 ⊆ types.ts 声明」，后端加字段而前端 `fallbackConfig`/`types.ts` 漏登记即 CI 红。起因：`deep_loss_threshold`/`right_drawdown_max_adds` 等 19 个字段漏登记，被 `mergeKnown` 静默丢弃致同参回测结果漂移。仍待办：**`AccountConfigRequest` ↔ api.ts `Pick` ↔ 两页控件** 的对称性断言（模拟盘可编辑字段一致性）。
 2. **禁止用 `Record<string, unknown>` 给 `updateAccountConfig` 传 patch**（`PaperPage` 现 3 处这么干），改用 `Partial<StrategyConfig>` 或依赖 `Pick`，让漏改白名单重新变成编译错误。
 3. **清理孤儿 label**：`configValidation.ts` 的 `a3_require_new_low` label 无任何控件引用，删掉以免误导后人以为它可调。

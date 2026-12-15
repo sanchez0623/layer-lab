@@ -194,6 +194,37 @@ export interface StrategyConfig {
   trailing_atr_adaptive?: boolean;
   /** ATR 自适应回撤阈值的 clamp 上限（小数，0.15 = 15%）；须大于 trailing_drawdown_pct */
   trailing_atr_cap?: number;
+
+  // ---- 以下字段前端不暴露 UI，但「带入回测 / 应用预设」必须原样带回 ----
+  // 它们与后端 StrategyConfig 对齐；漏声明会让 mergeKnown 白名单丢弃报告快照里的值。
+  /** 16 笔加仓金额序列（元）；installment_pattern 显式指定时由 __post_init__ 覆盖，None 时沿用此序列 */
+  installment_amounts?: number[];
+  /** 涨跌停幅度（小数，0.2 = 20%） */
+  limit_pct?: number;
+  /** 浮盈右侧回撤触发线（小数，0.05 = 5%） */
+  right_drawdown?: number;
+  /** 相邻两次加仓的最小交易日间隔（默认 1） */
+  min_add_gap_days?: number;
+  /** arm 的价格涨幅阈值（小数，0.1 = 10%） */
+  price_armed?: number;
+  /** disarm 的价格回落阈值（小数，0.095 = 9.5%） */
+  price_disarm?: number;
+  /** ATR 指标周期（默认 14） */
+  atr_period?: number;
+  /** 量价背离确认的 tick 数（默认 3） */
+  divergence_ticks?: number;
+  /** VWAP 回撤阈值（小数，0.04 = 4%） */
+  vwap_drawdown?: number;
+  /** 止损锚点：avg_cost=平均成本 / first_entry=首仓成本 */
+  stop_loss_anchor?: 'avg_cost' | 'first_entry';
+  /** 做T入场窗口起点（HH:MM；null=不限制） */
+  t_entry_start?: string | null;
+  /** 深亏阈值（小数，-0.08 = -8%）：浮亏深于此触发深亏处理分支 */
+  deep_loss_threshold?: number;
+  /** 做T止损（小数，-0.015 = -1.5%） */
+  t_stop_loss_pct?: number;
+  /** 最大仓位占权益比例（小数，1.0 = 满仓） */
+  max_invested_pct?: number;
 }
 
 export type StrategyDefaults = Partial<StrategyConfig> & {
