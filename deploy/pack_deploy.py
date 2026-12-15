@@ -12,7 +12,12 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = os.path.join(ROOT, "layer-lab-deploy.tar.gz")
 
 EXCLUDE_DIRS = {".git", "node_modules", "dist", ".dsh", "__pycache__",
-                ".pytest_cache", ".pnpm-store", ".workbuddy", ".sites-runtime"}
+                ".pytest_cache", ".pnpm-store", ".workbuddy", ".sites-runtime",
+                # 本地虚拟环境只用于开发/测试，服务器上 docker build 会重建；
+                # 2026-12-14 曾误打包导致 tar 膨胀到 164MB（见用户反馈）。
+                ".venv", ".venv-test"}
+# pytest 临时目录按前缀排除（名字带随机后缀）
+EXCLUDE_DIR_PREFIXES = (".pytest-tmp", "pytest-of-")
 # 运行期数据目录（相对项目根）：容器在命名卷里从零开始，不入包
 EXCLUDE_REL_DIRS = {os.path.join("backend", "data").replace(os.sep, "/")}
 EXCLUDE_FILES = {".env", ".env.local"}
@@ -28,6 +33,7 @@ def main() -> int:
         dirnames[:] = [
             d for d in dirnames
             if d not in EXCLUDE_DIRS
+            and not d.startswith(EXCLUDE_DIR_PREFIXES)
             and os.path.join(rel_dir, d).replace("\\", "/") not in EXCLUDE_REL_DIRS
         ]
         for fn in filenames:
