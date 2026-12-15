@@ -54,7 +54,13 @@
    - **部署 tar 包（通常 >50MB）→ 走下节 scp 直传，不要用本条**
    - 零散小文件：`python deploy/ecs_run.py upload <本地> <远端>`
 3. ECS 下载解包：`python deploy/ecs_run.py run "mkdir -p /root/layer-lab && tar -xzf /root/layer-lab.tar.gz -C /root/layer-lab"`
+   - ⚠️ **必须用 `-C /root/layer-lab`**：tar 包内路径无前缀（`backend/app/...`），写成
+     `cd /root && tar -xzf layer-lab.tar.gz` 会解到 `/root/backend`、`/root/frontend`，
+     部署脚本仍读 `/root/layer-lab` 的旧代码 → health 200 却是旧版本（2026-12-15 踩坑，假成功）。
 4. 一键部署（幂等，重建镜像 + 重启容器）：`python deploy/ecs_run.py run "cd /root/layer-lab && bash deploy/deploy_aliyun.sh"`
+   - ⚠️ **部署后必须验证容器内版本**：`docker exec layer-lab grep __version__ /app/backend/app/__init__.py`。
+     若源码没真更新，`up -d --build` 所有层 CACHED、容器不重建、版本不变；先核对第 3 步解包落点，
+     再 `docker compose -f deploy/compose.server.yaml up -d --build --force-recreate --no-deps layer-lab`。
 
 > 注意：第 4 步会**重建容器**，之前 `docker cp` 进容器的临时文件会丢，别依赖容器内残留文件。
 
