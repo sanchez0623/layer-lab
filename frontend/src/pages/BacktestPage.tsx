@@ -180,6 +180,31 @@ const fallbackConfig: StrategyConfig = {
   // 同样必须登记在 fallbackConfig（与后端 domain.py 默认值一致）。
   trailing_atr_adaptive: true,
   trailing_atr_cap: 0.15,
+
+  // ---- 以下字段前端不暴露 UI（高级/内部参数），但必须登记在 fallbackConfig ----
+  // 否则 mergeKnown 的「只拷 base 已有键」会把报告快照/预设里的这些值静默丢弃，
+  // 导致「带入回测」表面同参、实际回落默认值（曾致 deep_loss_threshold/right_drawdown_max_adds
+  // 被悄悄改写，同参回测结果 213.6% vs 225.3%）。值必须与后端 StrategyConfig 默认值一致，
+  // 由 backend/tests/test_config_field_sync.py 守卫字段集对齐。
+  installment_amounts: [100000, 100000, 100000, 100000, 200000, 200000, 200000, 200000, 300000, 300000, 300000, 300000, 400000, 400000, 400000, 400000],
+  t_order_amount: 100000,
+  limit_pct: 0.2,
+  right_drawdown: 0.05,
+  min_add_gap_days: 1,
+  right_drawdown_max_adds: 3,
+  right_drawdown_gap_days: 2,
+  oversold_volume_ratio: 0.8,
+  a3_require_new_low: true,
+  price_armed: 0.1,
+  price_disarm: 0.095,
+  atr_period: 14,
+  divergence_ticks: 3,
+  vwap_drawdown: 0.04,
+  stop_loss_anchor: 'avg_cost',
+  t_entry_start: null,
+  deep_loss_threshold: -0.1,
+  t_stop_loss_pct: -0.015,
+  max_invested_pct: 1.0,
 };
 
 /** 回测仅保留漏斗轮动模式（清仓后重跑选股换票）；旧的单标的模式已下线。 */
