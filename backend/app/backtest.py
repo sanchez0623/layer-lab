@@ -1577,7 +1577,7 @@ class FunnelRotationBacktest:
     def _fill_symbol(fill: dict[str, Any]) -> str:
         """旧检查点的 beta 成交没有 symbol 字段，按主腿归属（向后兼容）。"""
         return str(fill.get("symbol") or "")
-    
+
     def _beta_active_symbol(self) -> str | None:
         """当前实际持有 BETA 份额的 ETF；主腿优先，未持仓返回 None。"""
         for symbol in self._etf_symbols:
