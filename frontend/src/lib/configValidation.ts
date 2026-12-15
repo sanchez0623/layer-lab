@@ -53,6 +53,11 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   slippage_model: '滑点模型',
   impact_coefficient: '冲击系数',
   etf_symbol: 'ETF 代码',
+  etf_defensive_enabled: '弱势补位 ETF',
+  etf_defensive_symbol: '补位 ETF 代码',
+  etf_defensive_entry_ma_days: '补位入场均线',
+  etf_defensive_exit_ma_days: '补位出场均线',
+  etf_defensive_weak_ma_days: '弱势判定均线',
   etf_position_pct: 'ETF 仓位',
   etf_hard_stop_pct: 'ETF 硬止损',
   etf_entry_max_deviation: '不追高上限',
@@ -296,6 +301,23 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
       const value = config[field];
       if (value !== undefined && !(isNum(value) && value >= 2 && value <= 250)) {
         issue(field, '须为 2~250 个交易日');
+      }
+    }
+    // 弱势补位 ETF：仅开启时校验，口径与后端 StrategyConfig.__post_init__ 一致
+    if (config.etf_defensive_enabled) {
+      const defensive = (config.etf_defensive_symbol ?? '').trim().toLowerCase();
+      if (!/^(sh|sz)\.\d{6}$/.test(defensive)) {
+        issue('etf_defensive_symbol', '须为 sh/sz 前缀的 6 位代码（如 sh.512890）');
+      } else if (defensive === symbol) {
+        issue('etf_defensive_symbol', '补位 ETF 不能与主 ETF 相同');
+      }
+      for (const field of [
+        'etf_defensive_entry_ma_days', 'etf_defensive_exit_ma_days', 'etf_defensive_weak_ma_days',
+      ] as const) {
+        const value = config[field];
+        if (value !== undefined && !(isNum(value) && value >= 2 && value <= 250)) {
+          issue(field, '须为 2~250 个交易日');
+        }
       }
     }
   }

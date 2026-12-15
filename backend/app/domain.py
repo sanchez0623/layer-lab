@@ -370,6 +370,18 @@ class StrategyConfig:
     #     代价：同一时点可能同时持有个股 + ETF，风格上更偏 beta 暴露。
     # 回测与模拟盘共用本开关（架构原则 1），随账户/回测快照生效（架构原则 3）。
     etf_beta_coexist: bool = False
+    # ---- 双 ETF 互补：弱势补位腿（红利低波 ETF）-----------------------------
+    # 默认关闭（False）：老配置/老账户逐字段零行为变化（架构原则 3）。
+    # 语义不是「替换 159915」，而是「159915 该买照买；159915 不该买且板块明确走弱时，
+    # 才在防御 ETF 自身站上均线的条件下买防御 ETF」。两条腿同一时刻最多持一条，
+    # 与主 ETF 互斥于个股（etf_beta_coexist=False 时）。
+    # 走弱判定用主 ETF 对应板块指数（创业板指）收盘 < etf_defensive_weak_ma_days 日均线；
+    # 防御腿自身的进/出场均用防御 ETF 自己的收盘价，不混用板块指数。
+    etf_defensive_enabled: bool = False
+    etf_defensive_symbol: str = "sh.512890"       # 红利低波 ETF（华泰柏瑞）
+    etf_defensive_entry_ma_days: int = 20
+    etf_defensive_exit_ma_days: int = 20
+    etf_defensive_weak_ma_days: int = 60
     # ---- 盈利提现 ----------------------------------------------------------
     # 把已落袋盈利从账户现金中取出（模拟真实提现，减少可买资金与权益）。
     # 模拟盘与回测共用同一套逻辑（BrokerAccount 统一执行），配置随账户快照。
@@ -622,6 +634,23 @@ class StrategyConfig:
             if not 2 <= value <= 250:
                 raise ValueError(f"{name} 必须在 2~250 个交易日之间")
             setattr(self, name, value)
+        # ---- 防御 ETF（弱势补位）校验：仅在开启时生效，老配置零行为变化 -----
+        self.etf_defensive_enabled = bool(self.etf_defensive_enabled)
+        if self.etf_defensive_enabled:
+            defensive_symbol = str(self.etf_defensive_symbol or "").strip().lower()
+            if not re.fullmatch(r"(sh|sz)\.\d{6}", defensive_symbol):
+                raise ValueError("etf_defensive_symbol 必须是 sh/sz 前缀的 6 位代码（如 sh.512890）")
+            if defensive_symbol == symbol:
+                raise ValueError("防御 ETF 不能与主 ETF 是同一标的（双 ETF 互补需要两条独立腿）")
+            self.etf_defensive_symbol = defensive_symbol
+            for name in (
+                "etf_defensive_entry_ma_days", "etf_defensive_exit_ma_days",
+                "etf_defensive_weak_ma_days",
+            ):
+                value = int(getattr(self, name))
+                if not 2 <= value <= 250:
+                    raise ValueError(f"{name} 必须在 2~250 个交易日之间")
+                setattr(self, name, value)
         # ---- 盈利提现校验 ----------------------------------------------------
         if self.withdraw_mode not in {"none", "monthly", "per_trade"}:
             raise ValueError("withdraw_mode 必须是 none/monthly/per_trade 之一")

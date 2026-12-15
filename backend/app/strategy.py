@@ -926,9 +926,18 @@ class LayeredTStrategy(Strategy):
         """
         if not self.config.etf_beta_coexist:
             return None
-        symbol = self.config.etf_symbol
-        position = account.positions.get(symbol)
-        sellable = position.beta_sellable_qty if position else 0
+        # 双 ETF 互补时卖「实际持有 BETA 份额的那条腿」：主腿默认，防御腿开启后
+        # 按持仓反查，避免并存模式下误卖一个空仓位而漏掉真正的资金来源。
+        candidates = [self.config.etf_symbol]
+        if self.config.etf_defensive_enabled and self.config.etf_defensive_symbol:
+            candidates.append(self.config.etf_defensive_symbol)
+        symbol, position, sellable = "", None, 0
+        for candidate in candidates:
+            held = account.positions.get(candidate)
+            count = held.beta_sellable_qty if held else 0
+            if count > 0:
+                symbol, position, sellable = candidate, held, count
+                break
         if sellable <= 0:
             return None
         price = float(position.last_price or 0.0)

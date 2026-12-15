@@ -132,6 +132,13 @@ const fallbackConfig: StrategyConfig = {
   // 入场是否额外要求「同时站上出场均线」（默认开 = 防 T+1 隔日空转）。登记进 fallbackConfig，
   // 否则 mergeKnown 只拷 base 已有键，「带入回测」时报告快照里该开关会被静默丢弃（同 etf_beta_coexist 的坑）。
   etf_entry_require_exit_ma: true,
+  // 双 ETF 弱势补位：默认关闭；必须登记在 fallbackConfig，否则「带入回测」时
+  // mergeKnown 会把报告快照里的新字段静默丢弃（同 etf_beta_coexist 的坑）。
+  etf_defensive_enabled: false,
+  etf_defensive_symbol: 'sh.512890',
+  etf_defensive_entry_ma_days: 20,
+  etf_defensive_exit_ma_days: 20,
+  etf_defensive_weak_ma_days: 60,
   // 盈利提现：把已落袋盈利从账户现金中取出（真实资金离场）。默认关闭。
   withdraw_mode: 'none',
   withdraw_method: 'ratio',
@@ -2286,6 +2293,21 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <Field label="ETF 硬止损（%）" hint="ETF 价格较建仓成本回撤达到该幅度立即清仓" error={configIssues.etf_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.1} value={Number(((config.etf_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_hard_stop_pct', Number(value) / 100)} /></Field>
                         <Field label="不追高上限（偏离均线 %）" hint="指数收盘高于入场均线超过该幅度时不建仓，等回踩再买；0 关闭" error={configIssues.etf_entry_max_deviation}><NumberInput unit="%" min={0} max={50} step={0.5} value={Number(((config.etf_entry_max_deviation ?? 0) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_entry_max_deviation', Number(value) / 100)} /></Field>
                         <Field label="清仓后冷却（交易日）" hint="ETF 清仓后至少 N 个交易日内不再建仓，抑制均线附近反复打脸；0 关闭" error={configIssues.etf_reentry_cooldown_days}><NumberInput unit="日" min={0} max={60} step={1} precision={0} value={config.etf_reentry_cooldown_days ?? 0} onChange={(value) => updateConfig('etf_reentry_cooldown_days', Number(value))} /></Field>
+                      </FormGrid>
+                    )}
+                    {config.etf_beta_enabled && (
+                      <SwitchRow className="mt-1" label="弱势补位 ETF（红利低波 512890）" description="主 ETF 该买照买；仅当主 ETF 不入场且创业板指跌破弱势判定均线、补位 ETF 又站上自身均线时买入补位 ETF。两条 ETF 不会同时持仓" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
+                    )}
+                    {config.etf_beta_enabled && config.etf_defensive_enabled && (
+                      <FormGrid className="mt-2">
+                        <Field label="补位 ETF 代码" hint="默认红利低波 ETF sh.512890，须与主 ETF 不同" error={configIssues.etf_defensive_symbol}>
+                          <SelectField value={config.etf_defensive_symbol ?? 'sh.512890'} onValueChange={(value) => updateConfig('etf_defensive_symbol', value)} options={[
+                            { value: 'sh.512890', label: 'sh.512890 · 红利低波ETF华泰柏瑞' },
+                          ]} />
+                        </Field>
+                        <Field label="弱势判定均线（日）" hint="创业板指收盘跌破该均线才算明确弱势" error={configIssues.etf_defensive_weak_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_weak_ma_days ?? 60} onChange={(value) => updateConfig('etf_defensive_weak_ma_days', Number(value))} /></Field>
+                        <Field label="补位入场均线（日）" hint="补位 ETF 自身收盘站上该均线才买" error={configIssues.etf_defensive_entry_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_entry_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_entry_ma_days', Number(value))} /></Field>
+                        <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出；主 ETF 恢复入场时也会切回" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
                       </FormGrid>
                     )}
                   </div>

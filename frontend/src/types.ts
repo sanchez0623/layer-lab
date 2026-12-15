@@ -129,6 +129,16 @@ export interface StrategyConfig {
   /** 指数 beta 腿：空仓期间持有创业板 ETF，选到个股后卖出换股 */
   etf_beta_enabled?: boolean;
   etf_symbol?: string;
+  /** 双 ETF 互补：默认 false；开启后仅在主 ETF 不入场且指数走弱时用防御 ETF 补位 */
+  etf_defensive_enabled?: boolean;
+  /** 防御 ETF 代码（默认红利低波 sh.512890） */
+  etf_defensive_symbol?: string;
+  /** 防御 ETF 自身入场均线（按防御 ETF 收盘价） */
+  etf_defensive_entry_ma_days?: number;
+  /** 防御 ETF 自身出场均线 */
+  etf_defensive_exit_ma_days?: number;
+  /** 主 ETF 对应指数的走弱判定均线：收盘低于该均线才算弱势 */
+  etf_defensive_weak_ma_days?: number;
   /** ETF 仓位占账户权益比例（小数，0.2 = 20%） */
   etf_position_pct?: number;
   /** 入场趋势过滤：指数收盘站上 N 日均线才买 */

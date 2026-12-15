@@ -62,6 +62,41 @@ def entry_allowed(
     return True
 
 
+def weak_trend_entry_allowed(
+    primary_closes: Sequence[float], weak_ma_days: int,
+    defensive_closes: Sequence[float], defensive_entry_ma_days: int,
+) -> bool:
+    """A 方案「弱势补位」入场（纯函数，收盘后判定，次开执行）。
+
+    两个条件缺一不可：
+    1. 主 ETF 对应的板块指数**明确走弱**：收盘 < weak_ma_days 日均线；
+    2. 防御 ETF **自身**站上 defensive_entry_ma_days 日均线（不借主指数信号）。
+
+    只输入收盘序列、不依赖 Bar 对象，回测里可直接喂预计算的滚动收盘窗口。
+    样本不足一律返回 False（不用半截均线做决策）。
+    """
+    if not primary_closes or not defensive_closes:
+        return False
+    weak_average = sma(primary_closes, weak_ma_days)
+    if weak_average is None or weak_average <= 0 or float(primary_closes[-1]) >= weak_average:
+        return False
+    defensive_average = sma(defensive_closes, defensive_entry_ma_days)
+    if defensive_average is None or defensive_average <= 0:
+        return False
+    return float(defensive_closes[-1]) > defensive_average
+
+
+def defensive_entry_allowed(
+    primary_index_bars: Sequence[Bar], weak_ma_days: int,
+    defensive_bars: Sequence[Bar], defensive_entry_ma_days: int,
+) -> bool:
+    """:func:`weak_trend_entry_allowed` 的 Bar 版包装，供模拟盘直接调用。"""
+    return weak_trend_entry_allowed(
+        index_closes(primary_index_bars), weak_ma_days,
+        index_closes(defensive_bars), defensive_entry_ma_days,
+    )
+
+
 def reentry_cooldown_ready(
     exit_date: str | None, today: str, cooldown_days: int,
     trade_days: Sequence[str] | None,
@@ -82,6 +117,25 @@ def reentry_cooldown_ready(
     return elapsed >= int(cooldown_days)
 
 
+def exit_reason_from_closes(
+    closes: Sequence[float], entry_cost: float, last_price: float,
+    *, exit_ma_days: int, hard_stop_pct: float,
+) -> str | None:
+    """出场判定的收盘序列版：硬止损优先，其次跌破 exit_ma_days 日均线。
+
+    防御 ETF 的均线信号用**自身收盘价**，因此不能直接复用只吃指数 Bar 的
+    ``exit_reason``；把公共判定抽到这里，两种标的共用同一份口径（架构原则 1）。
+    """
+    if entry_cost > 0 and last_price > 0:
+        if last_price <= entry_cost * (1 - hard_stop_pct):
+            return f"ETF硬止损{hard_stop_pct * 100:.1f}%"
+    average = sma(closes, exit_ma_days)
+    if average is not None and closes:
+        if float(closes[-1]) < average:
+            return f"指数跌破{exit_ma_days}日线"
+    return None
+
+
 def exit_reason(
     index_bars: Sequence[Bar], entry_cost: float, last_price: float,
     *, exit_ma_days: int, hard_stop_pct: float,
@@ -91,14 +145,10 @@ def exit_reason(
     - 硬止损优先：ETF 价格较建仓成本回撤 ≥ hard_stop_pct。
     - 趋势出场：指数收盘跌破 exit_ma_days 日均线。
     """
-    if entry_cost > 0 and last_price > 0:
-        if last_price <= entry_cost * (1 - hard_stop_pct):
-            return f"ETF硬止损{hard_stop_pct * 100:.1f}%"
-    closes = index_closes(index_bars)
-    average = sma(closes, exit_ma_days)
-    if average is not None and closes[-1] < average:
-        return f"指数跌破{exit_ma_days}日线"
-    return None
+    return exit_reason_from_closes(
+        index_closes(index_bars), entry_cost, last_price,
+        exit_ma_days=exit_ma_days, hard_stop_pct=hard_stop_pct,
+    )
 
 
 def target_quantity(
