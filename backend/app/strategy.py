@@ -929,8 +929,11 @@ class LayeredTStrategy(Strategy):
         # 双 ETF 互补时卖「实际持有 BETA 份额的那条腿」：主腿默认，防御腿开启后
         # 按持仓反查，避免并存模式下误卖一个空仓位而漏掉真正的资金来源。
         candidates = [self.config.etf_symbol]
-        if self.config.etf_defensive_enabled and self.config.etf_defensive_symbol:
-            candidates.append(self.config.etf_defensive_symbol)
+        if self.config.etf_defensive_enabled:
+            configured = list(self.config.etf_defensive_symbols or [])
+            if not configured and self.config.etf_defensive_symbol:
+                configured = [self.config.etf_defensive_symbol]
+            candidates.extend(configured)
         symbol, position, sellable = "", None, 0
         for candidate in candidates:
             held = account.positions.get(candidate)

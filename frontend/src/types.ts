@@ -139,6 +139,10 @@ export interface StrategyConfig {
   etf_defensive_exit_ma_days?: number;
   /** 主 ETF 对应指数的走弱判定均线：收盘低于该均线才算弱势 */
   etf_defensive_weak_ma_days?: number;
+  /** 勾选的补位 ETF 列表（可多选、等权分摊）；空数组回落旧的单标的字段 */
+  etf_defensive_symbols?: string[];
+  /** 补位总预算占可用现金比例（0~0.70），在当日满足条件的候选间等权分摊 */
+  etf_defensive_budget_pct?: number;
   /** ETF 仓位占账户权益比例（小数，0.2 = 20%） */
   etf_position_pct?: number;
   /** 入场趋势过滤：指数收盘站上 N 日均线才买 */

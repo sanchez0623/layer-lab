@@ -42,6 +42,15 @@ import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
 import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Rolling3yPoint, Rolling3yResponse, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
+/** 弱势补位 ETF 候选（可多选）；首次回测若本地无缓存会自动联网补采日线。 */
+const DEFENSIVE_ETF_OPTIONS = [
+  { value: 'sh.512890', label: '红利低波 512890' },
+  { value: 'sh.518880', label: '黄金 ETF 518880' },
+  { value: 'sh.511010', label: '国债 ETF 511010' },
+  { value: 'sh.510300', label: '沪深300 ETF 510300' },
+  { value: 'sh.588000', label: '科创50 ETF 588000' },
+];
+
 /** 列表总耗时展示：与耗时分析页 fmtMs 同口径（毫秒 → s / ms）。 */
 const formatPerfMs = (ms?: number | null): string => {
   if (ms == null || !Number.isFinite(ms)) return '—';
@@ -139,6 +148,8 @@ const fallbackConfig: StrategyConfig = {
   etf_defensive_entry_ma_days: 20,
   etf_defensive_exit_ma_days: 20,
   etf_defensive_weak_ma_days: 60,
+  etf_defensive_symbols: [],
+  etf_defensive_budget_pct: 0.4,
   // 盈利提现：把已落袋盈利从账户现金中取出（真实资金离场）。默认关闭。
   withdraw_mode: 'none',
   withdraw_method: 'ratio',
@@ -2296,11 +2307,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       </FormGrid>
                     )}
                     {config.etf_beta_enabled && (
-                      <SwitchRow className="mt-1" label="弱势补位 ETF（红利低波 512890）" description="主 ETF 该买照买；仅当主 ETF 不入场且创业板指跌破弱势判定均线、补位 ETF 又站上自身均线时买入补位 ETF。两条 ETF 不会同时持仓" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
+                      <SwitchRow className="mt-1" label="弱势补位 ETF（可多只勾选）" description="主 ETF 该买照买；仅当主 ETF 不入场且创业板指跌破弱势判定均线、补位 ETF 又站上自身均线时买入；多选时按可用现金预算等权分摊" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
                       <FormGrid className="mt-2">
-                        <Field label="补位 ETF 代码" hint="默认红利低波 ETF sh.512890，须与主 ETF 不同" error={configIssues.etf_defensive_symbol}>
+                        <Field label="兼容旧配置：单只补位 ETF 代码" hint="默认红利低波 ETF sh.512890，须与主 ETF 不同" error={configIssues.etf_defensive_symbol}>
                           <SelectField value={config.etf_defensive_symbol ?? 'sh.512890'} onValueChange={(value) => updateConfig('etf_defensive_symbol', value)} options={[
                             { value: 'sh.512890', label: 'sh.512890 · 红利低波ETF华泰柏瑞' },
                           ]} />
@@ -2309,6 +2320,41 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <Field label="补位入场均线（日）" hint="补位 ETF 自身收盘站上该均线才买" error={configIssues.etf_defensive_entry_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_entry_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_entry_ma_days', Number(value))} /></Field>
                         <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出；主 ETF 恢复入场时也会切回" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
                       </FormGrid>
+                    )}
+                    {config.etf_beta_enabled && config.etf_defensive_enabled && (
+                      <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
+                        <div className="mb-1.5 text-xs font-medium">勾选补位 ETF（可多选，选中且满足条件的等权分摊；首次回测缺缓存会联网补采）</div>
+                        <div className="flex flex-wrap gap-2">
+                          {DEFENSIVE_ETF_OPTIONS.map((option) => {
+                            const checked = (config.etf_defensive_symbols ?? []).includes(option.value);
+                            return (
+                              <label key={option.value} className={cn('inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs', checked ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground')}>
+                                <input
+                                  type="checkbox"
+                                  className="size-3 accent-primary"
+                                  checked={checked}
+                                  onChange={(event) => {
+                                    const current = config.etf_defensive_symbols ?? [];
+                                    const next = event.target.checked
+                                      ? [...current, option.value]
+                                      : current.filter((item) => item !== option.value);
+                                    updateConfig('etf_defensive_symbols', next);
+                                    if (next.length > 0 && !config.etf_defensive_budget_pct) {
+                                      updateConfig('etf_defensive_budget_pct', 0.4);
+                                    }
+                                  }}
+                                />
+                                {option.label}
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <div className="mt-2">
+                          <Field label="补位总预算（占可用现金 %）" hint="勾选的 ETF 中，当日满足弱势+自身均线条件者平分这笔预算；0 = 旧单标的口径" error={configIssues.etf_defensive_budget_pct}>
+                            <NumberInput unit="%" min={0} max={70} step={5} value={Number(((config.etf_defensive_budget_pct ?? 0) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_defensive_budget_pct', Number(value) / 100)} />
+                          </Field>
+                        </div>
+                      </div>
                     )}
                   </div>
 

@@ -382,6 +382,12 @@ class StrategyConfig:
     etf_defensive_entry_ma_days: int = 20
     etf_defensive_exit_ma_days: int = 20
     etf_defensive_weak_ma_days: int = 60
+    # 多选补位 ETF：可勾选多只、相关系数不同的标的；空列表 = 回落上面的单标的字段
+    # （兼容已跑的单补位回测）。选中且满足弱势/自身均线条件的标的等权分摊预算。
+    etf_defensive_symbols: list[str] = field(default_factory=list)
+    # 补位总预算 = 可用现金 × 该比例（0~0.70），再在当日满足条件的标的上等权分摊。
+    # 0 = 旧口径（单标的按 etf_position_pct × 权益），保证老配置零行为变化。
+    etf_defensive_budget_pct: float = 0.0
     # ---- 盈利提现 ----------------------------------------------------------
     # 把已落袋盈利从账户现金中取出（模拟真实提现，减少可买资金与权益）。
     # 模拟盘与回测共用同一套逻辑（BrokerAccount 统一执行），配置随账户快照。
@@ -651,6 +657,25 @@ class StrategyConfig:
                 if not 2 <= value <= 250:
                     raise ValueError(f"{name} 必须在 2~250 个交易日之间")
                 setattr(self, name, value)
+            symbols: list[str] = []
+            for raw in self.etf_defensive_symbols or []:
+                item = str(raw or "").strip().lower()
+                if not re.fullmatch(r"(sh|sz)\.\d{6}", item):
+                    raise ValueError(f"etf_defensive_symbols 含非法代码: {raw!r}")
+                # etf_defensive_symbol 是老配置的兼容字段：显式给列表时它的默认值
+                # （sh.512890）不应被误判为重复，只有与「主 ETF」相同或列表内重复才非法。
+                if item == symbol or item in symbols:
+                    raise ValueError(f"etf_defensive_symbols 含重复或与主 ETF 相同的代码: {item}")
+                symbols.append(item)
+            if len(symbols) > 8:
+                raise ValueError("etf_defensive_symbols 最多 8 只（预算等权分摊，过多会摊薄到无意义）")
+            self.etf_defensive_symbols = symbols
+            budget_pct = float(self.etf_defensive_budget_pct or 0.0)
+            if not 0 <= budget_pct <= 0.70:
+                raise ValueError("etf_defensive_budget_pct 必须在 0~0.70 之间（占可用现金比例）")
+            if len(symbols) > 1 and budget_pct <= 0:
+                raise ValueError("勾选多只补位 ETF 时必须设置 etf_defensive_budget_pct > 0（等权分摊预算）")
+            self.etf_defensive_budget_pct = budget_pct
         # ---- 盈利提现校验 ----------------------------------------------------
         if self.withdraw_mode not in {"none", "monthly", "per_trade"}:
             raise ValueError("withdraw_mode 必须是 none/monthly/per_trade 之一")

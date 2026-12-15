@@ -58,6 +58,8 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   etf_defensive_entry_ma_days: '补位入场均线',
   etf_defensive_exit_ma_days: '补位出场均线',
   etf_defensive_weak_ma_days: '弱势判定均线',
+  etf_defensive_symbols: '补位 ETF 列表',
+  etf_defensive_budget_pct: '补位总预算',
   etf_position_pct: 'ETF 仓位',
   etf_hard_stop_pct: 'ETF 硬止损',
   etf_entry_max_deviation: '不追高上限',
@@ -318,6 +320,18 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
         if (value !== undefined && !(isNum(value) && value >= 2 && value <= 250)) {
           issue(field, '须为 2~250 个交易日');
         }
+      }
+      const symbols = config.etf_defensive_symbols ?? [];
+      if (symbols.some((item) => !/^(sh|sz)\.\d{6}$/.test(item.trim().toLowerCase()))) {
+        issue('etf_defensive_symbols', '每项须为 sh/sz 前缀的 6 位代码');
+      } else if (symbols.includes(symbol) || new Set(symbols).size !== symbols.length) {
+        issue('etf_defensive_symbols', '不能与主 ETF 相同或重复勾选');
+      }
+      const budgetPct = config.etf_defensive_budget_pct;
+      if (budgetPct !== undefined && !(isNum(budgetPct) && budgetPct >= 0 && budgetPct <= 0.7)) {
+        issue('etf_defensive_budget_pct', '须为 0~70% 的百分数');
+      } else if (symbols.length > 1 && !(isNum(budgetPct) && budgetPct > 0)) {
+        issue('etf_defensive_budget_pct', '多选补位 ETF 时须设置总预算 > 0');
       }
     }
   }

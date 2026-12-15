@@ -50,6 +50,7 @@ def _engine(
     engine.etf_symbol = PRIMARY
     engine.etf_defensive_enabled = defensive
     engine.etf_defensive_symbol = DEFENSIVE
+    engine.etf_defensive_symbols = (DEFENSIVE,)
     engine._beta_fills = []
     engine._beta_source = "test"
     engine._beta_coverage_start = "2025-01-02"
@@ -77,11 +78,11 @@ def _engine(
         DEFENSIVE: {bar.date: bar for bar in def_bars},
     }
     engine.etf_bars_by_date = engine.etf_bars_by_symbol[PRIMARY]
-    engine._defensive_closes_upto = {}
+    engine._defensive_closes_upto = {DEFENSIVE: {}}
     rolling: list[float] = []
     for bar in def_bars:
         rolling.append(float(bar.close))
-        engine._defensive_closes_upto[bar.date] = list(rolling[-250:])
+        engine._defensive_closes_upto[DEFENSIVE][bar.date] = list(rolling[-250:])
     return engine, account
 
 
@@ -191,3 +192,70 @@ def test_beta_summary_splits_pnl_by_symbol():
     assert summary["defensive_symbol"] == DEFENSIVE
     assert summary["by_symbol"][PRIMARY]["pnl"] == pytest.approx(8.0)
     assert summary["by_symbol"][DEFENSIVE]["pnl"] == pytest.approx(98.0)
+
+
+SECOND = "sh.518880"  # 黄金 ETF：与红利低波相关性不同，仅作多候选测试样本
+
+
+def _add_second_defensive(engine, *, strong: bool = True) -> None:
+    closes = [1.0] * 20 + ([1.05] * 10 if strong else [0.95] * 10)
+    bars = _bars(closes, SECOND)
+    engine.etf_bars_by_symbol[SECOND] = {bar.date: bar for bar in bars}
+    rolling: list[float] = []
+    by_date: dict[str, list[float]] = {}
+    for bar in bars:
+        rolling.append(float(bar.close))
+        by_date[bar.date] = list(rolling[-250:])
+    engine._defensive_closes_upto[SECOND] = by_date
+
+
+def test_multiple_defensive_config_validation():
+    cfg = StrategyConfig(
+        etf_defensive_enabled=True,
+        etf_defensive_symbols=["sh.512890", "sh.518880"],
+        etf_defensive_budget_pct=0.4,
+    )
+    assert cfg.etf_defensive_symbols == ["sh.512890", "sh.518880"]
+    with pytest.raises(ValueError, match="等权分摊"):
+        StrategyConfig(
+            etf_defensive_enabled=True,
+            etf_defensive_symbols=["sh.512890", "sh.518880"],
+        )
+    with pytest.raises(ValueError, match="重复"):
+        StrategyConfig(
+            etf_defensive_enabled=True,
+            etf_defensive_symbols=["sh.512890", "SH.512890"],
+            etf_defensive_budget_pct=0.4,
+        )
+    with pytest.raises(ValueError, match="0~0.70"):
+        StrategyConfig(
+            etf_defensive_enabled=True,
+            etf_defensive_symbols=[DEFENSIVE],
+            etf_defensive_budget_pct=0.8,
+        )
+
+
+def test_multiple_defensive_equal_split_budget():
+    engine, account = _engine()
+    _add_second_defensive(engine)
+    engine.etf_defensive_symbols = (DEFENSIVE, SECOND)
+    engine.config.etf_defensive_budget_pct = 0.4
+    engine._manage_beta("2025-03-03")
+    orders = _pending_orders(account)
+    assert {order.symbol for order in orders} == {DEFENSIVE, SECOND}
+    amounts = [order.quantity * (1.1 if order.symbol == DEFENSIVE else 1.05)
+               for order in orders]
+    # 每只各拿可用现金 × 40% / 2，差异只来自整手向下取整
+    assert max(amounts) - min(amounts) < 1000
+
+
+def test_only_eligible_defensive_splits_budget():
+    engine, account = _engine()
+    _add_second_defensive(engine, strong=False)  # 黄金 ETF 未站上自身 MA20
+    engine.etf_defensive_symbols = (DEFENSIVE, SECOND)
+    engine.config.etf_defensive_budget_pct = 0.4
+    engine._manage_beta("2025-03-03")
+    orders = _pending_orders(account)
+    assert len(orders) == 1 and orders[0].symbol == DEFENSIVE
+    # 未满足条件的候选不参与分摊，全部预算给合格标的
+    assert orders[0].quantity * 1.1 == pytest.approx(400_000 / 1.002, rel=0.01)
