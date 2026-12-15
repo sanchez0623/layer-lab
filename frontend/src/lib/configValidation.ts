@@ -53,11 +53,9 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   slippage_model: '滑点模型',
   impact_coefficient: '冲击系数',
   etf_symbol: 'ETF 代码',
-  etf_defensive_enabled: '弱势补位 ETF',
-  etf_defensive_symbol: '补位 ETF 代码',
-  etf_defensive_entry_ma_days: '补位入场均线',
+  etf_defensive_enabled: '补位 ETF（双空仓停车场）',
   etf_defensive_exit_ma_days: '补位出场均线',
-  etf_defensive_weak_ma_days: '弱势判定均线',
+  etf_defensive_hard_stop_pct: '补位硬止损',
   etf_defensive_symbols: '补位 ETF 列表',
   etf_defensive_budget_pct: '补位总预算',
   etf_position_pct: 'ETF 仓位',
@@ -305,33 +303,27 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
         issue(field, '须为 2~250 个交易日');
       }
     }
-    // 弱势补位 ETF：仅开启时校验，口径与后端 StrategyConfig.__post_init__ 一致
+    // 补位 ETF（cash_parking）：仅开启时校验，口径与后端 StrategyConfig.__post_init__ 一致
     if (config.etf_defensive_enabled) {
-      const defensive = (config.etf_defensive_symbol ?? '').trim().toLowerCase();
-      if (!/^(sh|sz)\.\d{6}$/.test(defensive)) {
-        issue('etf_defensive_symbol', '须为 sh/sz 前缀的 6 位代码（如 sh.512890）');
-      } else if (defensive === symbol) {
-        issue('etf_defensive_symbol', '补位 ETF 不能与主 ETF 相同');
+      const exitMa = config.etf_defensive_exit_ma_days;
+      if (exitMa !== undefined && !(isNum(exitMa) && exitMa >= 2 && exitMa <= 250)) {
+        issue('etf_defensive_exit_ma_days', '须为 2~250 个交易日');
       }
-      for (const field of [
-        'etf_defensive_entry_ma_days', 'etf_defensive_exit_ma_days', 'etf_defensive_weak_ma_days',
-      ] as const) {
-        const value = config[field];
-        if (value !== undefined && !(isNum(value) && value >= 2 && value <= 250)) {
-          issue(field, '须为 2~250 个交易日');
-        }
+      const hardStop = config.etf_defensive_hard_stop_pct;
+      if (hardStop !== undefined && !(isNum(hardStop) && hardStop > 0 && hardStop < 1)) {
+        issue('etf_defensive_hard_stop_pct', '须为 0~1 的小数（如 0.06 = 6%）');
       }
       const symbols = config.etf_defensive_symbols ?? [];
-      if (symbols.some((item) => !/^(sh|sz)\.\d{6}$/.test(item.trim().toLowerCase()))) {
+      if (symbols.length === 0) {
+        issue('etf_defensive_symbols', '须至少勾选一只补位 ETF');
+      } else if (symbols.some((item) => !/^(sh|sz)\.\d{6}$/.test(item.trim().toLowerCase()))) {
         issue('etf_defensive_symbols', '每项须为 sh/sz 前缀的 6 位代码');
       } else if (symbols.includes(symbol) || new Set(symbols).size !== symbols.length) {
         issue('etf_defensive_symbols', '不能与主 ETF 相同或重复勾选');
       }
       const budgetPct = config.etf_defensive_budget_pct;
-      if (budgetPct !== undefined && !(isNum(budgetPct) && budgetPct >= 0 && budgetPct <= 0.7)) {
-        issue('etf_defensive_budget_pct', '须为 0~70% 的百分数');
-      } else if (symbols.length > 1 && !(isNum(budgetPct) && budgetPct > 0)) {
-        issue('etf_defensive_budget_pct', '多选补位 ETF 时须设置总预算 > 0');
+      if (budgetPct !== undefined && !(isNum(budgetPct) && budgetPct > 0 && budgetPct <= 0.7)) {
+        issue('etf_defensive_budget_pct', '须为大于 0 且不超过 70% 的百分数');
       }
     }
   }

@@ -226,8 +226,9 @@ def test_beta_funding_request_emits_sell_on_cash_shortfall():
     cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF)
     acct = _coexist_account_with_beta(cfg, cash=10_000.0)
     strat = LayeredTStrategy(cfg)
-    req = strat._beta_funding_request(acct, needed_amount=1_000_000.0)
-    assert req is not None
+    reqs = strat._beta_funding_requests(acct, needed_amount=1_000_000.0)
+    assert len(reqs) == 1
+    req = reqs[0]
     assert req.side == "SELL" and req.purpose == "BETA" and req.symbol == ETF
     # 缺口 = 1_000_000×1.002 − 10_000 = 992_000；价 2.0 → 496_000 份（已是 100 整数倍）
     assert req.quantity == 496_000
@@ -237,15 +238,15 @@ def test_beta_funding_request_none_when_no_shortfall():
     """现金充足（无缺口）→ 不发 ETF 卖单。"""
     cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF)
     acct = _coexist_account_with_beta(cfg, cash=4_000_000.0)
-    req = LayeredTStrategy(cfg)._beta_funding_request(acct, needed_amount=100_000.0)
-    assert req is None
+    reqs = LayeredTStrategy(cfg)._beta_funding_requests(acct, needed_amount=100_000.0)
+    assert reqs == []
 
 
 def test_beta_funding_request_none_in_mutual_exclusive_mode():
     """互斥模式（默认）：持仓期间无 ETF 可卖，返回 None（选到个股已先清 ETF）。"""
     cfg = StrategyConfig(etf_beta_coexist=False, etf_symbol=ETF)
     acct = _coexist_account_with_beta(cfg, cash=10_000.0)
-    assert LayeredTStrategy(cfg)._beta_funding_request(acct, needed_amount=1_000_000.0) is None
+    assert LayeredTStrategy(cfg)._beta_funding_requests(acct, needed_amount=1_000_000.0) == []
 
 
 def test_beta_funding_request_none_without_beta_position():
@@ -253,7 +254,7 @@ def test_beta_funding_request_none_without_beta_position():
     cfg = StrategyConfig(etf_beta_coexist=True, etf_symbol=ETF)
     acct = BrokerAccount(initial_cash=4_000_000.0, config=cfg, name="t")
     acct.cash = 10_000.0
-    assert LayeredTStrategy(cfg)._beta_funding_request(acct, needed_amount=1_000_000.0) is None
+    assert LayeredTStrategy(cfg)._beta_funding_requests(acct, needed_amount=1_000_000.0) == []
 
 
 def test_daily_add_prepends_beta_funding_before_buy():

@@ -129,19 +129,15 @@ export interface StrategyConfig {
   /** 指数 beta 腿：空仓期间持有创业板 ETF，选到个股后卖出换股 */
   etf_beta_enabled?: boolean;
   etf_symbol?: string;
-  /** 双 ETF 互补：默认 false；开启后仅在主 ETF 不入场且指数走弱时用防御 ETF 补位 */
+  /** 补位 ETF（cash_parking）：默认 false；个股与 159915 双空仓且 T 日未选股时，T+1 开盘等权买入 */
   etf_defensive_enabled?: boolean;
-  /** 防御 ETF 代码（默认红利低波 sh.512890） */
-  etf_defensive_symbol?: string;
-  /** 防御 ETF 自身入场均线（按防御 ETF 收盘价） */
-  etf_defensive_entry_ma_days?: number;
-  /** 防御 ETF 自身出场均线 */
+  /** 补位 ETF 自身出场均线（按补位 ETF 自身收盘价，跌破即卖） */
   etf_defensive_exit_ma_days?: number;
-  /** 主 ETF 对应指数的走弱判定均线：收盘低于该均线才算弱势 */
-  etf_defensive_weak_ma_days?: number;
-  /** 勾选的补位 ETF 列表（可多选、等权分摊）；空数组回落旧的单标的字段 */
+  /** 补位 ETF 独立硬止损（0~1），不复用主腿 etf_hard_stop_pct */
+  etf_defensive_hard_stop_pct?: number;
+  /** 勾选的补位 ETF 列表（可多选、等权分摊） */
   etf_defensive_symbols?: string[];
-  /** 补位总预算占可用现金比例（0~0.70），在当日满足条件的候选间等权分摊 */
+  /** 补位总预算占可用现金比例（0~0.70），在未持仓候选间等权分摊 */
   etf_defensive_budget_pct?: number;
   /** ETF 仓位占账户权益比例（小数，0.2 = 20%） */
   etf_position_pct?: number;

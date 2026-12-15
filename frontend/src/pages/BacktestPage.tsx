@@ -141,13 +141,11 @@ const fallbackConfig: StrategyConfig = {
   // 入场是否额外要求「同时站上出场均线」（默认开 = 防 T+1 隔日空转）。登记进 fallbackConfig，
   // 否则 mergeKnown 只拷 base 已有键，「带入回测」时报告快照里该开关会被静默丢弃（同 etf_beta_coexist 的坑）。
   etf_entry_require_exit_ma: true,
-  // 双 ETF 弱势补位：默认关闭；必须登记在 fallbackConfig，否则「带入回测」时
-  // mergeKnown 会把报告快照里的新字段静默丢弃（同 etf_beta_coexist 的坑）。
+  // 补位 ETF（cash_parking）：默认关闭；必须登记在 fallbackConfig，否则「带入回测」时
+  // mergeKnown 会把报告快照里的字段静默丢弃（同 etf_beta_coexist 的坑）。
   etf_defensive_enabled: false,
-  etf_defensive_symbol: 'sh.512890',
-  etf_defensive_entry_ma_days: 20,
   etf_defensive_exit_ma_days: 20,
-  etf_defensive_weak_ma_days: 60,
+  etf_defensive_hard_stop_pct: 0.06,
   etf_defensive_symbols: [],
   etf_defensive_budget_pct: 0.4,
   // 盈利提现：把已落袋盈利从账户现金中取出（真实资金离场）。默认关闭。
@@ -2332,23 +2330,17 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       </FormGrid>
                     )}
                     {config.etf_beta_enabled && (
-                      <SwitchRow className="mt-1" label="弱势补位 ETF（可多只勾选）" description="主 ETF 该买照买；仅当主 ETF 不入场且创业板指跌破弱势判定均线、补位 ETF 又站上自身均线时买入；多选时按可用现金预算等权分摊" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
+                      <SwitchRow className="mt-1" label="补位 ETF · 双空仓停车场（cash_parking）" description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
                       <FormGrid className="mt-2">
-                        <Field label="兼容旧配置：单只补位 ETF 代码" hint="默认红利低波 ETF sh.512890，须与主 ETF 不同" error={configIssues.etf_defensive_symbol}>
-                          <SelectField value={config.etf_defensive_symbol ?? 'sh.512890'} onValueChange={(value) => updateConfig('etf_defensive_symbol', value)} options={[
-                            { value: 'sh.512890', label: 'sh.512890 · 红利低波ETF华泰柏瑞' },
-                          ]} />
-                        </Field>
-                        <Field label="弱势判定均线（日）" hint="创业板指收盘跌破该均线才算明确弱势" error={configIssues.etf_defensive_weak_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_weak_ma_days ?? 60} onChange={(value) => updateConfig('etf_defensive_weak_ma_days', Number(value))} /></Field>
-                        <Field label="补位入场均线（日）" hint="补位 ETF 自身收盘站上该均线才买" error={configIssues.etf_defensive_entry_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_entry_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_entry_ma_days', Number(value))} /></Field>
-                        <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出；主 ETF 恢复入场时也会切回" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
+                        <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
+                        <Field label="补位独立硬止损（%）" hint="补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损" error={configIssues.etf_defensive_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.5} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} /></Field>
                       </FormGrid>
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
                       <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
-                        <div className="mb-1.5 text-xs font-medium">勾选补位 ETF（可多选，选中且满足条件的等权分摊；首次回测缺缓存会联网补采）</div>
+                        <div className="mb-1.5 text-xs font-medium">勾选补位 ETF（可多选，未持仓者等权分摊预算；首次回测缺缓存会联网补采）</div>
                         <div className="flex flex-wrap gap-2">
                           {DEFENSIVE_ETF_OPTIONS.map((option) => {
                             const checked = (config.etf_defensive_symbols ?? []).includes(option.value);
@@ -2375,8 +2367,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           })}
                         </div>
                         <div className="mt-2">
-                          <Field label="补位总预算（占可用现金 %）" hint="勾选的 ETF 中，当日满足弱势+自身均线条件者平分这笔预算；0 = 旧单标的口径" error={configIssues.etf_defensive_budget_pct}>
-                            <NumberInput unit="%" min={0} max={70} step={5} value={Number(((config.etf_defensive_budget_pct ?? 0) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_defensive_budget_pct', Number(value) / 100)} />
+                          <Field label="补位总预算（占可用现金 %）" hint="双空仓时，勾选的 ETF 中未持仓者平分这笔预算（1~70%）" error={configIssues.etf_defensive_budget_pct}>
+                            <NumberInput unit="%" min={1} max={70} step={5} value={Number(((config.etf_defensive_budget_pct ?? 0.4) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_defensive_budget_pct', Number(value) / 100)} />
                           </Field>
                         </div>
                       </div>
