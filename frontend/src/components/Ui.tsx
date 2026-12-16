@@ -82,16 +82,18 @@ export function Panel({
 }
 
 export function Field({
-  label, hint, error, children, className = '', wide = false,
+  label, hint, error, children, className = '', wide = false, action,
 }: {
   label: string;
   hint?: string;
   /** 前端校验错误：存在时优先于 hint 显示为红色提示，避免提交后才发现后端 400。 */
   error?: string;
-  children: ReactNode;
+  children?: ReactNode;
   className?: string;
   /** 名称 / 数据集等需要展示长文本的字段；默认紧凑宽度。 */
   wide?: boolean;
+  /** 标签行右侧插槽：用于参数级开关（InlineSwitch），不额外占一行。 */
+  action?: ReactNode;
 }) {
   return (
     <div className={cn(
@@ -99,7 +101,10 @@ export function Field({
       wide ? 'sm:max-w-[360px]' : 'sm:max-w-[200px]',
       className,
     )}>
-      <span className="block h-5 truncate text-[13px] font-medium leading-5 text-foreground/80" title={label}>{label}</span>
+      <span className="flex h-5 min-w-0 items-center justify-between gap-2">
+        <span className="block truncate text-[13px] font-medium leading-5 text-foreground/80" title={label}>{label}</span>
+        {action}
+      </span>
       {children}
       {error
         ? <small className="block h-4 truncate text-[10px] leading-4 text-destructive" title={error}>{error}</small>
@@ -333,5 +338,36 @@ export function SwitchRow({
       </span>
       <Switch checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
     </label>
+  );
+}
+
+/** 参数级小开关：贴在 Field 标签行右侧，不占额外高度。
+ *
+ * 规则：大模块开关（整块功能启停）继续用 SwitchRow；单个参数/条件的开关用本组件。
+ * ``label`` 只放极短说明（如「双均线」「并存」），完整语义放 ``title`` 悬停提示。
+ */
+export function InlineSwitch({
+  checked, onCheckedChange, label, title, disabled = false,
+}: {
+  checked: boolean;
+  onCheckedChange: (checked: boolean) => void;
+  label?: string;
+  title?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <span
+      className={cn('inline-flex shrink-0 items-center gap-1.5', disabled && 'opacity-60')}
+      title={title}
+    >
+      {label && <span className="text-[10px] leading-4 text-muted-foreground">{label}</span>}
+      <Switch
+        size="sm"
+        checked={checked}
+        onCheckedChange={onCheckedChange}
+        disabled={disabled}
+        aria-label={title || label}
+      />
+    </span>
   );
 }

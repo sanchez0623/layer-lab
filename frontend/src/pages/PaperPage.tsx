@@ -11,7 +11,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import type { InstallmentPattern } from '../components/InstallmentPatternPicker';
-import { Badge, EmptyState, ErrorBanner, Field, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/number-input';
@@ -2030,11 +2030,16 @@ export default function PaperPage() {
               {trailingEnabled && (
                 <div className="mb-2 rounded-lg border bg-card p-3">
                   <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">开关与配套参数</strong>
-                  <SwitchRow className="mb-2" label="ATR 自适应回撤（实验M5）" description="开启：每根bar按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值，高波动让大趋势奔跑；关闭 = 固定用回撤清仓比例" checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} disabled={savingTrailing} />
                   <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                     <Field label="回撤清仓（%）" hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} /></Field>
                     <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingDd()} disabled={savingTrailing || trailingDdInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存回撤'}</Button>
-                    <Field label="回撤上限（%）" hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} /></Field>
+                    <Field
+                      label="回撤上限（%）"
+                      hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}
+                      action={<InlineSwitch checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" disabled={savingTrailing} />}
+                    >
+                      <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} />
+                    </Field>
                     <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingAtrCap()} disabled={savingTrailing || trailingAtrCapInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存上限'}</Button>
                   </div>
                 </div>
@@ -2045,16 +2050,22 @@ export default function PaperPage() {
 
           {account.auto_strategy && (
             <Panel className="mb-3" collapsible title="指数 beta 腿（创业板 ETF）" description={`个股空仓期间用 ${etfSymbol} 承接 beta：指数收盘站上 ${etfEntryMa} 日线买入，跌破 ${etfExitMa} 日线或 ETF 较成本回撤 ${number(etfStop * 100, 1)}% 卖出；${etfCoexist ? '与个股并存：选到个股不清仓，共用现金。' : '一旦选出个股并建仓，ETF 卖出换股。'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{etfEnabled ? '空仓期持有 ETF' : '空仓期纯现金'}</span><Switch checked={etfEnabled} onCheckedChange={(checked) => void toggleEtfBeta(checked)} disabled={savingEtf} /></div>}>
-              {etfEnabled && (
-                <SwitchRow className="mb-2" label="与个股并存（不互斥）" description="选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} />
-              )}
-              {etfEnabled && (
-                <SwitchRow className="mb-2" label="入场须同时站上出场均线" description="开启（默认）：除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转，但 V 型反弹入场更晚。关闭：只看入场均线（仍受不追高/冷却约束）" checked={account?.config?.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => void toggleEtfRequireExitMa(checked)} disabled={savingEtf || !etfEnabled} />
-              )}
               <FormGrid>
                 <Field label="ETF 代码" hint={`当前 ${etfSymbol}`}><SelectField value={etfSymbolInput || etfSymbol} onValueChange={setEtfSymbolInput} disabled={savingEtf || !etfEnabled} options={[{ value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' }, { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' }, { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' }]} ariaLabel="ETF 代码" /></Field>
-                <Field label="仓位（%权益）" hint={`当前 ${number(etfPct * 100, 0)}%`}><NumberInput unit="%" min={1} max={100} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} /></Field>
-                <Field label="入场均线（日）" hint={`当前 ${etfEntryMa} 日`}><NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfEntryMa)} value={etfEntryMaInput} onChange={setEtfEntryMaInput} disabled={savingEtf || !etfEnabled} /></Field>
+                <Field
+                  label="仓位（%权益）"
+                  hint={`当前 ${number(etfPct * 100, 0)}%`}
+                  action={<InlineSwitch checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" disabled={savingEtf || !etfEnabled} />}
+                >
+                  <NumberInput unit="%" min={1} max={100} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} />
+                </Field>
+                <Field
+                  label="入场均线（日）"
+                  hint={`当前 ${etfEntryMa} 日；「双均线」开启时还须站上出场均线`}
+                  action={<InlineSwitch checked={account?.config?.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => void toggleEtfRequireExitMa(checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" disabled={savingEtf || !etfEnabled} />}
+                >
+                  <NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfEntryMa)} value={etfEntryMaInput} onChange={setEtfEntryMaInput} disabled={savingEtf || !etfEnabled} />
+                </Field>
                 <Field label="出场均线（日）" hint={`当前 ${etfExitMa} 日`}><NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfExitMa)} value={etfExitMaInput} onChange={setEtfExitMaInput} disabled={savingEtf || !etfEnabled} /></Field>
                 <Field label="硬止损（%）" hint={`当前 ${number(etfStop * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={99} step={0.1} allowEmpty placeholder={number(etfStop * 100, 1)} value={etfStopInput} onChange={setEtfStopInput} disabled={savingEtf || !etfEnabled} /></Field>
                 <Field label="不追高上限（偏离均线 %）" hint={`当前 ${etfDev > 0 ? `${number(etfDev * 100, 1)}%（关闭=0）` : '关闭'}`}><NumberInput unit="%" min={0} max={50} step={0.5} allowEmpty placeholder={number(etfDev * 100, 1)} value={etfDevInput} onChange={setEtfDevInput} disabled={savingEtf || !etfEnabled} /></Field>
@@ -2121,9 +2132,11 @@ export default function PaperPage() {
                 <Field label="固定金额（元）" hint="当期盈利不足该金额时仍提取该金额，仅以现金余额封顶"><NumberInput unit="CNY" min={0} step={1000} precision={2} allowEmpty placeholder={money(wdFixed)} value={wdFixedInput} onChange={setWdFixedInput} disabled={savingWithdraw} /></Field>
               )}
               {wdModeInput === 'monthly' || wdMode === 'monthly' ? (
-                <Field label="当月不盈利则不提取" hint="已实现盈亏 <= 0 的月份不触发提现" wide>
-                  <SwitchRow label="当月不盈利则不提取" description={wdSkipNoProfit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'} checked={wdSkipNoProfit} onCheckedChange={(checked) => void toggleWithdrawSkip(checked)} className="w-full" />
-                </Field>
+                <Field
+                  label="当月不盈利则不提取"
+                  hint={wdSkipNoProfit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'}
+                  action={<InlineSwitch checked={wdSkipNoProfit} onCheckedChange={(checked) => void toggleWithdrawSkip(checked)} label={wdSkipNoProfit ? '开启' : '关闭'} title="当月不盈利则不提取：开启时已实现盈亏 <= 0 的月份不触发提现；关闭则无盈利月份仍按固定金额提取（仅以现金余额封顶）" disabled={savingWithdraw} />}
+                />
               ) : null}
             </FormGrid>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -2475,5 +2488,3 @@ export default function PaperPage() {
     </div>
   );
 }
-
-
