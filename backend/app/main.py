@@ -30,8 +30,8 @@ from .broker import BrokerAccount
 from .calendar_api import FuyaoCalendar
 from .data import dataset_from_bars, read_csv_bars, save_demo_datasets
 from .domain import (
-    FEE_RATE_FIELDS, Bar, FeeConfig, OrderRequest, STRATEGY_RULES, StrategyConfig, money, price,
-    utc_now,
+    FEE_RATE_FIELDS, PAPER_DEFAULT_CONFIG_PATCH, Bar, FeeConfig, OrderRequest, STRATEGY_RULES,
+    StrategyConfig, money, price, utc_now,
 )
 from .market import (
     INTRADAY_BAR_MINUTES,
@@ -1041,7 +1041,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.0.0",
+        version="4.0.1",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2175,7 +2175,12 @@ def create_app() -> FastAPI:
     @application.get("/api/strategy/defaults")
     def strategy_defaults():
         fees = load_fee_config()
-        config = StrategyConfig.from_dict(fees.to_strategy_patch())
+        # 全局费率打底 → E75 基线策略 patch（与回测同口径，见 PAPER_DEFAULT_CONFIG_PATCH）。
+        # patch 不含费率字段，费率仍只由全局 fee_config 决定。只影响新建默认值，
+        # 已有账户 config 快照按架构原则 3 定格、不回填。
+        config = StrategyConfig.from_dict({
+            **fees.to_strategy_patch(), **PAPER_DEFAULT_CONFIG_PATCH,
+        })
         return {
             "config": config.to_dict(),
             "fees": fees.to_dict(),
@@ -3202,9 +3207,12 @@ def create_app() -> FastAPI:
     def create_paper_account(request: PaperAccountRequest):
         if request.dataset_id:
             get_dataset(request.dataset_id)
+        # E75 基线 patch 打底，显式 config 优先覆盖（前端整份表单回传时以其为准）；
+        # 无显式 config 的 API 直调也拿到回测同口径默认值。
+        raw = {**PAPER_DEFAULT_CONFIG_PATCH, **(request.config or {})}
         account = BrokerAccount(
             initial_cash=request.initial_cash, name=request.name,
-            config=resolve_config(request.config, request.fees), dataset_id=request.dataset_id,
+            config=resolve_config(raw, request.fees), dataset_id=request.dataset_id,
         )
         account.auto_strategy = request.auto_strategy
         return save_paper(account)
@@ -3213,7 +3221,9 @@ def create_app() -> FastAPI:
     def current_paper_account():
         state = storage.latest_paper()
         if state is None:
-            account = BrokerAccount(config=StrategyConfig.from_dict(load_fee_config().to_strategy_patch()))
+            account = BrokerAccount(config=StrategyConfig.from_dict({
+                **load_fee_config().to_strategy_patch(), **PAPER_DEFAULT_CONFIG_PATCH,
+            }))
             return save_paper(account)
         return BrokerAccount.from_dict(state).to_dict()
 

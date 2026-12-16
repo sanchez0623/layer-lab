@@ -300,6 +300,9 @@ def test_live_tick_fills_market_order_at_current_price(tmp_path, monkeypatch):
     client = TestClient(application)
     account = client.post("/api/paper/accounts", json={
         "name": "快照撮合", "initial_cash": 4_000_000,
+        # 显式固定滑点口径：本测试只验证快照价按现价 5m bar 撮合，不依赖默认滑点模型
+        # （v4.0.1 起新建账户默认改为 E75 基线 impact 模型，固定写死避免测试假设漂移）。
+        "config": {"slippage_model": "fixed", "slippage_bps": 1},
     }).json()
     placed = client.post(f"/api/paper/accounts/{account['id']}/orders", json={
         "symbol": "688200", "side": "BUY", "order_type": "MARKET", "quantity": 400,
