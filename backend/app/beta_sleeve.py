@@ -79,7 +79,7 @@ def cash_parking_entry_allowed(
 
 def cash_parking_exit_reason(
     defensive_closes: Sequence[float], entry_cost: float, last_price: float,
-    *, exit_ma_days: int, hard_stop_pct: float, primary_entry_ok: bool,
+    *, exit_ma_days: int | None, hard_stop_pct: float | None, primary_entry_ok: bool,
     stock_funding_needed: bool,
 ) -> str | None:
     """cash_parking 出场：让位优先，其次自身硬止损 / 跌破自身 MA。
@@ -87,6 +87,9 @@ def cash_parking_exit_reason(
     让位是「停车场」语义的核心：159915 要买、或个股买入现金不足时，补位 ETF
     必须整体卖出腾现金——比自身技术信号优先。硬止损与 MA 出场用补位 ETF 自己的
     收盘价，与主腿的指数信号无关。
+
+    ``exit_ma_days`` / ``hard_stop_pct`` 传 0 或 None 表示该条技术出场关闭
+    （回测页两个开关），此时只剩让位与另一条技术出场；让位始终优先。
     """
     if primary_entry_ok:
         return "腾现金买159915"
@@ -120,31 +123,35 @@ def reentry_cooldown_ready(
 
 def exit_reason_from_closes(
     closes: Sequence[float], entry_cost: float, last_price: float,
-    *, exit_ma_days: int, hard_stop_pct: float,
+    *, exit_ma_days: int | None, hard_stop_pct: float | None,
 ) -> str | None:
     """出场判定的收盘序列版：硬止损优先，其次跌破 exit_ma_days 日均线。
 
     防御 ETF 的均线信号用**自身收盘价**，因此不能直接复用只吃指数 Bar 的
     ``exit_reason``；把公共判定抽到这里，两种标的共用同一份口径（架构原则 1）。
+
+    ``exit_ma_days`` / ``hard_stop_pct`` 传 0 或 None 表示关闭该项出场判定。
     """
-    if entry_cost > 0 and last_price > 0:
+    if hard_stop_pct and hard_stop_pct > 0 and entry_cost > 0 and last_price > 0:
         if last_price <= entry_cost * (1 - hard_stop_pct):
             return f"ETF硬止损{hard_stop_pct * 100:.1f}%"
-    average = sma(closes, exit_ma_days)
-    if average is not None and closes:
-        if float(closes[-1]) < average:
-            return f"指数跌破{exit_ma_days}日线"
+    if exit_ma_days and exit_ma_days > 0:
+        average = sma(closes, exit_ma_days)
+        if average is not None and closes:
+            if float(closes[-1]) < average:
+                return f"指数跌破{exit_ma_days}日线"
     return None
 
 
 def exit_reason(
     index_bars: Sequence[Bar], entry_cost: float, last_price: float,
-    *, exit_ma_days: int, hard_stop_pct: float,
+    *, exit_ma_days: int | None, hard_stop_pct: float | None,
 ) -> str | None:
     """出场判定，返回可读原因；继续持有返回 None。
 
     - 硬止损优先：ETF 价格较建仓成本回撤 ≥ hard_stop_pct。
     - 趋势出场：指数收盘跌破 exit_ma_days 日均线。
+    - 任一项传 0/None 即关闭该项（主腿不使用，保留给补位腿开关）。
     """
     return exit_reason_from_closes(
         index_closes(index_bars), entry_cost, last_price,

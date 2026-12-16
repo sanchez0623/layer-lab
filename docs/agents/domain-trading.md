@@ -14,6 +14,16 @@
 
 - **止盈**：价格轨 / 账户轨各 **15%** 立即清；**10%~15%** 进 Armed 区间，内含**量价背离**、**VWAP 回撤 4%** 两个辅助清仓点。
 
+## ETF beta / 补位（cash_parking）
+
+- **两条腿**：主腿 `etf_beta_enabled`（创业板 ETF，指数均线择时）；补位腿 `etf_defensive_enabled`（双空仓停车场：个股与 159915 都空仓、且当日未选出个股时，T+1 开盘按预算等权买入勾选的 ETF）。
+- **补位腿出场**：让位优先（159915 恢复入场 / 个股买入现金不足）。自身技术出场有两条，各有显式开关：
+  - `etf_defensive_exit_ma_enabled`（默认开）：跌破 `etf_defensive_exit_ma_days` 日线卖出；
+  - `etf_defensive_hard_stop_enabled`（默认开）：较建仓成本回撤 `etf_defensive_hard_stop_pct` 卖出。
+  - 关掉开关只是停用该条出场，数值保留可随时重开，让位卖出不受影响；回测页在 cash_parking 块内可视化。
+- 回测与模拟盘共用 `beta_sleeve.py` 的判定（架构原则 1）；cash_parking 的入场/自身技术出场在回测引擎接线。
+- 单测：`backend/tests/test_dual_etf.py`。
+
 ## 做T
 
 - **做 T 退出（净利止盈 + T+1 硬截止）**

@@ -145,7 +145,9 @@ const fallbackConfig: StrategyConfig = {
   // mergeKnown 会把报告快照里的字段静默丢弃（同 etf_beta_coexist 的坑）。
   etf_defensive_enabled: false,
   etf_defensive_exit_ma_days: 20,
+  etf_defensive_exit_ma_enabled: true,
   etf_defensive_hard_stop_pct: 0.06,
+  etf_defensive_hard_stop_enabled: true,
   etf_defensive_symbols: [],
   etf_defensive_budget_pct: 0.4,
   // 盈利提现：把已落袋盈利从账户现金中取出（真实资金离场）。默认关闭。
@@ -2333,10 +2335,20 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <SwitchRow className="mt-1" label="补位 ETF · 双空仓停车场（cash_parking）" description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
-                      <FormGrid className="mt-2">
-                        <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
-                        <Field label="补位独立硬止损（%）" hint="补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损" error={configIssues.etf_defensive_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.5} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} /></Field>
-                      </FormGrid>
+                      <div className="mt-2 grid gap-1.5">
+                        <SwitchRow label="补位出场均线" description="开启（默认）：补位 ETF 自身收盘跌破该均线即卖出。关闭：不按均线出场，只保留独立硬止损与让位卖出" checked={config.etf_defensive_exit_ma_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_exit_ma_enabled', checked)} />
+                        <SwitchRow label="补位独立硬止损" description="开启（默认）：补位 ETF 较其建仓成本回撤达该幅度即卖出。关闭：不按硬止损出场，只保留均线出场与让位卖出" checked={config.etf_defensive_hard_stop_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_hard_stop_enabled', checked)} />
+                        {(config.etf_defensive_exit_ma_enabled !== false || config.etf_defensive_hard_stop_enabled !== false) && (
+                          <FormGrid className="mt-1">
+                            {config.etf_defensive_exit_ma_enabled !== false && (
+                              <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
+                            )}
+                            {config.etf_defensive_hard_stop_enabled !== false && (
+                              <Field label="补位独立硬止损（%）" hint="补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损" error={configIssues.etf_defensive_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.5} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} /></Field>
+                            )}
+                          </FormGrid>
+                        )}
+                      </div>
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
                       <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
@@ -3402,5 +3414,3 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     </div>
   );
 }
-
-
