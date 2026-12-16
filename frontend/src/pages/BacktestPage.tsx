@@ -44,11 +44,12 @@ import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, 
 
 /** 弱势补位 ETF 候选（可多选）；首次回测若本地无缓存会自动联网补采日线。 */
 const DEFENSIVE_ETF_OPTIONS = [
-  { value: 'sh.512890', label: '红利低波 512890' },
+  // 510880（上证红利）流动性最好，让位时一天内可清仓；512890（红利低波）日成交额中位仅 87 万，
+  // 按 20% 参与度算容量 17 万/天，160 万仓位需 9 个交易日才能卖光，会长期挡住主腿建仓，故不再提供。
+  // 510300/588000 属宽基，与「弱市补位」语义不符（本身跟随指数下跌），一并移除。
+  { value: 'sh.510880', label: '上证红利 510880' },
   { value: 'sh.518880', label: '黄金 ETF 518880' },
   { value: 'sh.511010', label: '国债 ETF 511010' },
-  { value: 'sh.510300', label: '沪深300 ETF 510300' },
-  { value: 'sh.588000', label: '科创50 ETF 588000' },
 ];
 
 /** 列表总耗时展示：与耗时分析页 fmtMs 同口径（毫秒 → s / ms）。 */
@@ -2391,6 +2392,21 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                               </label>
                             );
                           })}
+                          {/* 历史配置/带入回测的快照里可能带着已下线的代码（如 512890）：必须显示出来
+                              让用户能取消勾选，否则既看不到也去不掉，回测会静默沿用。 */}
+                          {(config.etf_defensive_symbols ?? [])
+                            .filter((symbol) => !DEFENSIVE_ETF_OPTIONS.some((option) => option.value === symbol))
+                            .map((symbol) => (
+                              <label key={symbol} title="该代码已从候选中移除；点击取消勾选" className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-dashed px-2 py-1 text-xs text-muted-foreground">
+                                <input
+                                  type="checkbox"
+                                  className="size-3 accent-primary"
+                                  checked
+                                  onChange={() => updateConfig('etf_defensive_symbols', (config.etf_defensive_symbols ?? []).filter((item) => item !== symbol))}
+                                />
+                                {symbol} · 已下线（点击取消）
+                              </label>
+                            ))}
                         </div>
                         <div className="mt-2">
                           <Field label="补位总预算（占可用现金 %）" hint="双空仓时，勾选的 ETF 中未持仓者平分这笔预算（1~70%）" error={configIssues.etf_defensive_budget_pct}>
