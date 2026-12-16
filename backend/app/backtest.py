@@ -1707,6 +1707,13 @@ class FunnelRotationBacktest:
                 self._submit_beta_sell(day, position.beta_qty, reason, symbol=symbol)
         if self._has_pending_beta("SELL"):
             return  # 已有让位/止损卖单在途，当日不再开新仓（回款次日才到）
+        if primary_qty > 0:
+            # 主腿已持仓：当日只做出场判定，绝不再走入场建仓。
+            # 旧版「出场分支后直接 return」在 cash_parking 改造时误删，曾导致
+            # 上升趋势里每天按剩余可用现金重复满仓买入主腿（持仓从 93 万累加到
+            # 185 万股），制造虚假收益。补位腿有 _defensive_held 守卫，主腿必须对等。
+            # 出场当日 primary_qty 仍 > 0（次日才撮合卖出），故此守卫同时阻断同日回补。
+            return
         # ---- 入场：主腿优先；主腿不能买且双空仓才启用 cash_parking -----------
         if not self.config.etf_beta_coexist:
             if self.account.has_stock_position or self._has_stock_target():

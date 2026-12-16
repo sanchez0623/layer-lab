@@ -226,6 +226,37 @@ def test_primary_takes_priority_over_defensive():
     assert orders[0].symbol == PRIMARY
 
 
+def test_primary_held_never_rebuys_even_if_trend_still_up():
+    """回归：主腿持仓期间不得重复建仓（2026-12-16 重复买入 bug）。
+
+    上升趋势里 primary_entry_ok 持续为真，若缺「已持仓即 return」守卫，
+    每天都会按剩余可用现金再买一次，持仓被反复累加、制造虚假收益。
+    """
+    engine, account = _engine(index_closes=[100.0 + i * 0.1 for i in range(70)])
+    pos = account.position(PRIMARY)
+    pos.beta_qty = 200_000
+    pos.beta_cost = 400_000.0  # 均价 2.0 = 现价，不触发硬止损/均线出场
+    pos.last_price = 2.0
+    engine._manage_beta(DAY)
+    beta_buys = [o for o in _pending(account) if o.purpose == "BETA" and o.side == "BUY"]
+    assert beta_buys == [], "主腿已持仓却仍发出 BUY"
+
+
+def test_primary_held_blocks_defensive_too():
+    """主腿持仓时既不加主腿，也不买补位（双空仓才允许补位）。
+
+    指数走弱会让主腿触发出场 SELL，故只断言没有任何 BUY（补位买单不应出现）。
+    """
+    engine, account = _engine()  # 指数走弱，补位本可入场
+    pos = account.position(PRIMARY)
+    pos.beta_qty = 200_000
+    pos.beta_cost = 400_000.0
+    pos.last_price = 2.0
+    engine._manage_beta(DAY)
+    beta_buys = [o for o in _pending(account) if o.purpose == "BETA" and o.side == "BUY"]
+    assert beta_buys == []
+
+
 def test_double_flat_buys_defensive_without_ma_filter():
     """双空仓即买，不要求补位 ETF 自身站上均线。"""
     engine, account = _engine(defensive_closes=[1.0] * 30)  # 完全走平，无上升趋势
