@@ -1,0 +1,21 @@
+{
+  "source_job": "082c5238-c7f3-424b-9227-5ced91a57556",
+  "source_name": "基于d962b758",
+  "changed": [
+    [
+      "etf_defensive_symbol",
+      "sh.512890",
+      "sh.510880"
+    ]
+  ],
+  "defensive_enabled": false,
+  "elapsed_s": 341.1,
+  "status": "COMPLETED",
+  "total_return": 2.13637772,
+  "annualized_return": 0.17974830675490616,
+  "max_drawdown": 0.25071916684673967,
+  "total_rounds": 49,
+  "beta_pnl": 3599065.92,
+  "conclusion": "082c5238 的 etf_defensive_enabled=False，换 510880 对结果零影响，与 E75 基准逐位一致。要测补位标的真实效果需用启用补位的配置（如 5a43569a）。",
+  "warnings_count": 6
+}

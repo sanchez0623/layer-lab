@@ -20,6 +20,9 @@ services:
       WB_DB_PATH: /data/app.db
       # 历史日线/指数/5分钟从 quan_quant parquet 只读目录读取（服务器已同步 /srv/data/quan/history）
       WB_QUAN_DATA_DIR: /data/quan/history
+      # 日线/复权因子源切换（v4.0）：quan=原 parquet（默认）；ths=同花顺 dump+事件流。
+      # dump 与事件流已放在 /data/quan/history（只读挂载），改这里后需 --force-recreate。
+      WB_DAILY_SOURCE: ${WB_DAILY_SOURCE:-quan}
       # 交易日历（同花顺 fuyao，含未来交易日）：判断周末/节假日是否轮询。
       # 也可把 key 写到数据卷 /data/fuyao_api_key（无需重建容器即可生效）。
       FUYAO_API_KEY: ${FUYAO_API_KEY:-}

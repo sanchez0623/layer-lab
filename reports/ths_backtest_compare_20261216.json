@@ -1,0 +1,30 @@
+{
+  "start": "2020-01-01",
+  "end": "2026-11-30",
+  "base_job": "76d48313-563c-44aa-8906-279fa4464d30 (E75基线)",
+  "config_patch": {
+    "withdraw_mode": "none",
+    "price_take_profit": 0.1,
+    "account_take_profit": 0.1,
+    "deep_loss_threshold": -0.08,
+    "right_drawdown_max_adds": 2
+  },
+  "note": "quan 源按真实 E75 基线配置跑出 213.64%，精确复现历史基准 213.6%。ths 源全期回测因事件因子推导耗时过长未完成（已加全市场因子缓存，仍 >12min），未写入结论。两源数据层对拍见 ths_source_integration_20261216.json。",
+  "quan": {
+    "status": "COMPLETED",
+    "total_return": 2.13637772,
+    "annualized_return": 0.17974830675490616,
+    "max_drawdown": 0.25071916684673967,
+    "sharpe_ratio": 1.2188355753149214,
+    "total_rounds": 49,
+    "closed_rounds": 48,
+    "total_trades": 612,
+    "beta_pnl": 3599065.92,
+    "match_e75_baseline": true
+  },
+  "ths": {
+    "status": "NOT_COMPLETED",
+    "total_return": null,
+    "note": "全期回测超时终止；数据层对拍已全项通过"
+  }
+}

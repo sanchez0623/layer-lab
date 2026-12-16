@@ -144,6 +144,17 @@ class QuanStore:
         self.daily_path = self.path / "daily.parquet"
         if not self.daily_path.exists():
             raise ValueError(f"quan 数据目录缺少 daily.parquet: {self.path}")
+        # 日线/因子源切换（v4.0）：WB_DAILY_SOURCE=ths 时共用同花顺 dump + 事件流。
+        # 默认 quan 时下面字段全部回到原路径，零行为变化；dump 不存在时静默回落。
+        self._daily_schema = "quan"
+        self.event_path = self.path / "ths_adjustment_factors.parquet"
+        raw_source = str(os.environ.get("WB_DAILY_SOURCE", "quan") or "quan").strip().lower()
+        if raw_source == "ths":
+            ths_raw = str(os.environ.get("WB_THS_DAILY_PATH", "") or "").strip()
+            ths_daily = Path(ths_raw) if ths_raw else self.path / "ths_daily_k_full.parquet"
+            if ths_daily.exists():
+                self.daily_path = ths_daily
+                self._daily_schema = "ths"
         self.adj_path = self.path / "adj_factor.parquet"
         self.basic_path = self.path / "stock_basic.parquet"
         self.index_path = self.path / "index_daily.parquet"
@@ -189,6 +200,25 @@ class QuanStore:
             "codes": coverage.get("codes"),
             "updated_at": coverage.get("updated_at"),
         }
+
+    def _daily_lazy(self) -> Any:
+        """日线 LazyFrame：ths 源映射成 quan schema（code/date/open/high/low/close/volume/amount）。
+
+        所有原 ``pl.scan_parquet(self.daily_path)`` 统一走这里；quan 模式直接返回
+        原 LazyFrame，逐字节等价。
+        """
+        pl = self._pl
+        lf = pl.scan_parquet(self.daily_path)
+        if self._daily_schema == "ths":
+            lf = lf.rename({
+                "open_price": "open", "high_price": "high",
+                "low_price": "low", "close_price": "close", "turnover": "amount",
+            }).with_columns([
+                pl.col("thscode").str.split(".").list.first().alias("code"),
+                pl.col("date_ms").cast(pl.Datetime("ms", time_zone="Asia/Shanghai"))
+                  .dt.strftime("%Y-%m-%d").alias("date"),
+            ]).drop("thscode", "date_ms", "currency", "interval", "adjusted")
+        return lf
 
     def _mtime(self, path: Path) -> float:
         try:
@@ -287,7 +317,7 @@ class QuanStore:
         if cached is not None and cached[0] == mtime:
             return cached[1]
         frame = (
-            self._pl.scan_parquet(self.daily_path)
+            self._daily_lazy()
             .select(self._pl.col("date").max().alias("end"))
             .collect()
         )
@@ -299,7 +329,7 @@ class QuanStore:
     def last_date(self, code: str) -> str | None:
         pure = pure_code(code)
         frame = (
-            self._pl.scan_parquet(self.daily_path)
+            self._daily_lazy()
             .filter(self._pl.col("code") == pure)
             .select(self._pl.col("date").max().alias("end"))
             .collect()
@@ -415,7 +445,7 @@ class QuanStore:
             pass
         try:
             frame = (
-                pl.scan_parquet(self.daily_path)
+                self._daily_lazy()
                 .select("date")
                 .unique()
                 .sort("date")
@@ -430,7 +460,116 @@ class QuanStore:
         except Exception:  # noqa: BLE001
             return None
 
+    def _factor_from_events(self, codes: Iterable[str], end: str | None = None) -> Any:
+        """同花顺复权事件流 → 后复权累计因子表（仅事件日行，schema 同 _adj_frame）。
+
+        ``_adjust_frame`` 会把本表 join 到每日日线后 forward_fill，因此只需事件日
+        的因子行——这是 5.8 万条事件能替代 quan 717 万行每日因子的原理。
+
+        公式（2026-12-16 服务端复权价反推验证，创业板差 0.01%~0.1%）：
+            step = 前收 / [(前收 - 现金分红 + 配股价×配股比例) / (1 + 送股比例 + 配股比例)]
+        前收由 ``_daily_lazy`` 的不复权价按 code asof 取事件日前一交易日收盘。
+
+        性能：因子表与 codes/end 无关（全市场一次推导），按 (event/daily mtime) 缓存。
+        L1 逐块调用只做 filter，不再每块重扫 817 万行日线（否则 21 块 × 全量扫描
+        会让 ths 回测比 quan 慢一个数量级）。
+        """
+        pl = self._pl
+        empty = pl.DataFrame({"code": [], "date": [], "adj_factor": []})
+        code_list = list(codes)
+        if not code_list or not self.event_path.exists():
+            return empty
+        # 全市场因子表只算一次，按事件流/日线文件 mtime 失效。
+        mtime = (self._mtime(self.event_path), self._mtime(self.daily_path))
+        with self._lock:
+            cached = getattr(self, "_event_factor_cache", None)
+        if cached is None or cached[0] != mtime:
+            full = self._build_all_event_factors()
+            with self._lock:
+                self._event_factor_cache = (mtime, full)
+        else:
+            full = cached[1]
+        mask = pl.col("code").is_in(code_list)
+        if end:
+            mask = mask & (pl.col("date") <= str(end)[:10])
+        return full.filter(mask).sort(["code", "date"])
+
+    def _build_all_event_factors(self) -> Any:
+        """全市场事件 → 后复权累计因子表（无 codes/end 过滤），供 _factor_from_events 缓存。"""
+        pl = self._pl
+        empty = pl.DataFrame({"code": [], "date": [], "adj_factor": []})
+        if not self.event_path.exists():
+            return empty
+        ev = (
+            pl.scan_parquet(self.event_path)
+            .with_columns([
+                pl.col("thscode").str.split(".").list.first().alias("code"),
+                pl.col("ex_date_ms").cast(pl.Datetime("ms", time_zone="Asia/Shanghai"))
+                  .dt.strftime("%Y-%m-%d").alias("date"),
+            ])
+        )
+        ev = ev.collect()
+        if ev.height == 0:
+            return empty
+        # asof 前收：日期转 YYYYMMDD 整数（字典序=时间序），backward 且排除事件日当天
+        ev = ev.with_columns(
+            pl.col("date").str.replace_all("-", "").cast(pl.Int64).alias("_date_i")
+        ).sort(["code", "_date_i"])
+        px = (
+            self._daily_lazy()
+            .select(["code", "date", "close"])
+            .with_columns(pl.col("date").str.replace_all("-", "").cast(pl.Int64).alias("_date_i"))
+            .sort(["code", "_date_i"])
+            .collect()
+        )
+        if px.height == 0:
+            return empty
+        # 事件流比日线 dump 更新（如 600519 的 2026-12-18 分红晚于日线末日 2026-12-16）：
+        # 未来事件不能进因子表，否则 _adjust_frame 的 refs 会取到它，把整段历史
+        # 前复权价额外缩放一次，破坏「区间末复权价 == 原始价」契约。
+        last_days = px.group_by("code").agg(
+            pl.col("_date_i").max().alias("_last_date_i")
+        )
+        ev = (
+            ev.join(last_days, on="code", how="inner")
+            .filter(pl.col("_date_i") <= pl.col("_last_date_i"))
+            .drop("_last_date_i")
+            .sort(["code", "_date_i"])
+        )
+        if ev.height == 0:
+            return empty
+        px = px.rename({"close": "_prev_close"})
+        join_kwargs = dict(
+            left_on="_date_i", right_on="_date_i", by="code",
+            strategy="backward", allow_exact_matches=False,
+        )
+        try:
+            # 已显式 sort(["code","_date_i"])；关掉检查只是消除无意义的告警。
+            joined = ev.join_asof(px, check_sortedness=False, **join_kwargs)
+        except TypeError:  # polars 1.0 等旧版无此参数
+            joined = ev.join_asof(px, **join_kwargs)
+        # 无前收（上市首日除权）→ step 记 1，不产生因子跳变
+        denom = (
+            (1 + pl.col("per_share_bonus") + pl.col("allotment_ratio"))
+        )
+        ratio = (
+            (pl.col("_prev_close") - pl.col("dividend_per_share")
+             + pl.col("allotment_price") * pl.col("allotment_ratio")) / denom
+        )
+        step = (
+            pl.when(pl.col("_prev_close").is_null() | (ratio <= 0))
+            .then(pl.lit(1.0, dtype=pl.Float64))
+            .otherwise(pl.col("_prev_close") / ratio)
+            .alias("_step")
+        )
+        joined = joined.with_columns(step).with_columns(
+            pl.col("_step").cum_prod().over("code").alias("adj_factor")
+        )
+        return joined.select(["code", "date", "adj_factor"]).sort(["code", "date"])
+
     def _adj_frame(self, codes: Iterable[str], end: str | None = None) -> Any:
+        if self._daily_schema == "ths":
+            return self._factor_from_events(codes, end=end)
         pl = self._pl
         if not self.adj_path.exists():
             return pl.DataFrame({"code": [], "date": [], "adj_factor": []})
@@ -592,7 +731,7 @@ class QuanStore:
         # 反向映射只建一次：group_by 循环里用 O(1) 查表，避免每只都线性扫整个 mapping。
         pure_to_symbol: dict[str, str] = {pure: symbol for symbol, pure in mapping.items()}
         result: dict[str, list[Bar]] = {code: [] for code in mapping}
-        lf = pl.scan_parquet(self.daily_path)
+        lf = self._daily_lazy()
         lf = lf.filter(pl.col("code").is_in(list(mapping.values())))
         if end:
             lf = lf.filter(pl.col("date") <= end)
@@ -656,7 +795,7 @@ class QuanStore:
         if not pure_codes:
             return []
         pl = self._pl
-        lf = pl.scan_parquet(self.daily_path).filter(pl.col("code").is_in(pure_codes))
+        lf = self._daily_lazy().filter(pl.col("code").is_in(pure_codes))
         if start:
             lf = lf.filter(pl.col("date") >= str(start)[:10])
         if end:
@@ -676,7 +815,7 @@ class QuanStore:
             return 0
         pl = self._pl
         frame = (
-            pl.scan_parquet(self.daily_path)
+            self._daily_lazy()
             .filter(pl.col("code").is_in(pure_codes))
             .select(pl.col("code").unique())
             .collect()
@@ -718,13 +857,27 @@ class QuanStore:
         )
         return self._summary_from_frame(frame)
 
+    def _daily_summary(self, predicate: Any) -> dict[str, Any] | None:
+        """日线摘要：走 ``_daily_lazy()``，兼容 ths dump 的 schema 映射。"""
+        frame = (
+            self._daily_lazy()
+            .filter(predicate)
+            .select(
+                self._pl.col("date").min().alias("first_date"),
+                self._pl.col("date").max().alias("last_date"),
+                self._pl.len().alias("bar_count"),
+            )
+            .collect()
+        )
+        return self._summary_from_frame(frame)
+
     def daily_summary(self, code: str) -> dict[str, Any] | None:
         """某标的全部日线的 ``{first_date, last_date, bar_count}``；无数据返回 None。"""
         try:
             pure = pure_code(code)
         except ValueError:
             return None
-        return self._scan_summary(self.daily_path, self._pl.col("code") == pure)
+        return self._daily_summary(self._pl.col("code") == pure)
 
     def daily_summary_in_range(
         self, code: str, start: str | None = None, end: str | None = None,
@@ -742,7 +895,7 @@ class QuanStore:
             predicate = predicate & (pl.col("date") >= str(start)[:10])
         if end:
             predicate = predicate & (pl.col("date") <= str(end)[:10])
-        return self._scan_summary(self.daily_path, predicate)
+        return self._daily_summary(predicate)
 
     def minute5_summary(self, code: str) -> dict[str, Any] | None:
         """某标的 5 分钟数据的 ``{first_date, last_date, bar_count}``；无文件返回 None。"""
@@ -781,11 +934,21 @@ class QuanStore:
         return self._scan_summary(self.index_path, self._pl.col("index_key") == key)
 
     def has_adj_factor(self, code: str) -> bool:
-        """该标的是否有 adj_factor（前复权因子）记录。"""
+        """该标的是否可复权。ths 模式：有日线即可（无事件票因子恒 1）。"""
         try:
             pure = pure_code(code)
         except ValueError:
             return False
+        if self._daily_schema == "ths":
+            if not self.event_path.exists():
+                return False
+            frame = (
+                self._daily_lazy()
+                .filter(self._pl.col("code") == pure)
+                .select(self._pl.len().alias("bar_count"))
+                .collect()
+            )
+            return bool(int(frame["bar_count"][0] or 0)) if frame.height else False
         if not self.adj_path.exists():
             return False
         frame = (
@@ -797,7 +960,9 @@ class QuanStore:
         return bool(int(frame["bar_count"][0] or 0)) if frame.height else False
 
     def adjustment_for(self, code: str) -> str:
-        """复权口径标签：quan 日线为前复权，因子回退的标的按原始价（raw fallback）。"""
+        """复权口径标签：ths 事件推导前复权；quan 前复权（回退票 raw fallback）。"""
+        if self._daily_schema == "ths":
+            return "qfq" if self.has_adj_factor(code) else "raw"
         return "qfq_with_raw_fallback" if self.has_adj_factor(code) else "raw"
 
     def chg20d_asof(
@@ -824,7 +989,7 @@ class QuanStore:
         pl = self._pl
         as_of_text = str(as_of)[:10]
         frame = (
-            pl.scan_parquet(self.daily_path)
+            self._daily_lazy()
             .filter(pl.col("code").is_in(pure_codes))
             .filter(pl.col("date") <= as_of_text)
             .sort(["code", "date"])
@@ -1053,7 +1218,11 @@ class QuanStore:
 
         内存口径（服务器 1.8G）：不做全表 collect/排序，先用全局 shift 差分 + 代码块
         连续性校验；仅在文件不是按 code 连续、且块内日期有序时才回落到排序版。
+
+        ths 模式：因子由事件流按公式累乘，单调不减，恒无异常票（返回空集）。
         """
+        if self._daily_schema == "ths":
+            return set()
         mtime = self._mtime(self.adj_path)
         with self._lock:
             cached = getattr(self, "_factor_anomaly_cache", None)
@@ -1113,7 +1282,7 @@ class QuanStore:
         if cached is not None and cached[0] == mtime:
             return dict(cached[1])
         pl = self._pl
-        lf = pl.scan_parquet(self.daily_path)
+        lf = self._daily_lazy()
         # 只做聚合，不把 600 万行明细 collect 进内存。
         stats = lf.select(
             pl.len().alias("rows"),
@@ -1278,22 +1447,15 @@ class DailyPanel:
             self._adj = empty_adj
             return
         # 不复权日线：scan + collect 一次（此后不再碰磁盘）。
-        lf = pl.scan_parquet(store.daily_path).filter(pl.col("code").is_in(pure_codes))
+        lf = store._daily_lazy().filter(pl.col("code").is_in(pure_codes))
         if self.end:
             lf = lf.filter(pl.col("date") <= self.end)
         if start:
             lf = lf.filter(pl.col("date") >= str(start)[:10])
         self._daily = lf.sort(["code", "date"]).collect()
         # 复权因子：scan + collect 一次（因子表很小，且通常只有事件日才有行）。
-        if store.adj_path.exists():
-            alf = pl.scan_parquet(store.adj_path).filter(
-                pl.col("code").is_in(pure_codes)
-            )
-            if self.end:
-                alf = alf.filter(pl.col("date") <= self.end)
-            self._adj = alf.collect().sort(["code", "date"])
-        else:
-            self._adj = empty_adj
+        # 必须走 store._adj_frame()：ths 模式要从事件流推导，不能直接读 quan 因子表。
+        self._adj = store._adj_frame(pure_codes, end=self.end)
 
     def history(
         self, codes: Sequence[str], as_of: str, *, max_rows: int | None = 260,

@@ -443,7 +443,7 @@ class L1MetricsCache:
                 pass
         try:
             frame = (
-                pl.scan_parquet(store.daily_path)
+                store._daily_lazy()
                 .select(pl.col("date"))
                 .unique()
                 .sort("date")
@@ -495,7 +495,7 @@ class L1MetricsCache:
         pl = store._pl
         try:
             frame = (
-                pl.scan_parquet(store.daily_path)
+                store._daily_lazy()
                 .select(pl.col("date"))
                 .filter((pl.col("date") >= start) & (pl.col("date") <= end))
                 .unique()
@@ -513,7 +513,7 @@ class L1MetricsCache:
         store = self._store
         pl = store._pl
         try:
-            have = set(pl.scan_parquet(store.daily_path).collect_schema().names())
+            have = set(store._daily_lazy().collect_schema().names())
         except Exception:  # noqa: BLE001 - schema 读取失败按最小列集处理
             have = set(_READ_COLUMNS)
         return [name for name in _READ_COLUMNS if name in have]
@@ -527,7 +527,7 @@ class L1MetricsCache:
         """
         store = self._store
         pl = store._pl
-        scan = pl.scan_parquet(store.daily_path).filter(
+        scan = store._daily_lazy().filter(
             pl.col("code").is_in(pure_codes)
         )
         if self._start:
@@ -571,14 +571,11 @@ class L1MetricsCache:
         ]).sort(["code", "date"])
 
         pure_codes = [code.split(".", 1)[1] for code in standards]
-        adj_path = getattr(store, "adj_path", None)
-        if adj_path is None or not Path(adj_path).exists():
+        # 因子必须走 store._adj_frame()：ths 模式从事件流推导，quan 模式原表逐字节等价。
+        adj = store._adj_frame(pure_codes, end=end)
+        if adj.height == 0:
             return daily.with_columns(pl.lit(1.0).alias("_factor")), None
-        adj_scan = (
-            pl.scan_parquet(adj_path)
-            .filter(pl.col("code").is_in(pure_codes))
-            .filter(pl.col("date") <= end)
-        )
+        adj_scan = adj.lazy()
         # 1) 窗口内因子（窗口内前向填充）。
         adj_win = (
             adj_scan.filter(pl.col("date") >= self._start)
