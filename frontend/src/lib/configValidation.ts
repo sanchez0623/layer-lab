@@ -55,7 +55,9 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   etf_symbol: 'ETF 代码',
   etf_defensive_enabled: '补位 ETF（双空仓停车场）',
   etf_defensive_exit_ma_days: '补位出场均线',
+  etf_defensive_exit_ma_enabled: '补位出场均线开关',
   etf_defensive_hard_stop_pct: '补位硬止损',
+  etf_defensive_hard_stop_enabled: '补位独立硬止损开关',
   etf_defensive_symbols: '补位 ETF 列表',
   etf_defensive_budget_pct: '补位总预算',
   etf_position_pct: 'ETF 仓位',
@@ -305,13 +307,18 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
     }
     // 补位 ETF（cash_parking）：仅开启时校验，口径与后端 StrategyConfig.__post_init__ 一致
     if (config.etf_defensive_enabled) {
-      const exitMa = config.etf_defensive_exit_ma_days;
-      if (exitMa !== undefined && !(isNum(exitMa) && exitMa >= 2 && exitMa <= 250)) {
-        issue('etf_defensive_exit_ma_days', '须为 2~250 个交易日');
+      // 开关关闭时输入框隐藏、该条出场不生效，不再校验其数值（避免隐藏字段卡住提交）。
+      if (config.etf_defensive_exit_ma_enabled !== false) {
+        const exitMa = config.etf_defensive_exit_ma_days;
+        if (exitMa !== undefined && !(isNum(exitMa) && exitMa >= 2 && exitMa <= 250)) {
+          issue('etf_defensive_exit_ma_days', '须为 2~250 个交易日');
+        }
       }
-      const hardStop = config.etf_defensive_hard_stop_pct;
-      if (hardStop !== undefined && !(isNum(hardStop) && hardStop > 0 && hardStop < 1)) {
-        issue('etf_defensive_hard_stop_pct', '须为 0~1 的小数（如 0.06 = 6%）');
+      if (config.etf_defensive_hard_stop_enabled !== false) {
+        const hardStop = config.etf_defensive_hard_stop_pct;
+        if (hardStop !== undefined && !(isNum(hardStop) && hardStop > 0 && hardStop < 1)) {
+          issue('etf_defensive_hard_stop_pct', '须为 0~1 的小数（如 0.06 = 6%）');
+        }
       }
       const symbols = config.etf_defensive_symbols ?? [];
       if (symbols.length === 0) {

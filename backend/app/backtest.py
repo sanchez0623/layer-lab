@@ -1476,8 +1476,7 @@ class FunnelRotationBacktest:
                 self._defensive_closes_upto[symbol] = by_date
                 self.warnings.append(
                     f"补位 ETF（cash_parking）{symbol}：个股与159915双空仓次日等权买入，"
-                    f"自身硬止损 {self.config.etf_defensive_hard_stop_pct * 100:.1f}% 或"
-                    f"跌破 {self.config.etf_defensive_exit_ma_days} 日线出场，"
+                    f"{self._defensive_exit_text()}，"
                     f"主腿恢复/个股资金不足时整体让位（数据源 {source}）"
                 )
                 continue
@@ -1644,18 +1643,49 @@ class FunnelRotationBacktest:
 
         个股资金不足的让位由 strategy._beta_funding_request 在其 BUY 前发单，
         这里只管主腿恢复的让位与自身风险信号，避免两处重复发单。
+        两条自身技术出场各受一个显式开关控制：关闭时把对应参数置 0，纯函数
+        即跳过该项判定（让位不受开关影响）。
         """
         closes = self._defensive_closes_upto.get(symbol, {}).get(day, [])
+        exit_ma_days = (
+            int(self.config.etf_defensive_exit_ma_days)
+            if self.config.etf_defensive_exit_ma_enabled else 0
+        )
+        hard_stop_pct = (
+            float(self.config.etf_defensive_hard_stop_pct)
+            if self.config.etf_defensive_hard_stop_enabled else 0.0
+        )
         reason = cash_parking_exit_reason(
             closes, entry_cost, last_price,
-            exit_ma_days=self.config.etf_defensive_exit_ma_days,
-            hard_stop_pct=self.config.etf_defensive_hard_stop_pct,
+            exit_ma_days=exit_ma_days,
+            hard_stop_pct=hard_stop_pct,
             primary_entry_ok=primary_entry_ok,
             stock_funding_needed=False,
         )
         if reason and reason.startswith("指数跌破"):
-            reason = f"补位ETF跌破{self.config.etf_defensive_exit_ma_days}日线"
+            reason = f"补位ETF跌破{exit_ma_days}日线"
         return reason
+
+    def _defensive_exit_text(self) -> str:
+        """补位腿自身技术出场规则的可读描述（含开关关闭状态），供告警文案复用。"""
+        ma_on = bool(self.config.etf_defensive_exit_ma_enabled)
+        stop_on = bool(self.config.etf_defensive_hard_stop_enabled)
+        if not ma_on and not stop_on:
+            return "自身硬止损与均线出场均已关闭，只按让位卖出"
+        parts: list[str] = []
+        if stop_on:
+            parts.append(f"自身硬止损 {self.config.etf_defensive_hard_stop_pct * 100:.1f}%")
+        if ma_on:
+            parts.append(f"跌破 {self.config.etf_defensive_exit_ma_days} 日线")
+        text = f"{' 或 '.join(parts)}出场"
+        disabled: list[str] = []
+        if not stop_on:
+            disabled.append("硬止损已关闭")
+        if not ma_on:
+            disabled.append("均线出场已关闭")
+        if disabled:
+            text += f"（{'、'.join(disabled)}）"
+        return text
 
     def _manage_beta(self, day: str) -> None:
         """收盘后的 ETF 决策：先处理持仓出场/切腿，再处理空仓入场。"""

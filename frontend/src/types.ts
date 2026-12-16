@@ -133,8 +133,12 @@ export interface StrategyConfig {
   etf_defensive_enabled?: boolean;
   /** 补位 ETF 自身出场均线（按补位 ETF 自身收盘价，跌破即卖） */
   etf_defensive_exit_ma_days?: number;
+  /** 补位出场均线开关（默认 true）；false = 不按自身均线出场，只保留硬止损与让位 */
+  etf_defensive_exit_ma_enabled?: boolean;
   /** 补位 ETF 独立硬止损（0~1），不复用主腿 etf_hard_stop_pct */
   etf_defensive_hard_stop_pct?: number;
+  /** 补位独立硬止损开关（默认 true）；false = 不按自身回撤止损，只保留均线出场与让位 */
+  etf_defensive_hard_stop_enabled?: boolean;
   /** 勾选的补位 ETF 列表（可多选、等权分摊） */
   etf_defensive_symbols?: string[];
   /** 补位总预算占可用现金比例（0~0.70），在未持仓候选间等权分摊 */

@@ -387,8 +387,15 @@ class StrategyConfig:
     etf_defensive_enabled: bool = False
     # 补位 ETF 自身出场均线（用补位 ETF 自己的收盘价，不混用板块指数）。
     etf_defensive_exit_ma_days: int = 20
+    # 补位出场均线开关（默认开）：关闭后不再按补位 ETF 自身均线出场，
+    # 只保留独立硬止损与让位卖出。显式开关而非把天数置 0：数值保持可见，
+    # 随时可重新打开，不会丢失已调好的天数。
+    etf_defensive_exit_ma_enabled: bool = True
     # 补位 ETF 独立硬止损（0~1）；不复用主腿 etf_hard_stop_pct，避免调一个参数连带两条腿。
     etf_defensive_hard_stop_pct: float = 0.06
+    # 补位独立硬止损开关（默认开）：关闭后不再按补位 ETF 自身回撤止损出场，
+    # 只保留均线出场与让位卖出。理由同 etf_defensive_exit_ma_enabled。
+    etf_defensive_hard_stop_enabled: bool = True
     # 可勾选多只、相关系数不同的标的；总预算 = 可用现金 × budget_pct，等权分摊。
     etf_defensive_symbols: list[str] = field(default_factory=list)
     etf_defensive_budget_pct: float = 0.0
@@ -646,15 +653,21 @@ class StrategyConfig:
             setattr(self, name, value)
         # ---- 补位 ETF（cash_parking）校验：仅在开启时生效，老配置零行为变化 -----
         self.etf_defensive_enabled = bool(self.etf_defensive_enabled)
+        self.etf_defensive_exit_ma_enabled = bool(self.etf_defensive_exit_ma_enabled)
+        self.etf_defensive_hard_stop_enabled = bool(self.etf_defensive_hard_stop_enabled)
         if self.etf_defensive_enabled:
-            exit_ma = int(self.etf_defensive_exit_ma_days)
-            if not 2 <= exit_ma <= 250:
-                raise ValueError("etf_defensive_exit_ma_days 必须在 2~250 个交易日之间")
-            self.etf_defensive_exit_ma_days = exit_ma
-            hard_stop = float(self.etf_defensive_hard_stop_pct)
-            if not 0 < hard_stop < 1:
-                raise ValueError("etf_defensive_hard_stop_pct 必须在 (0,1) 内")
-            self.etf_defensive_hard_stop_pct = hard_stop
+            # 两个显式开关关闭时对应数值不生效（UI 也隐藏输入框），因此只在
+            # 开启时校验/归一化，避免「关掉开关后被隐藏字段的非法旧值卡住提交」。
+            if self.etf_defensive_exit_ma_enabled:
+                exit_ma = int(self.etf_defensive_exit_ma_days)
+                if not 2 <= exit_ma <= 250:
+                    raise ValueError("etf_defensive_exit_ma_days 必须在 2~250 个交易日之间")
+                self.etf_defensive_exit_ma_days = exit_ma
+            if self.etf_defensive_hard_stop_enabled:
+                hard_stop = float(self.etf_defensive_hard_stop_pct)
+                if not 0 < hard_stop < 1:
+                    raise ValueError("etf_defensive_hard_stop_pct 必须在 (0,1) 内")
+                self.etf_defensive_hard_stop_pct = hard_stop
             symbols: list[str] = []
             for raw in self.etf_defensive_symbols or []:
                 item = str(raw or "").strip().lower()

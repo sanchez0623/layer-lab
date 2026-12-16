@@ -39,10 +39,13 @@ def _engine(
     *, defensive: bool = True, index_closes: list[float] | None = None,
     defensive_closes: list[float] | None = None, day: str = DAY,
     symbols: tuple[str, ...] = (DEFENSIVE,), budget: float = 0.4,
+    exit_ma_enabled: bool = True, hard_stop_enabled: bool = True,
 ) -> tuple[FunnelRotationBacktest, BrokerAccount]:
     cfg = StrategyConfig(
         etf_beta_enabled=True,
         etf_defensive_enabled=defensive,
+        etf_defensive_exit_ma_enabled=exit_ma_enabled,
+        etf_defensive_hard_stop_enabled=hard_stop_enabled,
         etf_defensive_symbols=list(symbols),
         etf_defensive_budget_pct=budget,
         slippage_bps=0, volume_participation=1.0,
@@ -146,6 +149,31 @@ def test_cash_parking_exit_priority_and_own_signals():
     )
 
 
+def test_cash_parking_exit_switches_can_be_disabled():
+    """两条技术出场各可单独关闭：传 0 即跳过该项；让位始终优先、不受开关影响。"""
+    flat = [0.9] * 30
+    # 硬止损关闭：成本 1.0、现价 0.90（跌 10%），均线走平不触发出场
+    assert cash_parking_exit_reason(
+        flat, 1.0, 0.9, exit_ma_days=20, hard_stop_pct=0,
+        primary_entry_ok=False, stock_funding_needed=False,
+    ) is None
+    # 均线出场关闭：现价 1.0 跌破 MA20（1.25），硬止损未触发（成本 1.05 仅跌 4.8%）
+    assert cash_parking_exit_reason(
+        [1.5] * 20 + [1.0] * 10, 1.05, 1.0,
+        exit_ma_days=0, hard_stop_pct=0.06,
+        primary_entry_ok=False, stock_funding_needed=False,
+    ) is None
+    # 两条都关：让位卖出仍然生效
+    assert cash_parking_exit_reason(
+        flat, 1.0, 0.9, exit_ma_days=0, hard_stop_pct=0,
+        primary_entry_ok=True, stock_funding_needed=False,
+    ) == "腾现金买159915"
+    assert cash_parking_exit_reason(
+        flat, 1.0, 0.9, exit_ma_days=0, hard_stop_pct=0,
+        primary_entry_ok=False, stock_funding_needed=True,
+    ) == "个股资金不足，补位ETF整体让位"
+
+
 # ---- 配置校验 / 老配置兼容 -------------------------------------------------
 
 def test_default_config_has_no_defensive_behavior():
@@ -198,6 +226,29 @@ def test_cash_parking_config_validation():
             etf_defensive_enabled=True, etf_defensive_symbols=[DEFENSIVE],
             etf_defensive_budget_pct=0.4, etf_defensive_hard_stop_pct=1.2,
         )
+
+
+def test_defensive_exit_switches_default_on_and_snapshot_compat():
+    """新增开关默认开启（旧行为不变）；旧快照没有这两个键时也回落为开启。"""
+    cfg = StrategyConfig()
+    assert cfg.etf_defensive_exit_ma_enabled is True
+    assert cfg.etf_defensive_hard_stop_enabled is True
+    snap = StrategyConfig.from_snapshot({
+        "etf_defensive_enabled": True,
+        "etf_defensive_symbols": [DEFENSIVE],
+        "etf_defensive_budget_pct": 0.4,
+    })
+    assert snap.etf_defensive_exit_ma_enabled is True
+    assert snap.etf_defensive_hard_stop_enabled is True
+    # 开关关闭时不再校验被隐藏的数值（避免旧非法值卡住提交）
+    off = StrategyConfig(
+        etf_defensive_enabled=True, etf_defensive_symbols=[DEFENSIVE],
+        etf_defensive_budget_pct=0.4,
+        etf_defensive_exit_ma_enabled=False, etf_defensive_exit_ma_days=0,
+        etf_defensive_hard_stop_enabled=False, etf_defensive_hard_stop_pct=0,
+    )
+    assert off.etf_defensive_exit_ma_days == 0
+    assert off.etf_defensive_hard_stop_pct == 0
 
 
 def test_legacy_weak_trend_fields_dropped_and_disabled():
@@ -323,6 +374,38 @@ def test_defensive_exits_on_own_ma_break():
     assert len(orders) == 1
     assert orders[0].symbol == DEFENSIVE
     assert "补位ETF跌破20日线" in orders[0].reason
+
+
+def test_defensive_exit_switches_off_keep_position():
+    """两条技术出场都关闭时，跌破均线/硬止损都不再卖出（只剩让位）。"""
+    engine, account = _engine(
+        index_closes=[100.0] * 30 + [70.0] * 40,
+        defensive_closes=[1.5] * 20 + [1.0] * 10,
+        exit_ma_enabled=False, hard_stop_enabled=False,
+    )
+    pos = account.position(DEFENSIVE)
+    pos.beta_qty = 10_000
+    pos.beta_cost = 10_500.0  # 均价 1.05：现价 1.0 本可触发均线出场
+    pos.last_price = 1.0
+    engine._manage_beta(DAY)
+    assert [o for o in _pending(account) if o.side == "SELL"] == []
+
+
+def test_defensive_exit_switches_off_still_yield_on_primary_recovery():
+    """关闭自身技术出场不影响让位：159915 恢复入场时补位腿仍整体卖出。"""
+    engine, account = _engine(
+        index_closes=[100.0 + i * 0.1 for i in range(70)],
+        exit_ma_enabled=False, hard_stop_enabled=False,
+    )
+    pos = account.position(DEFENSIVE)
+    pos.beta_qty = 10_000
+    pos.beta_cost = 10_500.0
+    pos.last_price = 1.0
+    engine._manage_beta(DAY)
+    orders = [o for o in _pending(account) if o.side == "SELL"]
+    assert len(orders) == 1
+    assert orders[0].symbol == DEFENSIVE
+    assert "腾现金买159915" in orders[0].reason
 
 
 def test_multiple_defensive_equal_split_budget():
