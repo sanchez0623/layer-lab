@@ -45,6 +45,12 @@
 | 11 | `docs/agents/domain-trading.md` | 记一笔「已可视化 / 在哪调」 | 建议做 |
 | 12 | 版本号三处 | `backend/app/__init__.py` + `frontend/package.json` + `main.py FastAPI(version=)` | **必做**（AGENTS.md 铁律） |
 
+## 开关控件选型（2026-12-16 约定）
+
+- **大模块开关**（整块功能启停，如「启用做 T」「指数 beta 腿」「补位 ETF 停车场」「闲置资金逆回购」）：继续用 `SwitchRow`。
+- **单个参数 / 条件开关**（如补位出场均线、补位硬止损、ATR 自适应、与个股并存、当月不盈利不提取）：用 `Field` 的 `action` 插槽 + `InlineSwitch`（参数级小开关），不占额外行高；纯开关行可省略 `Field.children`。
+- 关闭时**保留数值并置灰输入框**（`disabled`），不要隐藏，避免布局跳动；完整语义放 `InlineSwitch.title` 悬停提示，`label` 只放极短说明（如「启用」「双均线」）。
+
 ## 治本加固（能把「靠 grep」升级成「靠 CI」）
 
 1. ✅ **已落地（2026-12-15）**：`backend/tests/test_config_field_sync.py` 守卫「后端 `StrategyConfig` 字段集 ⊆ 前端 fallbackConfig 键集 ⊆ types.ts 声明」，后端加字段而前端 `fallbackConfig`/`types.ts` 漏登记即 CI 红。起因：`deep_loss_threshold`/`right_drawdown_max_adds` 等 19 个字段漏登记，被 `mergeKnown` 静默丢弃致同参回测结果漂移。仍待办：**`AccountConfigRequest` ↔ api.ts `Pick` ↔ 两页控件** 的对称性断言（模拟盘可编辑字段一致性）。

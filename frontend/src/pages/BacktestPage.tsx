@@ -16,7 +16,7 @@ import FeeConfigPanel from '../components/FeeConfigPanel';
 import ScreenerConfigPanel from '../components/ScreenerConfigPanel';
 import PaginationBar from '../components/PaginationBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
 import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import BatchResultsPanel from '../components/BatchResultsPanel';
@@ -2222,12 +2222,16 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <SwitchRow label="达标转 Trailing（两段式止盈）" description="开启后：浮盈达到价格轨止盈（默认15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓。关闭 = 到点即一次性清仓（旧行为）" checked={Boolean(config.trailing_take_profit_enabled)} onCheckedChange={(checked) => updateConfig('trailing_take_profit_enabled', checked)} />
                   {config.trailing_take_profit_enabled && (
                     <>
-                      <SwitchRow label="ATR 自适应回撤（实验M5）" description="开启：每根bar按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值，高波动让大趋势奔跑；关闭 = 固定用回撤清仓比例" checked={Boolean(config.trailing_atr_adaptive)} onCheckedChange={(checked) => updateConfig('trailing_atr_adaptive', checked)} />
                       <FormGrid className="mt-2">
                         <Field label="Trailing 回撤清仓（%）" hint="转 trailing 后，从浮盈峰值回撤该比例即清仓（0~100，不含 0）。默认 6%；ATR 自适应时作为下限" error={configIssues.trailing_drawdown_pct}>
                           <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_drawdown_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_drawdown_pct', Number(value) / 100)} />
                         </Field>
-                        <Field label="Trailing 回撤上限（%）" hint="ATR 自适应时阈值最高到此（默认 15%），须大于回撤清仓（下限）" error={configIssues.trailing_atr_cap}>
+                        <Field
+                          label="回撤上限（%）"
+                          hint="ATR 自适应时阈值最高到此（默认 15%），须大于回撤清仓（下限）"
+                          error={configIssues.trailing_atr_cap}
+                          action={<InlineSwitch checked={Boolean(config.trailing_atr_adaptive)} onCheckedChange={(checked) => updateConfig('trailing_atr_adaptive', checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" />}
+                        >
                           <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_atr_cap ?? 0.15) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_atr_cap', Number(value) / 100)} />
                         </Field>
                       </FormGrid>
@@ -2307,12 +2311,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 <div className="rounded-xl border bg-muted/25 p-3">
                     <SwitchRow label="指数 beta 腿（创业板 ETF）" description="个股空仓时持有 ETF；选到个股后卖出换股，不占 16 笔加仓序列" checked={Boolean(config.etf_beta_enabled)} onCheckedChange={(checked) => updateConfig('etf_beta_enabled', checked)} />
                     {config.etf_beta_enabled && (
-                      <SwitchRow className="mt-1" label="与个股并存（不互斥）" description="选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" checked={Boolean(config.etf_beta_coexist)} onCheckedChange={(checked) => updateConfig('etf_beta_coexist', checked)} />
-                    )}
-                    {config.etf_beta_enabled && (
-                      <SwitchRow className="mt-1" label="入场须同时站上出场均线" description="开启（默认）：除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转，但 V 型反弹入场更晚。关闭：只看入场均线（仍受不追高/冷却约束）" checked={config.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => updateConfig('etf_entry_require_exit_ma', checked)} />
-                    )}
-                    {config.etf_beta_enabled && (
                       <FormGrid className="mt-2">
                         <Field label="ETF 代码" hint="默认创业板 ETF 159915" error={configIssues.etf_symbol}>
                           <SelectField value={config.etf_symbol ?? 'sz.159915'} onValueChange={(value) => updateConfig('etf_symbol', value)} options={[
@@ -2321,10 +2319,22 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                             { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' },
                           ]} />
                         </Field>
-                        <Field label="仓位（占权益 %）" hint="空仓时买入的 ETF 市值占账户权益比例（上限 50%，个股腿可满仓）" error={configIssues.etf_position_pct}>
+                        <Field
+                          label="仓位（%权益）"
+                          hint="空仓时买入的 ETF 市值占账户权益比例（上限 50%，个股腿可满仓）"
+                          error={configIssues.etf_position_pct}
+                          action={<InlineSwitch checked={Boolean(config.etf_beta_coexist)} onCheckedChange={(checked) => updateConfig('etf_beta_coexist', checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" />}
+                        >
                           <NumberInput unit="%" min={1} max={50} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
                         </Field>
-                        <Field label="入场均线（日）" hint="创业板指收盘站上该均线才持 ETF" error={configIssues.etf_entry_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_entry_ma_days ?? 60} onChange={(value) => updateConfig('etf_entry_ma_days', Number(value))} /></Field>
+                        <Field
+                          label="入场均线（日）"
+                          hint="创业板指收盘站上该均线才持 ETF；「双均线」开启时还须站上出场均线"
+                          error={configIssues.etf_entry_ma_days}
+                          action={<InlineSwitch checked={config.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => updateConfig('etf_entry_require_exit_ma', checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" />}
+                        >
+                          <NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_entry_ma_days ?? 60} onChange={(value) => updateConfig('etf_entry_ma_days', Number(value))} />
+                        </Field>
                         <Field label="出场均线（日）" hint="创业板指收盘跌破该均线清 ETF" error={configIssues.etf_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_exit_ma_days', Number(value))} /></Field>
                         <Field label="ETF 硬止损（%）" hint="ETF 价格较建仓成本回撤达到该幅度立即清仓" error={configIssues.etf_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.1} value={Number(((config.etf_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_hard_stop_pct', Number(value) / 100)} /></Field>
                         <Field label="不追高上限（偏离均线 %）" hint="指数收盘高于入场均线超过该幅度时不建仓，等回踩再买；0 关闭" error={configIssues.etf_entry_max_deviation}><NumberInput unit="%" min={0} max={50} step={0.5} value={Number(((config.etf_entry_max_deviation ?? 0) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_entry_max_deviation', Number(value) / 100)} /></Field>
@@ -2335,20 +2345,24 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <SwitchRow className="mt-1" label="补位 ETF · 双空仓停车场（cash_parking）" description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
-                      <div className="mt-2 grid gap-1.5">
-                        <SwitchRow label="补位出场均线" description="开启（默认）：补位 ETF 自身收盘跌破该均线即卖出。关闭：不按均线出场，只保留独立硬止损与让位卖出" checked={config.etf_defensive_exit_ma_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_exit_ma_enabled', checked)} />
-                        <SwitchRow label="补位独立硬止损" description="开启（默认）：补位 ETF 较其建仓成本回撤达该幅度即卖出。关闭：不按硬止损出场，只保留均线出场与让位卖出" checked={config.etf_defensive_hard_stop_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_hard_stop_enabled', checked)} />
-                        {(config.etf_defensive_exit_ma_enabled !== false || config.etf_defensive_hard_stop_enabled !== false) && (
-                          <FormGrid className="mt-1">
-                            {config.etf_defensive_exit_ma_enabled !== false && (
-                              <Field label="补位出场均线（日）" hint="补位 ETF 自身收盘跌破该均线即卖出" error={configIssues.etf_defensive_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} /></Field>
-                            )}
-                            {config.etf_defensive_hard_stop_enabled !== false && (
-                              <Field label="补位独立硬止损（%）" hint="补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损" error={configIssues.etf_defensive_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.5} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} /></Field>
-                            )}
-                          </FormGrid>
-                        )}
-                      </div>
+                      <FormGrid className="mt-2">
+                        <Field
+                          label="补位出场均线（日）"
+                          hint={config.etf_defensive_exit_ma_enabled === false ? '已关闭：不按均线出场，只保留硬止损与让位卖出' : '补位 ETF 自身收盘跌破该均线即卖出'}
+                          error={configIssues.etf_defensive_exit_ma_days}
+                          action={<InlineSwitch checked={config.etf_defensive_exit_ma_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_exit_ma_enabled', checked)} label="启用" title="补位出场均线：开启（默认）时补位 ETF 自身收盘跌破该均线即卖出；关闭则不按均线出场，只保留独立硬止损与让位卖出" />}
+                        >
+                          <NumberInput unit="日" min={2} max={250} step={1} precision={0} disabled={config.etf_defensive_exit_ma_enabled === false} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} />
+                        </Field>
+                        <Field
+                          label="补位独立硬止损（%）"
+                          hint={config.etf_defensive_hard_stop_enabled === false ? '已关闭：不按硬止损出场，只保留均线出场与让位卖出' : '补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损'}
+                          error={configIssues.etf_defensive_hard_stop_pct}
+                          action={<InlineSwitch checked={config.etf_defensive_hard_stop_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_hard_stop_enabled', checked)} label="启用" title="补位独立硬止损：开启（默认）时补位 ETF 较其建仓成本回撤达该幅度即卖出；关闭则不按硬止损出场，只保留均线出场与让位卖出" />}
+                        >
+                          <NumberInput unit="%" min={0.1} max={99} step={0.5} disabled={config.etf_defensive_hard_stop_enabled === false} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} />
+                        </Field>
+                      </FormGrid>
                     )}
                     {config.etf_beta_enabled && config.etf_defensive_enabled && (
                       <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
@@ -2429,9 +2443,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           </Field>
                         )}
                         {config.withdraw_mode === 'monthly' && (
-                          <Field label="当月不盈利则不提取" hint="已实现盈亏 <= 0 的月份不触发提现">
-                            <SwitchRow label="当月不盈利则不提取" description={config.withdraw_skip_when_no_profit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'} checked={Boolean(config.withdraw_skip_when_no_profit)} onCheckedChange={(checked) => updateConfig('withdraw_skip_when_no_profit', checked)} className="w-full" />
-                          </Field>
+                          <Field
+                            label="当月不盈利则不提取"
+                            hint={config.withdraw_skip_when_no_profit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'}
+                            action={<InlineSwitch checked={Boolean(config.withdraw_skip_when_no_profit)} onCheckedChange={(checked) => updateConfig('withdraw_skip_when_no_profit', checked)} label={config.withdraw_skip_when_no_profit ? '开启' : '关闭'} title="当月不盈利则不提取：开启时已实现盈亏 <= 0 的月份不触发提现；关闭则无盈利月份仍按固定金额提取（仅以现金余额封顶）" />}
+                          />
                         )}
                       </>
                     )}
