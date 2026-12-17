@@ -127,6 +127,8 @@ fetch 的选项）。
 
 ## 数据库改动注意
 
+- **改库结构（建表/加列/加索引）先读 `docs/agents/sql-changes.md`**：那里有幂等铁律、
+  三个 SQLite 库的 DDL 位置、当前全量结构与变动台账；改完必须补一行台账。
 - 服务器真实数据在容器内 `/data/app.db`，查询/修正要走 `docker exec layer-lab python ...`。
 - 费率等全局设置存在 `app_settings` 表（key=`fee_config_v1`，万分之口径）。
 - 已存在模拟账户会把创建时的费率/配置**快照**进自己的 `config`，改全局不会回填老账户。
