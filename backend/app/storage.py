@@ -257,6 +257,18 @@ class SQLiteStorage:
                 except sqlite3.OperationalError:
                     pass  # 列已存在
 
+            # 回测列表覆盖索引：必须建在补列之后（旧库要先有 rolling_3y_return）。
+            # backtests 的物理列序是 id,name,status,created_at,**payload**,摘要列——
+            # 摘要列排在 payload 这个十几 MB 级的 BLOB 之后，读它们必须顺着溢出页把
+            # 整份 payload 拖进来（399 份报告 ≈ 80MB，实测 ~190ms/次）。列表只需要
+            # 这 7 个标量列，做成覆盖索引后查询退化为纯索引扫描（实测 ~1ms，
+            # 与报告体积无关），彻底绕开 payload 所在的数据页。
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_backtests_list ON backtests("
+                "created_at DESC, id, name, status,"
+                "annualized_return, total_return, rolling_3y_return)"
+            )
+
     def get_setting(self, key: str) -> str | None:
         with self._connect() as connection:
             row = connection.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
@@ -318,10 +330,14 @@ class SQLiteStorage:
     ) -> dict[str, Any]:
         """回测报告列表：按 Report ID / 名称筛选 + 后台分页 + 轻量指标摘要。
 
-        主查询只读摘要列，不解析 payload：长回测单份 payload 可能达十几 MB。
-        收益两列写入时已物化到 backtests 表；旧报告（列值 NULL）只对**当前页**解压
-        解析一次并回写，翻页逐页消化，避免一次性全库解压。总耗时从 perf_logs 按当前页
-        ID 聚合（走 idx_perf_logs_backtest 索引），与耗时分析页同一口径。
+        主查询只读 7 个摘要列，不 SELECT payload、不解析 payload，并走覆盖索引
+        idx_backtests_list：payload 在物理行里排在摘要列之前，任何对摘要列的读取
+        都会把整份 payload（解压后十几 MB）的溢出页拖进来，这是列表接口 2s 量级
+        耗时的根因，覆盖索引把这条路径彻底切断。
+        收益列写入时已物化到 backtests 表；旧报告（列值 NULL）只对**当前页**按 id
+        单条取 payload 解压一次并回写，翻页逐页消化，避免一次性全库解压。总耗时从
+        perf_logs 按当前页 ID 聚合（走 idx_perf_logs_backtest 索引），与耗时分析页
+        同一口径。
         """
         where = ""
         args: list[Any] = []
@@ -334,11 +350,10 @@ class SQLiteStorage:
             args = [pattern, pattern]
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id,name,status,created_at,annualized_return,total_return,rolling_3y_return,payload"
+                "SELECT id,name,status,created_at,annualized_return,total_return,rolling_3y_return"
                 f" FROM backtests{where} ORDER BY created_at DESC,id",
                 args,
             ).fetchall()
-        payloads = {row["id"]: row["payload"] for row in rows}
         headers = [
             {
                 "id": row["id"], "name": row["name"],
@@ -352,15 +367,23 @@ class SQLiteStorage:
         result = paginate(headers, page=page, page_size=page_size)
         items: list[dict[str, Any]] = result["items"]
 
-        # 旧报告惰性回填：只处理当前页、只在缺值时解压 payload；写库持锁与并发落库互斥。
+        # 旧报告惰性回填：只处理当前页、只对缺值行按 id 取 payload；写库持锁与并发落库互斥。
         missing = [item for item in items
                    if item["annualized_return"] is None or item["total_return"] is None
                    or item["rolling_3y_return"] is None]
         if missing:
+            ids = [item["id"] for item in missing]
+            placeholders = ",".join("?" for _ in ids)
             with self._lock, self._connect() as connection:
+                payloads = {
+                    row["id"]: row["payload"]
+                    for row in connection.execute(
+                        f"SELECT id,payload FROM backtests WHERE id IN ({placeholders})", ids,
+                    ).fetchall()
+                }
                 for item in missing:
                     try:
-                        report = json.loads(_decompress_report_payload(payloads[item["id"]]))
+                        report = json.loads(_decompress_report_payload(payloads.get(item["id"])))
                     except (ValueError, TypeError, zlib.error):
                         continue  # 损坏 / 空 payload：保持 None，前端显示「—」
                     annualized, total = _summary_metrics(report)
