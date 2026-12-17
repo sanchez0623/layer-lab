@@ -8,6 +8,8 @@
 """
 import json
 
+import pytest
+
 from app.storage import SQLiteStorage
 
 
@@ -77,3 +79,116 @@ def test_query_backtests_does_not_parse_payload(tmp_path):
     page = storage.query_backtests()
     assert page["items"][0]["id"] == "bt1"
     assert page["items"][0]["name"] == "测试"
+
+
+# ---------------------------------------------------------------------------
+# 列表性能：backtests 的物理列序把 payload 排在摘要列之前，一旦 SELECT payload
+# 或回表读摘要列，就会把整份报告（解压后十几 MB）的溢出页拖进来。
+# ---------------------------------------------------------------------------
+
+def test_query_backtests_never_selects_payload(tmp_path, monkeypatch):
+    """列表 SQL 不得出现 payload：线上 399 份报告全量读 payload 实测约 1.5s。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    for index in range(5):
+        storage.save_backtest(make_report(report_id=f"bt{index}", size=400))
+    # 摘要列已物化（等价于线上新报告），此时列表查询完全没有理由碰 payload。
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET annualized_return=0.1,total_return=0.2,rolling_3y_return=0.05"
+        )
+
+    statements: list[str] = []
+    original_connect = SQLiteStorage._connect
+
+    def traced_connect(self):
+        connection = original_connect(self)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(SQLiteStorage, "_connect", traced_connect)
+    storage.query_backtests()
+
+    payload_reads = [
+        sql for sql in statements
+        if "backtests" in sql.lower() and "payload" in sql.lower()
+    ]
+    assert payload_reads == [], f"列表扫描不应读 payload: {payload_reads}"
+
+    # 真有缺值时，也只允许「按 id 取当前页」，不得退化成全表 SELECT payload。
+    statements.clear()
+    with storage._connect() as connection:
+        connection.execute("UPDATE backtests SET total_return=NULL")
+    storage.query_backtests()
+    payload_reads = [
+        sql for sql in statements
+        if "backtests" in sql.lower() and "payload" in sql.lower()
+    ]
+    assert payload_reads, "缺值时应当回填"
+    assert all("WHERE id IN" in sql for sql in payload_reads), payload_reads
+
+
+def test_query_backtests_uses_covering_index(tmp_path):
+    """列表 SQL 必须命中覆盖索引，避免回表把 payload 数据页带进来。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    storage.save_backtest(make_report(size=50))
+    with storage._connect() as connection:
+        plan = " ".join(
+            str(row[3]) for row in connection.execute(
+                "EXPLAIN QUERY PLAN SELECT id,name,status,created_at,annualized_return,"
+                "total_return,rolling_3y_return FROM backtests"
+                " ORDER BY created_at DESC,id"
+            )
+        )
+    assert "COVERING INDEX idx_backtests_list" in plan, plan
+
+
+def test_query_backtests_backfills_legacy_rows_by_id(tmp_path):
+    """旧报告摘要列为 NULL：按 id 单条取 payload 回填，并写回冗余列。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    report = make_report(size=200)
+    report["metrics"] = {"annualized_return": 0.11, "total_return": 0.22}
+    storage.save_backtest(report)
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET annualized_return=NULL,total_return=NULL,rolling_3y_return=NULL"
+            " WHERE id=?",
+            ("bt1",),
+        )
+
+    item = storage.query_backtests()["items"][0]
+    assert item["annualized_return"] == pytest.approx(0.11)
+    assert item["total_return"] == pytest.approx(0.22)
+
+    with storage._connect() as connection:
+        row = connection.execute(
+            "SELECT annualized_return,total_return FROM backtests WHERE id=?", ("bt1",),
+        ).fetchone()
+    assert row["annualized_return"] == pytest.approx(0.11)
+    assert row["total_return"] == pytest.approx(0.22)
+
+
+def test_query_backtests_backfills_only_current_page(tmp_path):
+    """缺值回填只处理当前页：翻到别的页面的旧报告不应在本页被解压。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    for report_id, created_at in (
+        ("bt-new", "2025-01-02T00:00:00"),
+        ("bt-old", "2025-01-01T00:00:00"),
+    ):
+        report = make_report(report_id=report_id)
+        report["created_at"] = created_at
+        report["metrics"] = {"annualized_return": 0.05, "total_return": 0.1}
+        storage.save_backtest(report)
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET annualized_return=NULL,total_return=NULL,rolling_3y_return=NULL"
+        )
+
+    first = storage.query_backtests(page=1, page_size=1)["items"][0]
+    assert first["id"] == "bt-new"
+    assert first["annualized_return"] == pytest.approx(0.05)
+
+    with storage._connect() as connection:
+        untouched = connection.execute(
+            "SELECT annualized_return FROM backtests WHERE id=?", ("bt-old",),
+        ).fetchone()
+    assert untouched["annualized_return"] is None, "第 2 页的旧报告不应在本页被回填"
