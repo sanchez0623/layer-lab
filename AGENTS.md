@@ -21,6 +21,8 @@
   小改动 patch +1，大功能 minor +1，重构/不兼容 major +1，拿不准先问。
 - **测试**：涉及资金/撮合/规则判定的改动必须补 pytest 单测，本地 `pytest` 过了再合、再部署。
 - **及时推送**：改完功能及时 commit 并 push 到 `origin`（GitHub），push 触发 CI，红了先修再继续。
+- **SQL 变动要登记**：新增/改表、加列、加索引、改约束，必须写进 `docs/agents/sql-changes.md`
+  的变动台账（版本 + 原因 + 机制 + 回滚），并遵守其中的幂等/只增不删铁律。详见该文档。
 
 ## 架构原则（硬约束，全文见 `docs/agents/conventions.md`）
 
@@ -33,11 +35,12 @@
 
 | 当你要… | 读这个 |
 |---|---|
-| 部署 / 改配置 / 碰服务器 / HTTPS 证书 / 数据库 | `docs/agents/deploy.md` |
+| 部署 / 改配置 / 碰服务器 / HTTPS 证书 | `docs/agents/deploy.md` |
 | commit / push / 开分支 / 版本号 / 解冲突 / git 凭据 / 行尾 CRLF | `docs/agents/git-workflow.md` |
 | 改交易撮合 / 做T / 止盈 / 加仓 / strategy_state / baostock | `docs/agents/domain-trading.md` |
 | 新增 / 改动 `StrategyConfig` 配置字段，或把参数在回测 / 模拟盘做成可视化可调 | `docs/agents/config-field-sync.md` |
 | 新增列表接口 / 分页，或对齐架构原则全文 | `docs/agents/conventions.md` |
+| 新增/改表、加列、加索引、改约束，或排查「线上库缺列 / 列表突然变慢」 | `docs/agents/sql-changes.md` |
 | 通用工程设计原则（SOLID/KISS/DRY 等，非项目特定，可选读） | `docs/agents/design-principles.md` |
 
 ## README 更新口径
