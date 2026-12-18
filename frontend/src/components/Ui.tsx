@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react';
-import { useState } from 'react';
+import type { ReactNode, Ref } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, ChevronDownIcon, FlaskConical, Inbox, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Switch } from '@/components/ui/switch';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description: string; actions?: ReactNode }) {
   return (
@@ -176,6 +177,61 @@ const badgeToneClass: Record<string, string> = {
 
 export function Badge({ children, tone = 'neutral', title, className }: { children: ReactNode; tone?: 'neutral' | 'indigo' | 'red' | 'green' | 'amber'; title?: string; className?: string }) {
   return <ShadcnBadge variant="outline" title={title} className={cn('h-5 rounded-md px-2 font-medium', badgeToneClass[tone], className)}>{children}</ShadcnBadge>;
+}
+
+/**
+ * 列表里的长文本单元格：宽度封顶 + 省略号截断，真实内容不换行挤压邻列；
+ * 悬停时用浮动气泡（portal 渲染，不会被表格横向滚动容器裁剪）显示全文。
+ * 只有内容确实被截断时才弹气泡，短文本悬停不打扰。
+ */
+export function TruncatedText({
+  text, className, maxWidthClass = 'max-w-[240px]', side = 'top', align = 'start', tooltipClassName,
+}: {
+  text?: string | null;
+  /** 文本自身的样式（字号 / 字重 / 颜色）。 */
+  className?: string;
+  /** 截断宽度上限，默认 240px；不同表格按列宽调整。 */
+  maxWidthClass?: string;
+  side?: 'top' | 'bottom' | 'left' | 'right';
+  align?: 'start' | 'center' | 'end';
+  tooltipClassName?: string;
+}) {
+  const value = String(text ?? '').trim();
+  const ref = useRef<HTMLSpanElement | null>(null);
+  // 是否真被截断（scrollWidth > clientWidth）：决定气泡要不要弹。
+  // 用 ResizeObserver 在布局阶段判定，而不是等悬停——悬停时再翻状态，
+  // tooltip 会错过那次 enter 事件而不弹（2026-12-18 实测踩坑）。
+  const [truncated, setTruncated] = useState(false);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const measure = () => setTruncated(element.scrollWidth > element.clientWidth + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [value, maxWidthClass]);
+  if (!value) return <span className="text-muted-foreground">—</span>;
+  return (
+    <Tooltip disabled={!truncated}>
+      <TooltipTrigger
+        // Trigger 的类型按默认渲染的 <button> 推导，这里 render 成 <span>，
+        // 所以对 ref 做一次窄化断言（运行时挂到的就是那个 span）。
+        ref={ref as Ref<HTMLButtonElement>}
+        delay={200}
+        render={<span className={cn('block w-full truncate', maxWidthClass, className)} />}
+      >
+        {value}
+      </TooltipTrigger>
+      <TooltipContent
+        side={side}
+        align={align}
+        className={cn('max-w-[420px] whitespace-pre-wrap break-words text-left leading-5', tooltipClassName)}
+      >
+        {value}
+      </TooltipContent>
+    </Tooltip>
+  );
 }
 
 /**

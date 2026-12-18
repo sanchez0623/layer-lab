@@ -1,6 +1,6 @@
 import { ArrowLeft, Layers3, Play, Trash2 } from 'lucide-react';
 import type { BacktestBatchSummary, BacktestJobView } from '../types';
-import { Badge, EmptyState, Loading, Panel } from './Ui';
+import { Badge, EmptyState, Loading, Panel, TruncatedText } from './Ui';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { dateTime, integer, money, percent, signedPercent } from '../lib/format';
@@ -75,7 +75,7 @@ export default function BatchResultsPanel({
             const hi = returns.length ? Math.max(...returns) : null;
             return (
               <TableRow key={job.id} className="cursor-pointer" onClick={() => onOpenBatch(job.id)}>
-                <TableCell className="font-medium">{job.name}</TableCell>
+                <TableCell className="max-w-[320px]"><TruncatedText text={job.name} maxWidthClass="max-w-[320px]" className="font-medium text-foreground" /></TableCell>
                 <TableCell className="text-[12px]">{dateTime(job.updated_at)}</TableCell>
                 <TableCell className="text-right font-mono text-[12px]">{accounts.length}</TableCell>
                 <TableCell className="text-right font-mono text-[12px]">
@@ -145,7 +145,7 @@ function BatchSummary({ batch, onClose, onViewReport }: {
           <TableBody>
             {batch.accounts.map((row) => (
               <TableRow key={row.id}>
-                <TableCell className="font-medium">{row.name}</TableCell>
+                <TableCell className="max-w-[280px]"><TruncatedText text={row.name} maxWidthClass="max-w-[280px]" className="font-medium text-foreground" /></TableCell>
                 <TableCell className="text-right font-mono text-[12px]">{money(row.initial_cash, 0)}</TableCell>
                 <TableCell><Badge tone="indigo">第 {row.pick_index} 名</Badge></TableCell>
                 <TableCell className="text-right font-mono text-[12px]">{row.final_equity != null ? money(row.final_equity, 0) : '—'}</TableCell>

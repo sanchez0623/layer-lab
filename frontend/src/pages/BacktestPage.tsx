@@ -16,7 +16,7 @@ import FeeConfigPanel from '../components/FeeConfigPanel';
 import ScreenerConfigPanel from '../components/ScreenerConfigPanel';
 import PaginationBar from '../components/PaginationBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty, TruncatedText } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
 import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import BatchResultsPanel from '../components/BatchResultsPanel';
@@ -3345,14 +3345,14 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <TableHead className="text-right" title="总收益率，与报告详情一致">总收益</TableHead>
                     <TableHead className="text-right" title="当前滚动3年收益率（TWR 口径，加回提现）；点开报告看每个窗口。窗口不足3年显示 —">当前滚动3年</TableHead>
                     <TableHead className="text-right" title="各阶段埋点累计耗时（非墙钟运行时长）；旧报告未埋点显示 —">总耗时</TableHead>
-                    <TableHead>创建时间</TableHead><TableHead>操作</TableHead>
+                    <TableHead>创建时间</TableHead><TableHead className="sticky right-0 z-10 w-[1%] border-l bg-card text-right">操作</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
                     {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={11} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell><input type="checkbox" aria-label={`选择报告 ${item.name}`} className="size-3.5 accent-primary align-middle" checked={reportSelection.has(item.id)} onChange={() => toggleReportSelection(item.id)} /></TableCell>
-                        <TableCell><code className="font-mono text-[10px] text-muted-foreground" title={item.id}>{item.id}</code></TableCell>
-                        <TableCell><strong className="text-[12px]">{item.name}</strong></TableCell>
+                        <TableCell><TruncatedText text={item.id} maxWidthClass="max-w-[96px]" className="font-mono text-[10px] text-muted-foreground" /></TableCell>
+                        <TableCell><TruncatedText text={item.name} className="text-[12px] font-semibold text-foreground" /></TableCell>
                         <TableCell><Badge tone={lower(item.status) === 'completed' ? 'green' : 'neutral'}>{statusLabel(item.status)}</Badge></TableCell>
                         <TableCell><span className="font-mono text-[11px] text-muted-foreground" title={item.daily_source ? `报告实际日线源：${item.daily_source}` : '无法从报告快照判定日线源'}>{item.daily_source ?? '—'}</span></TableCell>
                         <TableCell className={cn('text-right font-mono text-[12px]', item.annualized_return != null && (item.annualized_return >= 0 ? 'text-destructive' : 'text-success'))} title="年化收益率（TWR 口径）">{signedPercent(item.annualized_return)}</TableCell>
@@ -3360,8 +3360,8 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <TableCell className={cn('text-right font-mono text-[12px]', item.rolling_3y_return != null && (item.rolling_3y_return >= 0 ? 'text-destructive' : 'text-success'))} title="当前滚动3年收益率（TWR 口径）；点开报告查看详情序列">{item.rolling_3y_return != null ? signedPercent(item.rolling_3y_return) : '—'}</TableCell>
                         <TableCell className="text-right font-mono text-[12px] text-muted-foreground" title="埋点累计耗时，点击「查看」后可进耗时分析页看各阶段">{formatPerfMs(item.perf_total_ms)}</TableCell>
                         <TableCell className="text-[12px]">{dateTime(item.created_at)}</TableCell>
-                        <TableCell>
-                          <div className="flex items-center gap-1">
+                        <TableCell className="sticky right-0 z-10 border-l bg-card">
+                          <div className="flex items-center justify-end gap-1">
                             <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => void loadReport(item.id)} disabled={deletingId === item.id || applyingReportId === item.id}>查看</button>
                             <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" type="button" onClick={() => void applyReportFromList(item.id)} disabled={deletingId === item.id || applyingReportId !== null}>{applyingReportId === item.id ? '带入中' : '带入回测'}</button>
                             <button className="rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10" type="button" onClick={() => setPendingDelete({ id: item.id, name: item.name })} disabled={deletingId === item.id || applyingReportId === item.id}>{deletingId === item.id ? '删除中' : '删除'}</button>
