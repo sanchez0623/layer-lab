@@ -587,29 +587,32 @@ class LayeredTStrategy(Strategy):
 
     def _liquidation_requests(self, position: Position, mode: str) -> list[OrderRequest]:
         requests: list[OrderRequest] = []
-        # 卖出阈值按板块口径：科创板最小申报 200 股，创业板/主板 100 股整手。
-        # 低于阈值的零头不单独发单（清仓走 broker 零股整笔卖出通道）。
-        min_sell = board_sell_threshold(position.symbol)
+        # 买入申报阈值按板块口径：科创板最小申报 200 股，创业板/主板 100 股整手。
+        # 只用于逆T回补（BUY）——买入没有「零股整笔」通道，低于阈值的回补单必被拒。
+        # 卖出**不再**用该阈值卡：清仓卖单走 broker 的零股整笔卖出通道（见下）。
+        min_declare = board_sell_threshold(position.symbol)
         # 清仓守卫：有未回补逆T缺口时，**先**发 BUY RT 回补还原底仓，再清仓——否则永久仓
         # 卖出后会留下永久裸缺口（卖飞的份额再也无法通过轮动买回）。回补单排在清仓卖单之前，
         # 撮合时先成交 BUY RT 还原 permanent_qty（回补不占 T+1 锁定，可卖数量即时恢复），
-        # 随后 PERMANENT 清仓卖单即可卖全部还原后的底仓。
+        # 随后 PERMANENT 清仓卖单即可卖还原后的底仓（还原出来的份额下一根 bar 的清仓单覆盖）。
         rt_quantity = position.reverse_t_qty
-        if rt_quantity > 0 and rt_quantity >= min_sell:
+        if rt_quantity > 0 and rt_quantity >= min_declare:
             requests.append(OrderRequest(
                 symbol=position.symbol, side="BUY", quantity=rt_quantity,
                 purpose="RT", execution_mode=mode, reason="清仓前回补逆T缺口",
             ))
-        t_quantity = min(position.t_qty, position.permanent_sellable_qty)
-        if t_quantity >= min_sell:
+        # 清仓只发**一笔** SELL：数量覆盖整笔持仓（永久仓 + 做T仓；total_qty 已含 T 仓），
+        # 按 T+1 可卖数量裁剪（sellable_qty 已扣掉当日买入的锁定份额，剩余部分次日再清）。
+        # 旧口径把 T 仓与永久仓拆成两笔、且各自卡板块最小申报阈值（科创板 200 股），
+        # 于是「持仓只剩 1 股零头」时两笔都不发 → position.total_qty 永远 > 0 →
+        # 轮次永不闭合 → 轮动停摆（REPORT 死锁：T 仓留 1 股、永久仓留 1 股各一例）。
+        # broker 侧 PERMANENT 卖出已支持跨账本（先扣可卖永久仓账本、溢出部分由 T 账本承接），
+        # 因此一笔卖单即可把整笔持仓（含 T 仓零头）卖光，不留尾巴。
+        # 另注：ETF beta 腿走 BETA 账本独立平仓，不计入股票腿清仓，故再与 stock_qty 取小。
+        quantity = min(position.total_qty, position.sellable_qty, position.stock_qty)
+        if quantity > 0:
             requests.append(OrderRequest(
-                symbol=position.symbol, side="SELL", quantity=t_quantity,
-                purpose="T", execution_mode=mode, reason=self.close_reason or "整体止盈_先平T",
-            ))
-        permanent_quantity = position.permanent_sellable_qty
-        if permanent_quantity >= min_sell:
-            requests.append(OrderRequest(
-                symbol=position.symbol, side="SELL", quantity=permanent_quantity,
+                symbol=position.symbol, side="SELL", quantity=quantity,
                 purpose="PERMANENT", execution_mode=mode,
                 reason=self.close_reason or "整体止盈_永久仓",
             ))
