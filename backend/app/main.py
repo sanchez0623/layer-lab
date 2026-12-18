@@ -51,6 +51,7 @@ from .paper_analytics import (
     paper_strategy_switches,
 )
 from .quan_data import QuanRefresher, QuanStore, quan_data_dir
+from .report_source import resolve_daily_source
 from .rotation import (
     rescreen_and_advance, should_rescreen, _current_symbol, NOTE_STALE_DATA,
     set_from_run as set_rotation_from_run, set_pool as set_rotation_pool,
@@ -1041,7 +1042,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.0.4",
+        version="4.0.5",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2981,6 +2982,11 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="回测不存在")
         # 旧报告离线补齐轮次盈亏分腿（幂等）；必须在 _slim_records 抽走 rounds 之前。
         _decompose_report_rounds(report)
+        # v4.0.4 前的 data_info.daily_source 是适配层标签（quan_parquet），不区分
+        # quan / ths。注入修正值供详情页展示；原始字段保留不动以便追溯历史快照。
+        data_info = report.get("data_info")
+        if isinstance(data_info, dict):
+            data_info["daily_source_resolved"] = resolve_daily_source(report)
         return _slim_records(
             _slim_rotation_trail(
                 _ensure_equity_incl_withdrawal(

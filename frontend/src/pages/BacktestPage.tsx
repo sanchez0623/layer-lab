@@ -1654,10 +1654,16 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     return parts.join(' · ');
   }, [manualDataCoverage]);
   // 数据血缘只读报告自身快照，避免查看旧报告时混入当前配置表单的数据集选择。
-  const reportDailySource = report ? String(report.data_info.daily_source || '—') : '—';
-  // 4.0.4 起 data_info.daily_source 记录准确日线源（ths/quan）；更早的报告记录的是
-  // provider 标签（如 quan_parquet / universe_db），可能不区分 ths/quan，故用 amber 提示。
-  const reportDailySourceTitle = '报告实际使用的日线数据源（ths / quan）；4.0.4 前旧报告记录的是 provider 标签（如 quan_parquet / universe_db），可能不区分 ths/quan';
+  // 4.0.5 起后端注入 daily_source_resolved；4.0.4 前 data_info.daily_source 写的是
+  // provider 标签（恒 quan_parquet），不能当数据源展示，只在真值白名单内回退。
+  const knownDailySource = (value: unknown): string | null =>
+    typeof value === 'string' && ['quan', 'ths', 'universe_db'].includes(value.toLowerCase())
+      ? value.toLowerCase() : null;
+  const reportDailySource = report
+    ? (knownDailySource(report.data_info.daily_source_resolved)
+        ?? knownDailySource(report.data_info.daily_source) ?? '—')
+    : '—';
+  const reportDailySourceTitle = '报告实际使用的日线数据源（quan / ths；最早期为 universe_db）。旧报告的 quan_parquet 是适配层标签，已按报告快照修正；— 表示无法判定';
   const reportDailySourceTone: 'indigo' | 'neutral' | 'amber' =
     reportDailySource.toLowerCase() === 'ths' ? 'indigo'
       : reportDailySource.toLowerCase() === 'quan' ? 'neutral'
@@ -3334,7 +3340,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                   <TableHeader><TableRow>
                     <TableHead className="w-8"><input type="checkbox" aria-label="全选当前页报告" className="size-3.5 accent-primary align-middle" checked={(reportList?.items.length ?? 0) > 0 && (reportList?.items ?? []).every((item) => reportSelection.has(item.id))} onChange={toggleSelectAllReports} disabled={reportListLoading} /></TableHead>
                     <TableHead>Report ID</TableHead><TableHead>名称</TableHead><TableHead>状态</TableHead>
-                    <TableHead title="报告实际使用的日线数据源（ths / quan）；4.0.4 前旧报告记录的是 provider 标签，可能不区分 ths/quan；无记录显示 —">数据源</TableHead>
+                    <TableHead title="报告实际使用的日线数据源（quan / ths；极早期 baostock 链路为 universe_db）；旧报告的 provider 标签已按报告快照修正，无法判定显示 —">数据源</TableHead>
                     <TableHead className="text-right" title="年化收益率，TWR 时间加权口径；与报告详情一致">年化收益</TableHead>
                     <TableHead className="text-right" title="总收益率，与报告详情一致">总收益</TableHead>
                     <TableHead className="text-right" title="当前滚动3年收益率（TWR 口径，加回提现）；点开报告看每个窗口。窗口不足3年显示 —">当前滚动3年</TableHead>
@@ -3348,7 +3354,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <TableCell><code className="font-mono text-[10px] text-muted-foreground" title={item.id}>{item.id}</code></TableCell>
                         <TableCell><strong className="text-[12px]">{item.name}</strong></TableCell>
                         <TableCell><Badge tone={lower(item.status) === 'completed' ? 'green' : 'neutral'}>{statusLabel(item.status)}</Badge></TableCell>
-                        <TableCell><span className="font-mono text-[11px] text-muted-foreground" title={item.daily_source ? `报告实际日线源：${item.daily_source}` : '该报告未记录日线源（旧报告或摘要未带 daily_source）'}>{item.daily_source ?? '—'}</span></TableCell>
+                        <TableCell><span className="font-mono text-[11px] text-muted-foreground" title={item.daily_source ? `报告实际日线源：${item.daily_source}` : '无法从报告快照判定日线源'}>{item.daily_source ?? '—'}</span></TableCell>
                         <TableCell className={cn('text-right font-mono text-[12px]', item.annualized_return != null && (item.annualized_return >= 0 ? 'text-destructive' : 'text-success'))} title="年化收益率（TWR 口径）">{signedPercent(item.annualized_return)}</TableCell>
                         <TableCell className={cn('text-right font-mono text-[12px]', item.total_return != null && (item.total_return >= 0 ? 'text-destructive' : 'text-success'))} title="总收益率">{signedPercent(item.total_return)}</TableCell>
                         <TableCell className={cn('text-right font-mono text-[12px]', item.rolling_3y_return != null && (item.rolling_3y_return >= 0 ? 'text-destructive' : 'text-success'))} title="当前滚动3年收益率（TWR 口径）；点开报告查看详情序列">{item.rolling_3y_return != null ? signedPercent(item.rolling_3y_return) : '—'}</TableCell>

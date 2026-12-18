@@ -1071,7 +1071,7 @@ export interface BacktestSummary {
   total_return?: number | null;
   /** 列表摘要：当前滚动 3 年收益率（TWR 口径）；窗口不足 3 年 / 旧报告为 null。 */
   rolling_3y_return?: number | null;
-  /** 列表摘要：报告实际日线源（ths/quan）；旧报告为 provider 标签或 null（显示 —）。 */
+  /** 列表摘要：报告实际日线源（quan/ths/universe_db）；旧报告 provider 误标已按快照修正，无法判定为 null（显示 —）。 */
   daily_source?: string | null;
   /** 列表摘要：埋点累计耗时（毫秒）；旧报告未埋点为 null。 */
   perf_total_ms?: number | null;
