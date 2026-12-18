@@ -70,12 +70,19 @@ def _replay_buy_fees(fills: Iterable[Fill]) -> tuple[float, float]:
                 t_fee += fill.total_fee
             continue
         if fill.purpose == "PERMANENT":
-            if permanent_qty <= 0:
+            # 清仓口径的 PERMANENT 卖单可跨账本：永久仓不够时溢出部分由 T 账本承接
+            # （与 _apply_execution 同口径）。旧账户早于跨账本卖出，此分支结果不变。
+            sold_permanent = min(fill.quantity, max(0, permanent_qty))
+            if sold_permanent:
+                _, allocated = allocate_ledger_on_sell(0.0, permanent_fee, sold_permanent, permanent_qty)
+                permanent_qty -= sold_permanent
+                permanent_fee = max(0.0, permanent_fee - allocated)
+            sold_t = fill.quantity - sold_permanent
+            if sold_t <= 0 or t_qty <= 0:
                 continue
-            sold = min(fill.quantity, permanent_qty)
-            _, allocated = allocate_ledger_on_sell(0.0, permanent_fee, sold, permanent_qty)
-            permanent_qty -= sold
-            permanent_fee = max(0.0, permanent_fee - allocated)
+            _, allocated = allocate_ledger_on_sell(0.0, t_fee, min(sold_t, t_qty), t_qty)
+            t_qty -= min(sold_t, t_qty)
+            t_fee = max(0.0, t_fee - allocated)
         else:
             if t_qty <= 0:
                 continue
@@ -86,10 +93,26 @@ def _replay_buy_fees(fills: Iterable[Fill]) -> tuple[float, float]:
     return money(permanent_fee), money(t_fee)
 
 
+def _cross_ledger_sellable(position: Position) -> int:
+    """股票腿（永久仓 + 做T仓）的 T+1 可卖数量，供 PERMANENT 清仓卖单跨账本使用。
+
+    清仓口径（``strategy._liquidation_requests``）用一笔 PERMANENT 卖单覆盖整笔持仓，
+    成交时先扣 T 账本、溢出部分再扣永久仓账本，所以 PERMANENT 的可卖上限不再只是
+    ``permanent_sellable_qty``。当日买入的 T+1 锁定份额同样扣除（t 仓按 today_t_buy_qty、
+    永久仓按 today_permanent_buy_qty）。ETF beta 腿有独立账本（BETA），不计入这里。
+    """
+    return max(
+        0,
+        position.permanent_qty + position.t_qty
+        - position.today_permanent_buy_qty - position.today_t_buy_qty,
+    )
+
+
 def _sellable_for(position: Position, purpose: str) -> int:
-    """按账本口径返回 T+1 可卖数量（PERMANENT=永久仓、T=做T仓、BETA=ETF 腿、RT=逆T高抛底仓）。"""
+    """按账本口径返回 T+1 可卖数量（PERMANENT=永久仓+T仓、T=做T仓、BETA=ETF 腿、RT=逆T高抛底仓）。"""
     if purpose == "PERMANENT":
-        return position.permanent_sellable_qty
+        # 清仓跨账本：永久仓 + T 仓（broker 侧先扣 T 账本再扣永久仓账本）。
+        return _cross_ledger_sellable(position)
     if purpose == "T":
         return min(position.t_qty, position.permanent_sellable_qty)
     if purpose == "RT":
@@ -108,7 +131,8 @@ def _next_day_sellable_for(position: Position, purpose: str) -> int:
     注意：不改变持仓总量校验——卖超过实际持仓仍会被拒。
     """
     if purpose == "PERMANENT":
-        return max(0, position.permanent_qty)
+        # 次开撮合前 today_*_buy_qty 已清零，股票腿（永久仓 + T 仓）全部可卖。
+        return max(0, position.permanent_qty + position.t_qty)
     if purpose == "T":
         return max(0, min(position.t_qty, position.permanent_qty))
     if purpose == "RT":
@@ -452,9 +476,23 @@ class BrokerAccount:
         # 分板块数量口径：科创板 ≥200 股可 1 股递增，创业板/主板 100 股整数倍；
         # 不合规申报记为 REJECTED 订单（不再抛异常），避免长周期回测被一笔申报打断。
         rules = self.board_rules(request.symbol)
+        # 卖出可卖数量（T+1 口径）先算出来：既要给下面的申报数量校验当「余额」（零股整笔
+        # 卖出通道按 sellable < min_qty 放行，清仓只留 1 股零头时也必须能整笔卖出），
+        # 又要在校验通过后做超额拦截，两处必须同口径。
+        sellable = 0
+        if side == "SELL":
+            sellable = _sellable_for(position, purpose)
+            if order.execution_mode == "NEXT_OPEN":
+                # 隔夜单次开才成交，提交时按次日口径校验（见 _next_day_sellable_for）；
+                # 当日口径（NEXT_BAR/即时撮合）仍用含 T+1 锁定的 sellable。
+                sellable = max(sellable, _next_day_sellable_for(position, purpose))
+        # 零股整笔卖出的「余额」：PERMANENT 用跨账本口径（永久仓 + T 仓），其余账本沿用
+        # 原口径（permanent_sellable_qty），保证 T/BETA/RT 卖单的既有申报校验不变。
         quantity_reason = validate_quantity(
             request.symbol, quantity, side,
-            sellable_qty=position.permanent_sellable_qty if side == "SELL" else None,
+            sellable_qty=(
+                sellable if purpose == "PERMANENT" else position.permanent_sellable_qty
+            ) if side == "SELL" else None,
         )
         # 单笔申报数量上限（按股数）：限价/市价分别校验，与价格/金额无关。
         # 注意市价单没有委托价也能校验，不能因缺 reference 就跳过（旧版曾漏检市价超额）。
@@ -466,11 +504,6 @@ class BrokerAccount:
             self.orders.append(order)
             return order
         if side == "SELL":
-            sellable = _sellable_for(position, purpose)
-            if order.execution_mode == "NEXT_OPEN":
-                # 隔夜单次开才成交，提交时按次日口径校验（见 _next_day_sellable_for）；
-                # 当日口径（NEXT_BAR/即时撮合）仍用含 T+1 锁定的 sellable。
-                sellable = max(sellable, _next_day_sellable_for(position, purpose))
             if quantity > sellable:
                 order.status = "REJECTED"
                 order.message = f"T+1可卖数量不足: 请求{quantity}, 可卖{sellable}"
@@ -775,15 +808,40 @@ class BrokerAccount:
             position.beta_fee = money(max(0.0, position.beta_fee - fee_allocated))
             realized = money(net_proceeds - cost_allocated)
         elif order.purpose == "PERMANENT":
-            if position.permanent_qty < quantity:
+            # 清仓跨账本：一笔 PERMANENT 卖单可覆盖整笔持仓（永久仓 + T 仓零头）。
+            # 先扣「可卖」的永久仓账本——数量 ≤ 永久仓可卖时 T 账本完全不动，普通永久仓
+            # 卖出的既有口径逐字不变；超出永久仓可卖的溢出部分由 T 账本承接（按
+            # t_cost/t_fee 比例分摊）。T 那部分 realized 计入 t_net_profit（做T归因），
+            # 永久仓那部分 realized 计入 realized_pnl，两者都并入 realized_pnl 总额。
+            # 只卖「可卖」份额：当日买入的永久仓/T 仓份额受 T+1 锁定，绝不提前卖出。
+            permanent_part = min(quantity, position.permanent_sellable_qty)
+            t_part = quantity - permanent_part
+            if t_part > max(0, position.t_qty - position.today_t_buy_qty):
                 raise RuntimeError("永久仓账本可卖数量校验失败")
-            cost_allocated, fee_allocated = allocate_ledger_on_sell(
-                position.permanent_cost, position.permanent_fee, quantity, position.permanent_qty,
-            )
-            position.permanent_qty -= quantity
-            position.permanent_cost = money(max(0.0, position.permanent_cost - cost_allocated))
-            position.permanent_fee = money(max(0.0, position.permanent_fee - fee_allocated))
-            realized = money(net_proceeds - cost_allocated)
+            realized = 0.0
+            # 永久仓分摊到的成交净所得（T 部分 = net_proceeds − net_permanent）。
+            net_permanent = 0.0
+            if permanent_part:
+                cost_allocated, fee_allocated = allocate_ledger_on_sell(
+                    position.permanent_cost, position.permanent_fee,
+                    permanent_part, position.permanent_qty,
+                )
+                position.permanent_qty -= permanent_part
+                position.permanent_cost = money(max(0.0, position.permanent_cost - cost_allocated))
+                position.permanent_fee = money(max(0.0, position.permanent_fee - fee_allocated))
+                # 成交净所得按股数比例拆分，先给永久仓，余数归 T 仓（保证两者相加 == net_proceeds）。
+                net_permanent = money(net_proceeds * permanent_part / quantity)
+                realized = money(net_permanent - cost_allocated)
+            if t_part:
+                t_cost_allocated, t_fee_allocated = allocate_ledger_on_sell(
+                    position.t_cost, position.t_fee, t_part, position.t_qty,
+                )
+                position.t_qty -= t_part
+                position.t_cost = money(max(0.0, position.t_cost - t_cost_allocated))
+                position.t_fee = money(max(0.0, position.t_fee - t_fee_allocated))
+                realized_t = money(money(net_proceeds - net_permanent) - t_cost_allocated)
+                self.t_net_profit = money(self.t_net_profit + realized_t)
+                realized = money(realized + realized_t)
         elif order.purpose == "RT":
             # 逆T高抛（SELL）：卖底仓建缺口。permanent_qty 减、成本按比例分摊（照旧），
             # reverse_t_cost 累加卖出净所得（作为回补成本基数，开仓即定格，架构原则 3），
