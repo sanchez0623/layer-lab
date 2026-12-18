@@ -1206,12 +1206,15 @@ class LayeredTStrategy(Strategy):
         if not self._index_gate_open(index_history, bar):
             return []
         amount = self._installment_amount(account, 0)
+        # 首仓也要让位（与 on_daily 首仓同一口径）：现金不足时先整体卖补位 ETF，
+        # 回款优先到账再建个股；个股买单随之降级为 NEXT_OPEN，理由同 _tail_add_requests。
+        funding = self._beta_funding_requests(account, amount)
         # board_buy_quantity 已保证 ≥ 板块最小申报（方案 2：金额不足最小申报也按最小申报建仓）
         quantity = board_buy_quantity(bar.symbol, amount, bar.close)
         self.entry_submitted_date = bar.date
-        return [OrderRequest(
+        return [*funding, OrderRequest(
             symbol=bar.symbol, side="BUY", quantity=quantity,
-            execution_mode="NEXT_BAR", reason="尾盘首笔",
+            execution_mode="NEXT_OPEN" if funding else "NEXT_BAR", reason="尾盘首笔",
         )]
 
     @staticmethod
@@ -1290,6 +1293,8 @@ class LayeredTStrategy(Strategy):
         与日线加仓共用 ``_add_signal`` 口径；仅在「已有永久仓、间隔≥1交易日、
         序列<16」时生效，``session_index`` 缺失（无法判定交易日间隔）时不发单。
         当日只发一笔，且已有未结束买入委托时不再重复。
+        现金不足时与 ``on_daily`` 同口径：先整体卖补位 ETF 让位（返回的卖单排在
+        个股买单之前），个股买单降级为 NEXT_OPEN 等回款到账再成交。
         """
         if session_index is None or self.liquidating or self.event_halt:
             return []
@@ -1328,12 +1333,21 @@ class LayeredTStrategy(Strategy):
         # installment_amounts[seq]，equity 模式下尾盘加仓会系统性偏小（漏乘
         # 权益缩放系数），与其它三条路径口径分裂——违反架构原则 1。
         amount = self._installment_amount(account, account.sequence_index)
+        # 个股优先：现金不足时先整体卖补位 ETF 腾现金——与 on_daily 日线加仓同一口径
+        # （架构原则 1，单一真相源）。此前这条让位逻辑只接在日线加仓上，而 5 分钟
+        # 数据回测里所有加仓都走 14:30 尾盘路径（日线分支被 add_submitted_date 挡住），
+        # 导致 cash_parking 的「个股优先」在盘中路径上从未生效：补位 ETF 拿满 70%
+        # 现金不放，个股买单被 broker 按可用现金缩量成交（2020-03-26 实测 7832 股
+        # 只成交 252 股），现金被抽干后做T只剩零头，最终卡死整轮轮动。
+        funding = self._beta_funding_requests(account, amount)
         # 同上：board_buy_quantity 保证 ≥ 板块最小申报，方案 2 下不再因买不起整手而跳过
         quantity = board_buy_quantity(bar.symbol, amount, bar.close)
         self.add_submitted_date = bar.date
-        return [OrderRequest(
+        # 有让位卖单时个股买单必须同步降级为 NEXT_OPEN：ETF 腿只走次日开盘撮合，
+        # NEXT_BAR（下一根 5 分钟 bar）赶不上回款，仍会被按旧现金缩量成交。
+        return [*funding, OrderRequest(
             symbol=bar.symbol, side="BUY", quantity=quantity,
-            execution_mode="NEXT_BAR", reason=signal,
+            execution_mode="NEXT_OPEN" if funding else "NEXT_BAR", reason=signal,
         )]
 
     def _t_order_amount(self, account: BrokerAccount) -> float:
