@@ -1041,7 +1041,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-    version="4.0.3",
+        version="4.0.4",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1196,7 +1196,8 @@ def create_app() -> FastAPI:
             report.setdefault("id", str(uuid.uuid4()))
             report["name"] = account["name"]
             data_info = report.setdefault("data_info", {})
-            data_info["daily_source"] = getattr(service.store, "provider", "universe_db")
+            # daily_source 由引擎按数据层自身声明（quan_data.daily_source_of）写入，
+            # 这里不再用 provider 覆盖——provider 恒为 quan_parquet，ths 回测会被标错。
             data_info["universe_db"] = str(service.store.path)
             data_info["account_index"] = index
             data_info["account_name"] = account["name"]
@@ -2706,10 +2707,7 @@ def create_app() -> FastAPI:
             name=request.name,
             quan=getattr(application.state, "quan_store", None),
         )
-        report["data_info"].update({
-            "daily_source": getattr(service.store, "provider", "universe_db"),
-            "universe_db": str(service.store.path),
-        })
+        report["data_info"]["universe_db"] = str(service.store.path)
         # 同 _store_report 口径：先 pop 出耗时聚合再落报告，避免混进 payload。
         perf_timings = (report.get("data_info") or {}).pop("perf_timings", None)
         storage.save_backtest(report)

@@ -64,12 +64,14 @@ def test_list_backtests_paginated_envelope(api):
     # 列表只下发轻量摘要（收益两列为物化列、耗时按页聚合），不解析 / 传输大 payload。
     assert set(body["items"][0]) == {
         "id", "name", "status", "created_at",
-        "annualized_return", "total_return", "rolling_3y_return", "perf_total_ms",
+        "annualized_return", "total_return", "rolling_3y_return", "daily_source",
+        "perf_total_ms",
     }
-    # 最小报告没有 metrics / 耗时埋点 / 净值曲线：四列均为 null，前端显示「—」。
+    # 最小报告没有 metrics / 耗时埋点 / 净值曲线 / 日线源：均为 null，前端显示「—」。
     assert body["items"][0]["annualized_return"] is None
     assert body["items"][0]["total_return"] is None
     assert body["items"][0]["rolling_3y_return"] is None
+    assert body["items"][0]["daily_source"] is None
     assert body["items"][0]["perf_total_ms"] is None
 
 
@@ -406,3 +408,68 @@ def test_list_summary_fields_follow_pagination_and_search(api):
     assert searched[0]["id"] == "bt-a"
     assert searched[0]["annualized_return"] == pytest.approx(0.10)
     assert searched[0]["total_return"] == pytest.approx(0.20)
+
+
+# ---------------------------------------------------------------------------
+# 列表新增列：日线数据源 daily_source（v4.0.4）
+# ---------------------------------------------------------------------------
+
+
+def test_list_daily_source_column(api):
+    """列表 item 带 daily_source：ths 报告原样下发，旧报告（无该键）为 None。"""
+    application, client = api
+    storage = application.state.storage
+    ths = _report("bt-ths", "同花顺日线源报告", "2026-11-13T11:00:00")
+    ths["data_info"]["daily_source"] = "ths"
+    storage.save_backtest(ths)
+    legacy = _report("bt-legacy", "无数据源旧报告", "2026-11-13T10:00:00")
+    storage.save_backtest(legacy)
+
+    items = {
+        item["id"]: item["daily_source"]
+        for item in client.get("/api/backtests").json()["items"]
+    }
+    assert items == {"bt-ths": "ths", "bt-legacy": None}
+
+
+def test_list_backfills_legacy_daily_source(api):
+    """旧报告 daily_source 列为 NULL：列表按当前页回填并写回冗余列。"""
+    application, client = api
+    storage = application.state.storage
+    old = _report("bt-old-source", "旧报告")
+    old["data_info"]["daily_source"] = "quan"
+    old["metrics"] = {"annualized_return": 0.08, "total_return": 0.15}
+    storage.save_backtest(old)
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET annualized_return=0.08,total_return=0.15,"
+            "rolling_3y_return=0.05,daily_source=NULL WHERE id=?",
+            ("bt-old-source",),
+        )
+
+    first = client.get("/api/backtests").json()["items"][0]
+    assert first["daily_source"] == "quan"
+    with storage._connect() as connection:
+        row = connection.execute(
+            "SELECT daily_source FROM backtests WHERE id=?", ("bt-old-source",),
+        ).fetchone()
+    assert row["daily_source"] == "quan", "payload 里的日线源原样写回摘要列"
+
+
+def test_sync_funnel_keeps_engine_daily_source(api, monkeypatch):
+    """同步漏斗端点落库前同样不得用 provider 覆盖引擎写入的 daily_source。
+
+    与后台作业路径（test_api.test_backtest_job_keeps_engine_daily_source）配对：
+    两条删除的 ``provider`` 覆盖各有提交级保护。
+    """
+    application, client = api
+    report = _report("bt-sync-ths", "同步漏斗 ths 报告")
+    report["data_info"]["daily_source"] = "ths"
+    monkeypatch.setattr("app.main.run_funnel_backtest", lambda **kwargs: report)
+
+    response = client.post("/api/backtests/funnel", json={"name": "同步漏斗 ths 报告"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data_info"]["daily_source"] == "ths"
+    assert body["data_info"]["universe_db"], "universe_db 血缘仍由端点补写"
+    assert client.get("/api/backtests").json()["items"][0]["daily_source"] == "ths"

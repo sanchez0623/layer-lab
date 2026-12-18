@@ -232,7 +232,13 @@ class UniverseStore:
 
     每次操作独立打开连接（WAL 允许与后台回补线程/其他进程并发读），
     进程内用 ``threading.RLock`` 串行化写操作。
+
+    ``daily_source``：本类代表**旧 baostock / universe.db 回落链路**（启用 quan 数据源
+    之前的回测数据底座），报告据此把 ``data_info.daily_source`` 标成 ``universe_db``，
+    与 ``QuanStore`` 的 ``quan`` / ``ths`` 区分开。
     """
+
+    daily_source = "universe_db"
 
     def __init__(self, db_path: str | Path) -> None:
         self.path = Path(db_path)

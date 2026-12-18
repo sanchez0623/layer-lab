@@ -25,6 +25,7 @@ import pytest
 from app.backtest import FunnelRotationBacktest
 from app.domain import Bar, StrategyConfig
 from app.etf_data import cache_path, save_etf_bars
+from app.quan_data import daily_source_of
 from app.screener import ScreenerConfig
 from app.strategy import LayeredTStrategy
 from app.trading_rules import board_of
@@ -156,6 +157,9 @@ def test_manual_first_day_entry_fills_at_start_open(tmp_path):
     assert data_info["symbols"] == ["sz.300301"]
     assert data_info["boards"] == [BOARD_GEM]
     assert data_info["pick_index"] == 1
+    # 数据血缘：universe.db（旧 baostock 链路）回落的日线源标识，不能标成 quan_parquet；
+    # 报告值与唯一解析入口 daily_source_of(store) 一致。
+    assert data_info["daily_source"] == daily_source_of(store) == "universe_db"
     # 首日强制建仓的数据血缘
     assert data_info["first_entry"]["forced"] is True
     assert data_info["first_entry"]["symbol"] == "sz.300301"

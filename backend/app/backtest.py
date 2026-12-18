@@ -24,6 +24,7 @@ from .etf_data import ensure_etf_bars
 from .l1_metrics import build_l1_metrics_cache, resolve_l1_cache_enabled
 from .market import normalize_symbol
 from .perf_timing import PerfTimingsCollector
+from .quan_data import daily_source_of
 from .screener import ScreenerConfig, run_screener
 from .strategy import LayeredTStrategy, board_buy_quantity
 from .trading_rules import board_of, rules_for
@@ -3859,6 +3860,9 @@ class FunnelRotationBacktest:
             "date_range": [self.timeline[0], self.timeline[-1]],
             "screening_count": screening_count,
             "reference_symbol": reference_symbol,
+            # 真实日线数据源标识（quan / ths / universe_db）：由数据层自身声明，
+            # 不能用 provider（恒 quan_parquet，表示适配层）冒充。
+            "daily_source": daily_source_of(self.store),
             "rotation_trail": self._trail,
             "beta": beta,
             # 回测耗时日志：收尾一次性跨线程合并各阶段计时，随报告回父进程落库

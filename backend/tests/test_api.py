@@ -560,6 +560,88 @@ def test_backtest_job_flow_submit_progress_complete(tmp_path, monkeypatch):
     assert client.get("/api/backtests/jobs/nope").status_code == 404
 
 
+def test_backtest_job_keeps_engine_daily_source(tmp_path, monkeypatch):
+    """回归：作业落库路径不得用 provider 覆盖引擎写入的 data_info.daily_source。
+
+    引擎在 ths 模式下写 ``data_info.daily_source = "ths"``，而数据层的 ``provider``
+    恒为 ``quan_parquet``（适配层标签，不区分日线来源）。若有人把 main.py 里
+    ``_store_report`` 的 ``getattr(service.store, "provider", "universe_db")`` 覆盖
+    加回来，本用例立刻变红（UniverseStore 没有 provider 属性 → 回落 universe_db）。
+
+    这里只替换引擎（build_funnel_engine），builder / _store_report / on_complete
+    全部走 main.py 的真实实现，锁死的是真实落库路径而不是替身回调。
+    """
+    import time
+
+    import app.main as main_module
+
+    monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WB_DB_PATH", str(tmp_path / "test.db"))
+    application = create_app()
+    client = TestClient(application)
+
+    class _StubAccount:
+        def snapshot_state(self) -> dict:
+            return {"cash": 1.0}
+
+        def restore_state(self, state) -> None:
+            self.state = state
+
+    class _StubStrategy:
+        def state_dict(self) -> dict:
+            return {"armed": False}
+
+        def load_state(self, state) -> None:
+            self.state = state
+
+    class _StubEngine:
+        def __init__(self) -> None:
+            self.account = _StubAccount()
+            self.strategy = _StubStrategy()
+            self.hooks: dict = {}
+
+        def run(self, resume_state=None) -> dict:
+            self.hooks["on_progress"](1, 1, "2025-01-02", {"cursor_index": 0})
+            return {
+                "status": "COMPLETED", "metrics": {}, "trades": [], "orders": [],
+                "equity_curve": [], "rounds": [], "events": [], "warnings": [],
+                "data_info": {"daily_source": "ths"},
+                "config": {}, "name": "stub", "created_at": "2026-01-01T00:00:00",
+            }
+
+    # 只替身引擎构造；落库前的打标（_store_report）与 on_complete 保持真实实现。
+    monkeypatch.setattr(
+        main_module, "build_funnel_engine", lambda *args, **kwargs: _StubEngine(),
+    )
+
+    payload = {
+        "mode": "funnel", "name": "数据源回归", "initial_cash": 4_000_000,
+        "screener": {"boards": ["创业板"]}, "config": {},
+    }
+    submitted = client.post("/api/backtests/jobs", json=payload)
+    assert submitted.status_code == 202, submitted.text
+    job_id = submitted.json()["job_id"]
+
+    deadline = time.time() + 30
+    job = None
+    while time.time() < deadline:
+        job = client.get(f"/api/backtests/jobs/{job_id}").json()
+        if job["status"] in {"COMPLETED", "CANCELLED", "FAILED", "INTERRUPTED"}:
+            break
+        time.sleep(0.05)
+    assert job is not None and job["status"] == "COMPLETED", job
+
+    # 列表摘要列：引擎写入的 ths 原样下发，未被 provider 覆盖。
+    listed = client.get("/api/backtests").json()["items"]
+    assert [item["id"] for item in listed] == [job_id]
+    assert listed[0]["daily_source"] == "ths"
+
+    # 详情 payload：同样保留引擎写入值；universe_db 血缘仍由 _store_report 补写。
+    detail = client.get(f"/api/backtests/{job_id}").json()
+    assert detail["data_info"]["daily_source"] == "ths"
+    assert detail["data_info"]["universe_db"]
+
+
 def test_abandon_deletes_terminal_job(tmp_path, monkeypatch):
     """「放弃」删除终态作业：DELETE 后 list_jobs 不再返回，刷新不再弹「可续传」横幅。
 
