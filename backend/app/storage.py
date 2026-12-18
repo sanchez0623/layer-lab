@@ -83,6 +83,21 @@ def _summary_rolling_3y(report: dict[str, Any]) -> float | None:
     return _summary_float(series[-1]["return_rate"]) if series else None
 
 
+def _summary_daily_source(report: dict[str, Any]) -> str:
+    """列表摘要「日线数据源」：读 ``data_info.daily_source``（quan / ths / universe_db）。
+
+    旧报告没有该键 → 返回空串哨兵：写回列后下次列表不再为它解压 payload
+    （读接口再把 NULL / 空串统一映射成 None，前端显示「—」）。
+    """
+    data_info = report.get("data_info")
+    if not isinstance(data_info, dict):
+        return ""
+    value = data_info.get("daily_source")
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
 def _compress_report_payload(text: str) -> bytes:
     """把明文 JSON 文本压缩为 zlib 字节流（供 BLOB 列存储）。"""
     return zlib.compress(text.encode("utf-8"))
@@ -249,24 +264,33 @@ class SQLiteStorage:
             # 回测列表摘要列：旧库补列后值为 NULL，由 query_backtests 按页惰性回填，
             # 不需要一次性解压全量 payload（线上库可能很大）。
             # rolling_3y_return：当前滚动3年收益（TWR），与年化/总收益同机制惰性回填。
-            for column in ("annualized_return", "total_return", "rolling_3y_return"):
+            # daily_source：真实日线数据源（quan / ths / universe_db），同样惰性回填。
+            for column, definition in (
+                ("annualized_return", "REAL"),
+                ("total_return", "REAL"),
+                ("rolling_3y_return", "REAL"),
+                ("daily_source", "TEXT"),
+            ):
                 try:
                     connection.execute(
-                        f"ALTER TABLE backtests ADD COLUMN {column} REAL"
+                        f"ALTER TABLE backtests ADD COLUMN {column} {definition}"
                     )
                 except sqlite3.OperationalError:
                     pass  # 列已存在
 
-            # 回测列表覆盖索引：必须建在补列之后（旧库要先有 rolling_3y_return）。
+            # 回测列表覆盖索引：必须建在补列之后（旧库要先有 rolling_3y_return / daily_source）。
             # backtests 的物理列序是 id,name,status,created_at,**payload**,摘要列——
             # 摘要列排在 payload 这个十几 MB 级的 BLOB 之后，读它们必须顺着溢出页把
             # 整份 payload 拖进来（399 份报告 ≈ 80MB，实测 ~190ms/次）。列表只需要
-            # 这 7 个标量列，做成覆盖索引后查询退化为纯索引扫描（实测 ~1ms，
+            # 这 8 个标量列，做成覆盖索引后查询退化为纯索引扫描（实测 ~1ms，
             # 与报告体积无关），彻底绕开 payload 所在的数据页。
+            # v2：加 daily_source 后列集变了，旧 idx_backtests_list 已覆盖不到新查询，
+            # 必须换名重建（同名 CREATE INDEX IF NOT EXISTS 不会更新已有索引的列定义）。
+            connection.execute("DROP INDEX IF EXISTS idx_backtests_list")
             connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_backtests_list ON backtests("
+                "CREATE INDEX IF NOT EXISTS idx_backtests_list_v2 ON backtests("
                 "created_at DESC, id, name, status,"
-                "annualized_return, total_return, rolling_3y_return)"
+                "annualized_return, total_return, rolling_3y_return, daily_source)"
             )
 
     def get_setting(self, key: str) -> str | None:
@@ -307,14 +331,16 @@ class SQLiteStorage:
         payload = _compress_report_payload(json.dumps(report, ensure_ascii=False, allow_nan=False))
         annualized, total = _summary_metrics(report)
         rolling_3y = _summary_rolling_3y(report)
+        daily_source = _summary_daily_source(report)
         with self._lock, self._connect() as connection:
             connection.execute(
                 "INSERT OR REPLACE INTO backtests"
-                "(id,name,status,created_at,payload,annualized_return,total_return,rolling_3y_return)"
-                " VALUES(?,?,?,?,?,?,?,?)",
+                "(id,name,status,created_at,payload,annualized_return,total_return,"
+                "rolling_3y_return,daily_source)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     report["id"], report["name"], report["status"], report["created_at"],
-                    sqlite3.Binary(payload), annualized, total, rolling_3y,
+                    sqlite3.Binary(payload), annualized, total, rolling_3y, daily_source,
                 ),
             )
 
@@ -330,14 +356,17 @@ class SQLiteStorage:
     ) -> dict[str, Any]:
         """回测报告列表：按 Report ID / 名称筛选 + 后台分页 + 轻量指标摘要。
 
-        主查询只读 7 个摘要列，不 SELECT payload、不解析 payload，并走覆盖索引
-        idx_backtests_list：payload 在物理行里排在摘要列之前，任何对摘要列的读取
+        主查询只读 8 个摘要列，不 SELECT payload、不解析 payload，并走覆盖索引
+        idx_backtests_list_v2：payload 在物理行里排在摘要列之前，任何对摘要列的读取
         都会把整份 payload（解压后十几 MB）的溢出页拖进来，这是列表接口 2s 量级
         耗时的根因，覆盖索引把这条路径彻底切断。
         收益列写入时已物化到 backtests 表；旧报告（列值 NULL）只对**当前页**按 id
         单条取 payload 解压一次并回写，翻页逐页消化，避免一次性全库解压。总耗时从
         perf_logs 按当前页 ID 聚合（走 idx_perf_logs_backtest 索引），与耗时分析页
         同一口径。
+
+        ``daily_source``：payload 里有值 → 原样写回；旧报告无该键 → 写空串哨兵
+        （下次列表不再为它解压 payload）；返回值统一把 NULL / 空串映射成 None。
         """
         where = ""
         args: list[Any] = []
@@ -350,7 +379,8 @@ class SQLiteStorage:
             args = [pattern, pattern]
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT id,name,status,created_at,annualized_return,total_return,rolling_3y_return"
+                "SELECT id,name,status,created_at,annualized_return,total_return,"
+                "rolling_3y_return,daily_source"
                 f" FROM backtests{where} ORDER BY created_at DESC,id",
                 args,
             ).fetchall()
@@ -361,6 +391,7 @@ class SQLiteStorage:
                 "annualized_return": _summary_float(row["annualized_return"]),
                 "total_return": _summary_float(row["total_return"]),
                 "rolling_3y_return": _summary_float(row["rolling_3y_return"]),
+                "daily_source": row["daily_source"],
             }
             for row in rows
         ]
@@ -370,7 +401,7 @@ class SQLiteStorage:
         # 旧报告惰性回填：只处理当前页、只对缺值行按 id 取 payload；写库持锁与并发落库互斥。
         missing = [item for item in items
                    if item["annualized_return"] is None or item["total_return"] is None
-                   or item["rolling_3y_return"] is None]
+                   or item["rolling_3y_return"] is None or item["daily_source"] is None]
         if missing:
             ids = [item["id"] for item in missing]
             placeholders = ",".join("?" for _ in ids)
@@ -393,11 +424,13 @@ class SQLiteStorage:
                         item["total_return"] = total
                     if item["rolling_3y_return"] is None:
                         item["rolling_3y_return"] = _summary_rolling_3y(report)
+                    if item["daily_source"] is None:
+                        item["daily_source"] = _summary_daily_source(report)
                     connection.execute(
-                        "UPDATE backtests SET annualized_return=?,total_return=?,rolling_3y_return=?"
-                        " WHERE id=?",
+                        "UPDATE backtests SET annualized_return=?,total_return=?,"
+                        "rolling_3y_return=?,daily_source=? WHERE id=?",
                         (item["annualized_return"], item["total_return"],
-                         item["rolling_3y_return"], item["id"]),
+                         item["rolling_3y_return"], item["daily_source"], item["id"]),
                     )
 
         # 总耗时：按当前页 ID 一次聚合，缺埋点的旧报告映射不到，保持 None。
@@ -413,6 +446,9 @@ class SQLiteStorage:
             perf_total = {row["backtest_id"]: float(row["ms"] or 0.0) for row in perf_rows}
         for item in items:
             item["perf_total_ms"] = perf_total.get(item["id"])
+            # NULL（未回填/损坏 payload）与空串哨兵（旧报告无该键）统一映射成 None，
+            # 前端按「—」显示，不区分两种内部状态。
+            item["daily_source"] = str(item["daily_source"] or "").strip() or None
         return result
 
     def delete_backtest(self, backtest_id: str) -> bool:

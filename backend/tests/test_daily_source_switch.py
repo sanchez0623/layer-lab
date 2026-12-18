@@ -23,7 +23,8 @@ import pytest
 
 pl = pytest.importorskip("polars")
 
-from app.quan_data import QuanStore
+from app.quan_data import QuanStore, daily_source_of
+from app.universe import UniverseStore
 
 # ---------------------------------------------------------------------------
 # 造数常量 / 工具
@@ -162,6 +163,9 @@ def test_default_source_keeps_quan_paths_and_prices(mini_data):
     store = _store(mini_data)
     assert store.daily_path == Path(mini_data["root"]) / "daily.parquet"
     assert store._daily_schema == "quan"
+    # 数据血缘标识：日线源 == quan；provider 仍是适配层标签 quan_parquet（不变）。
+    assert store.daily_source == "quan"
+    assert store.provider == "quan_parquet"
     bars = store.load_bars(["sh.600519"], max_rows=None)["sh.600519"]
     assert [bar.close for bar in bars] == QUAN_CLOSE
     assert [bar.amount for bar in bars] == [QUAN_AMOUNT] * len(DATES)
@@ -177,6 +181,9 @@ def test_ths_schema_mapping_and_load_bars(mini_data, monkeypatch):
     store = _store(mini_data)
     assert store.daily_path == mini_data["ths_path"]
     assert store._daily_schema == "ths"
+    # ths 模式下日线源标识必须跟着变；provider 保持 quan_parquet（多处分支判断依赖它）。
+    assert store.daily_source == "ths"
+    assert store.provider == "quan_parquet"
     assert store.event_path == Path(mini_data["root"]) / "ths_adjustment_factors.parquet"
 
     frame = (
@@ -392,3 +399,36 @@ def test_ths_factor_cache_full_market_then_filter(mini_data, monkeypatch):
     assert rows1 == [("2026-11-09", pytest.approx(100.0 / 99.0, abs=1e-4))]
     assert rows2 == rows1  # end=11-10 也含 11-09 事件
     assert rows3 == rows1
+
+
+# ---------------------------------------------------------------------------
+# h) 报告数据血缘：daily_source / daily_source_of（唯一解析入口）/ describe
+# ---------------------------------------------------------------------------
+
+
+def test_describe_exposes_daily_source(mini_data):
+    """数据源摘要带上日线来源，供 /api/health 与页面展示。"""
+    store = _store(mini_data)
+    assert store.describe()["daily_source"] == "quan"
+
+
+def test_daily_source_of_resolves_explicit_then_provider_then_fallback(tmp_path):
+    """解析优先级：显式 daily_source → provider → universe_db。"""
+
+    class _ProviderOnly:
+        provider = "quan_parquet"
+
+    assert daily_source_of(_ProviderOnly()) == "quan_parquet"
+    # 无属性桩数据层（旧 baostock / universe.db 链路）兜底。
+    assert daily_source_of(object()) == "universe_db"
+    assert daily_source_of(None) == "universe_db"
+
+    universe = UniverseStore(tmp_path / "universe.db")
+    assert universe.daily_source == "universe_db"
+    assert daily_source_of(universe) == "universe_db"
+
+
+def test_daily_source_of_follows_quan_store_switch(mini_data, monkeypatch):
+    assert daily_source_of(_store(mini_data)) == "quan"
+    _enable_ths(monkeypatch, mini_data)
+    assert daily_source_of(_store(mini_data)) == "ths"

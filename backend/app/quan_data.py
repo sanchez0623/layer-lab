@@ -121,6 +121,27 @@ def quan_data_dir() -> Path | None:
     return candidate
 
 
+def daily_source_of(store: Any) -> str:
+    """解析数据层的「日线数据源标识」，回测报告 ``data_info.daily_source`` 的唯一入口。
+
+    优先级：
+
+     1. 显式 ``daily_source`` 属性：``QuanStore`` 的 ``quan`` / ``ths``（由
+        ``WB_DAILY_SOURCE`` + dump 是否存在决定）、``UniverseStore`` 的 ``universe_db``；
+     2. 回退 ``provider``（``quan_parquet``）：仅当数据层没有 ``daily_source`` 时兜底，
+        注意 ``provider`` 表示「适配层」而非「日线来源」，ths 模式下它仍是
+        ``quan_parquet``，所以**不能**用它标注日线来源；
+     3. 再回退 ``universe_db``：旧 baostock / universe.db 链路（无属性的桩数据层）。
+    """
+    explicit = getattr(store, "daily_source", None)
+    if explicit:
+        return str(explicit)
+    provider = getattr(store, "provider", None)
+    if provider:
+        return str(provider)
+    return "universe_db"
+
+
 # ---------------------------------------------------------------------------
 # 只读 parquet store（接口对齐 universe.UniverseStore 中 screener/backtest 用到的部分）
 # ---------------------------------------------------------------------------
@@ -188,11 +209,21 @@ class QuanStore:
 
     # -- 基础 -------------------------------------------------------------
 
+    @property
+    def daily_source(self) -> str:
+        """日线数据源标识：``quan``（默认）或 ``ths``（WB_DAILY_SOURCE=ths 且 dump 存在）。
+
+        与 ``provider``（``quan_parquet``，表示适配层）不同：provider 在 ths 模式下不变，
+        所以报告的数据血缘必须读这里（见 ``daily_source_of``）。
+        """
+        return self._daily_schema
+
     def describe(self) -> dict[str, Any]:
         """数据源摘要，供 /api/health 与页面展示。"""
         coverage = self.coverage()
         return {
             "provider": self.provider,
+            "daily_source": self.daily_source,
             "path": str(self.path),
             "daily": str(self.daily_path),
             "start": coverage.get("start"),

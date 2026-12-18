@@ -42,18 +42,19 @@
   实际查询**（见第 5 节）。
 - **顺序敏感**：`executescript` 里的建表脚本先跑，然后才是补列循环，最后才是依赖新列的
   索引。加索引/视图如果依赖后补的列，必须放在补列循环**之后**（v4.0.1 的
-  `idx_backtests_list` 就依赖 `rolling_3y_return`，踩过一次位置错了就 `no such column`）。
-- **回填策略**：`backtests` 的三个摘要列允许为 NULL，由 `query_backtests` 按**当前页**
+  `idx_backtests_list` 就依赖 `rolling_3y_return`，踩过一次位置错了就 `no such column`；
+  v4.0.4 的 `idx_backtests_list_v2` 同时依赖 `rolling_3y_return` 与 `daily_source`）。
+- **回填策略**：`backtests` 的四个摘要列允许为 NULL，由 `query_backtests` 按**当前页**
   惰性解压回填并写回；翻页逐页消化。不要在启动时全表回填——线上库几十 MB，会拖慢启动。
 
-## 3. 当前结构基线（v4.0.1）
+## 3. 当前结构基线（v4.0.4）
 
 ### `app.db`
 
 | 表 | 主键 | 用途 |
 |---|---|---|
 | `datasets` | `id` | 数据集登记（含 parquet 路径） |
-| `backtests` | `id` | 回测报告；`payload` 为 zlib 压缩 JSON，另有 3 个列表摘要列 |
+| `backtests` | `id` | 回测报告；`payload` 为 zlib 压缩 JSON，另有 4 个列表摘要列 |
 | `paper_accounts` | `id` | 模拟盘账户快照 |
 | `paper_orders` | `id` | 模拟盘委托（追加式账本，`id=account_id:seq`） |
 | `paper_trades` | `id` | 模拟盘成交（同上） |
@@ -71,8 +72,12 @@
 
 ```
 0 id  1 name  2 status  3 created_at  4 payload  5 annualized_return
-6 total_return  7 rolling_3y_return
+6 total_return  7 rolling_3y_return  8 daily_source
 ```
+
+> `daily_source`（`TEXT`）是 `payload` 之后新增的第 9 列：值为真实日线数据源
+> `quan` / `ths` / `universe_db`；4.0.4 前的旧报告该列可能为 NULL 或空串哨兵
+> `''`（payload 里没有该键），读接口统一映射成 `None`，前端显示「—」。
 
 显式索引：
 
@@ -83,7 +88,7 @@
 | `idx_paper_equity_account_source` | `paper_equity(account_id, source, date)` | 净值曲线按账户/来源 |
 | `idx_perf_logs_backtest` | `backtest_perf_logs(backtest_id, total_ms DESC)` | 单报告耗时明细 |
 | `idx_perf_logs_total` | `backtest_perf_logs(total_ms DESC)` | 全局耗时排行 |
-| `idx_backtests_list` | `backtests(created_at DESC, id, name, status, annualized_return, total_return, rolling_3y_return)` | **列表覆盖索引**（v4.0.1） |
+| `idx_backtests_list_v2` | `backtests(created_at DESC, id, name, status, annualized_return, total_return, rolling_3y_return, daily_source)` | **列表覆盖索引**（v4.0.4，8 列；取代 v4.0.1 的 `idx_backtests_list`） |
 
 > 另有各表 PRIMARY KEY / UNIQUE 产生的 `sqlite_autoindex_*`，属 SQLite 内部索引，不在此登记。
 
@@ -113,6 +118,7 @@
 | 2026-12-14 | 3.19.1 | `backtests` | 加列 `annualized_return REAL`、`total_return REAL` | 列表直接显示收益，避免解压 payload | `ALTER TABLE` + 捕获异常；旧报告按页惰性回填 | 保留无害 |
 | 2026-12-14 | 3.19.4 | `backtests` | 加列 `rolling_3y_return REAL` | 列表显示「当前滚动 3 年收益」(TWR) | 同上 | 保留无害 |
 | 2026-12-17 | 4.0.1 | `backtests` | 新增覆盖索引 `idx_backtests_list`（7 列） | 列表查询不再读 payload：存储层 1518ms → 3.3ms | `CREATE INDEX IF NOT EXISTS`，**放在补列循环之后** | `DROP INDEX idx_backtests_list;`（零数据损失，仅列表变慢） |
+| 2026-12-18 | 4.0.4 | `backtests` | 加列 `daily_source TEXT` + 换覆盖索引 `idx_backtests_list_v2`（8 列） | 报告与列表显示真实日线源（ths/quan），修 provider 恒为 `quan_parquet` 的误导 | `ALTER TABLE ADD COLUMN` 幂等 + `CREATE INDEX IF NOT EXISTS`（先 `DROP` 旧索引）+ 旧行按页惰性回填（无记录写 `''` 哨兵） | `DROP INDEX idx_backtests_list_v2;` 并重建旧索引；新列保留无害 |
 
 ## 5. 怎么查真实结构（排错第一手段）
 
@@ -148,8 +154,8 @@ backend\.venv\Scripts\python.exe deploy\ecs_run.py run $cmd
 
 因此 `query_backtests` 必须满足两条（回归测试已锁死）：
 
-1. 列表 SQL **只 SELECT 那 7 个标量列**，永远不带 `payload`；
-2. 查询必须命中覆盖索引 `idx_backtests_list`（`EXPLAIN QUERY PLAN` 里出现
+1. 列表 SQL **只 SELECT 那 8 个标量列**，永远不带 `payload`；
+2. 查询必须命中覆盖索引 `idx_backtests_list_v2`（`EXPLAIN QUERY PLAN` 里出现
    `USING COVERING INDEX`），否则会回表把 payload 数据页拖进来。
 
 **加列时注意**：新加列物理上排在 `payload` 之后，任何列表要用的新列都要**同时加进覆盖

@@ -29,6 +29,28 @@ def raw_payload(storage, report_id: str):
     return row["payload"]
 
 
+def trace_statements(storage, monkeypatch) -> list[str]:
+    """记录 storage 发出的全部 SQL（monkeypatch 在测试结束时自动还原）。"""
+    statements: list[str] = []
+    original_connect = SQLiteStorage._connect
+
+    def traced_connect(self):
+        connection = original_connect(self)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(SQLiteStorage, "_connect", traced_connect)
+    return statements
+
+
+def payload_reads(statements: list[str]) -> list[str]:
+    """从 SQL 轨迹里筛出读 backtests.payload 的语句。"""
+    return [
+        sql for sql in statements
+        if "backtests" in sql.lower() and "payload" in sql.lower()
+    ]
+
+
 def test_backtest_round_trip(tmp_path):
     storage = SQLiteStorage(tmp_path / "t.db")
     report = make_report(size=500)
@@ -135,11 +157,99 @@ def test_query_backtests_uses_covering_index(tmp_path):
         plan = " ".join(
             str(row[3]) for row in connection.execute(
                 "EXPLAIN QUERY PLAN SELECT id,name,status,created_at,annualized_return,"
-                "total_return,rolling_3y_return FROM backtests"
+                "total_return,rolling_3y_return,daily_source FROM backtests"
                 " ORDER BY created_at DESC,id"
             )
         )
-    assert "COVERING INDEX idx_backtests_list" in plan, plan
+    assert "COVERING INDEX idx_backtests_list_v2" in plan, plan
+    # 旧索引已 DROP：新列 daily_source 不在旧索引里，留着只会误导查询计划。
+    with storage._connect() as connection:
+        indexes = {
+            row["name"] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='backtests'"
+            )
+        }
+    assert "idx_backtests_list" not in indexes
+    assert "idx_backtests_list_v2" in indexes
+
+
+def test_save_materializes_daily_source(tmp_path):
+    """save_backtest 把 data_info.daily_source 物化到摘要列（ths / quan 两例）。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    for report_id, source in (("bt-ths", "ths"), ("bt-quan", "quan")):
+        report = make_report(report_id=report_id)
+        report["data_info"] = {"daily_source": source}
+        storage.save_backtest(report)
+
+    with storage._connect() as connection:
+        rows = connection.execute(
+            "SELECT id,daily_source FROM backtests ORDER BY id"
+        ).fetchall()
+    assert {row["id"]: row["daily_source"] for row in rows} == {
+        "bt-ths": "ths", "bt-quan": "quan",
+    }
+    items = {item["id"]: item["daily_source"] for item in storage.query_backtests()["items"]}
+    assert items == {"bt-ths": "ths", "bt-quan": "quan"}
+
+
+def test_legacy_row_backfills_daily_source_from_payload(tmp_path, monkeypatch):
+    """旧行 daily_source 为 NULL：从 payload 原样写回，二次访问不再读 payload。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    report = make_report(size=200)
+    report["metrics"] = {"annualized_return": 0.11, "total_return": 0.22}
+    report["data_info"] = {"daily_source": "ths"}
+    storage.save_backtest(report)
+    # 模拟升级前落库的旧行：其它摘要列早已物化（rolling_3y_return 显式给值，避免
+    # 缺净值曲线时永远走回填路径），只有新增的 daily_source 还是 NULL。
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET daily_source=NULL,rolling_3y_return=0.05 WHERE id=?",
+            ("bt1",),
+        )
+
+    statements = trace_statements(storage, monkeypatch)
+    first = storage.query_backtests()["items"][0]
+    assert first["daily_source"] == "ths"
+    assert payload_reads(statements), "旧行首次访问应当按 id 解压 payload 回填"
+    with storage._connect() as connection:
+        row = connection.execute(
+            "SELECT daily_source FROM backtests WHERE id=?", ("bt1",),
+        ).fetchone()
+    assert row["daily_source"] == "ths", "payload 里的值原样写回"
+
+    statements.clear()
+    again = storage.query_backtests()["items"][0]
+    assert again["daily_source"] == "ths"
+    assert payload_reads(statements) == [], "已回填的旧行二次访问不应再读 payload"
+
+
+def test_legacy_row_without_daily_source_writes_empty_sentinel(tmp_path, monkeypatch):
+    """payload 里没有 daily_source：写 '' 哨兵，接口返回 None，二次访问不再读 payload。"""
+    storage = SQLiteStorage(tmp_path / "t.db")
+    report = make_report(size=200)
+    report["metrics"] = {"annualized_return": 0.11, "total_return": 0.22}
+    storage.save_backtest(report)  # 报告无 data_info → 物化空串哨兵
+    # 模拟升级前落库的旧行：daily_source 列尚不存在（补列后为 NULL）。
+    with storage._connect() as connection:
+        connection.execute(
+            "UPDATE backtests SET daily_source=NULL,rolling_3y_return=0.05 WHERE id=?",
+            ("bt1",),
+        )
+
+    statements = trace_statements(storage, monkeypatch)
+    first = storage.query_backtests()["items"][0]
+    assert first["daily_source"] is None, "无记录 → 接口一律 None（前端显示「—」）"
+    assert payload_reads(statements), "旧行首次访问应当按 id 解压 payload"
+    with storage._connect() as connection:
+        row = connection.execute(
+            "SELECT daily_source FROM backtests WHERE id=?", ("bt1",),
+        ).fetchone()
+    assert row["daily_source"] == "", "无记录写空串哨兵，避免每次列表都解压 payload"
+
+    statements.clear()
+    second = storage.query_backtests()["items"][0]
+    assert second["daily_source"] is None
+    assert payload_reads(statements) == [], "哨兵命中后二次访问不应再读 payload"
 
 
 def test_query_backtests_backfills_legacy_rows_by_id(tmp_path):
