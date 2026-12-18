@@ -606,7 +606,7 @@ class LayeredTStrategy(Strategy):
         # 旧口径把 T 仓与永久仓拆成两笔、且各自卡板块最小申报阈值（科创板 200 股），
         # 于是「持仓只剩 1 股零头」时两笔都不发 → position.total_qty 永远 > 0 →
         # 轮次永不闭合 → 轮动停摆（REPORT 死锁：T 仓留 1 股、永久仓留 1 股各一例）。
-        # broker 侧 PERMANENT 卖出已支持跨账本（先扣 T 账本、溢出部分扣永久仓账本），
+        # broker 侧 PERMANENT 卖出已支持跨账本（先扣可卖永久仓账本、溢出部分由 T 账本承接），
         # 因此一笔卖单即可把整笔持仓（含 T 仓零头）卖光，不留尾巴。
         # 另注：ETF beta 腿走 BETA 账本独立平仓，不计入股票腿清仓，故再与 stock_qty 取小。
         quantity = min(position.total_qty, position.sellable_qty, position.stock_qty)
