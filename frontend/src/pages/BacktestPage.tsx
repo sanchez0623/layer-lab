@@ -1,12 +1,13 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, BarChart3, CalendarDays, ChevronDown, ChevronUp,
-  CircleDollarSign, Clock3, FlaskConical, Gauge, Landmark, Layers3, Loader2, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, ShieldAlert, ShieldCheck, Sparkles, Square, Squirrel, Trash2, TrendingDown, WalletCards, Waves,
+  Activity, AlertTriangle, ArrowDownToLine, ArrowLeft, BarChart3, CalendarDays, Check, ChevronDown, ChevronUp,
+  CircleDollarSign, Clock3, Copy, FlaskConical, Gauge, Landmark, Layers3, Loader2, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, ShieldAlert, ShieldCheck, Sparkles, Square, Squirrel, Trash2, TrendingDown, WalletCards, Waves,
 } from 'lucide-react';
 import {
   Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
 import { api, downloadBacktestCsv } from '../lib/api';
+import { copyText } from '../lib/clipboard';
 import {
   cleanSymbolInput, dateTime, displaySymbol, integer, lower, money, number, orderTypeLabel, percent, priceDigits, purposeLabel, shortDate, sideLabel,
   signedMoney, signedPercent, statusLabel,
@@ -59,6 +60,52 @@ const formatPerfMs = (ms?: number | null): string => {
   if (ms >= 1) return `${ms.toFixed(ms >= 100 ? 0 : 1)} ms`;
   return `${ms.toFixed(2)} ms`;
 };
+
+/**
+ * 「复制完整 Report ID」小按钮：点击复制 uuid，成功时图标短暂变成对勾。
+ * 列表（ID 只展示前 8 位）和报告详情头部共用同一份实现。
+ */
+function CopyIdButton({ id, className = '' }: { id: string; className?: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  const onCopy = async () => {
+    const ok = await copyText(id);
+    if (ok) {
+      setCopied(true);
+      toast.success('已复制完整 Report ID');
+    } else {
+      toast.error('复制失败：浏览器拒绝了剪贴板权限，可悬停 ID 手动选中复制');
+    }
+  };
+  return (
+    <button
+      type="button"
+      aria-label="复制完整 Report ID"
+      title={copied ? '已复制' : '复制完整 Report ID'}
+      onClick={() => void onCopy()}
+      className={cn('shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground', className)}
+    >
+      {copied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
+    </button>
+  );
+}
+
+/**
+ * 列表 Report ID 单元格：短 ID（悬停看完整）+ 复制按钮。
+ * ID 整条铺开要占 230px，会把名称 / 操作列挤出可视区，故默认只展示前 8 位。
+ */
+function ReportIdCopy({ id }: { id: string }) {
+  return (
+    <div className="flex items-center gap-1">
+      <TruncatedText text={id} maxWidthClass="max-w-[72px]" className="font-mono text-[10px] text-muted-foreground" />
+      <CopyIdButton id={id} />
+    </div>
+  );
+}
 
 const fallbackConfig: StrategyConfig = {
   enable_t: true,
@@ -2650,7 +2697,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <Badge tone="indigo">{statusLabel(report.status)}</Badge>
                       <Badge tone={reportDailySourceTone} title={reportDailySourceTitle}>数据源 {reportDailySource}</Badge>
                       {isManualReport && <Badge tone="green"><Sparkles className="size-3" />{isRandomReport ? '随机选股' : '手工选股'}</Badge>}
-                      <span>REPORT / {report.id.slice(0, 8).toUpperCase()}</span>
+                      <span className="inline-flex items-center gap-1">REPORT / {report.id.slice(0, 8).toUpperCase()}<CopyIdButton id={report.id} /></span>
                     </div>
                     {renamingReport ? (
                       <div className="flex flex-wrap items-center gap-2">
@@ -3351,7 +3398,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     {(reportList?.items.length ?? 0) === 0 ? <TableEmpty colSpan={11} message={reportQuery ? `没有匹配「${reportQuery}」的报告` : '暂无回测报告，先去运行一组实验吧'} /> : reportList?.items.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell><input type="checkbox" aria-label={`选择报告 ${item.name}`} className="size-3.5 accent-primary align-middle" checked={reportSelection.has(item.id)} onChange={() => toggleReportSelection(item.id)} /></TableCell>
-                        <TableCell><TruncatedText text={item.id} maxWidthClass="max-w-[96px]" className="font-mono text-[10px] text-muted-foreground" /></TableCell>
+                        <TableCell><ReportIdCopy id={item.id} /></TableCell>
                         <TableCell><TruncatedText text={item.name} className="text-[12px] font-semibold text-foreground" /></TableCell>
                         <TableCell><Badge tone={lower(item.status) === 'completed' ? 'green' : 'neutral'}>{statusLabel(item.status)}</Badge></TableCell>
                         <TableCell><span className="font-mono text-[11px] text-muted-foreground" title={item.daily_source ? `报告实际日线源：${item.daily_source}` : '无法从报告快照判定日线源'}>{item.daily_source ?? '—'}</span></TableCell>
