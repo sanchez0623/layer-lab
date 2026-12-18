@@ -10,6 +10,7 @@ from typing import Any
 
 from .domain import Dataset, utc_now
 from .pagination import paginate
+from .report_source import resolve_daily_source
 
 # 模拟盘净值快照来源：实时 tick 与 /advance 数据集回放，统一写入 live 序列
 # （/advance 是真实的账户状态推进，净值随状态落库，与 live-tick 路径一致）。
@@ -84,18 +85,14 @@ def _summary_rolling_3y(report: dict[str, Any]) -> float | None:
 
 
 def _summary_daily_source(report: dict[str, Any]) -> str:
-    """列表摘要「日线数据源」：读 ``data_info.daily_source``（quan / ths / universe_db）。
+    """列表摘要「日线数据源」：走 ``resolve_daily_source`` 统一判源。
 
-    旧报告没有该键 → 返回空串哨兵：写回列后下次列表不再为它解压 payload
+    判定不出时返回空串哨兵：写回列后下次列表不再为它解压 payload
     （读接口再把 NULL / 空串统一映射成 None，前端显示「—」）。
+    **不要把 ``quan_parquet`` 之类的适配层标签当源写回**——那正是旧版
+    列表数据不准的根因（ths 报告也被标成 quan_parquet）。
     """
-    data_info = report.get("data_info")
-    if not isinstance(data_info, dict):
-        return ""
-    value = data_info.get("daily_source")
-    if value is None:
-        return ""
-    return str(value).strip()
+    return resolve_daily_source(report) or ""
 
 
 def _compress_report_payload(text: str) -> bytes:
@@ -292,6 +289,41 @@ class SQLiteStorage:
                 "created_at DESC, id, name, status,"
                 "annualized_return, total_return, rolling_3y_return, daily_source)"
             )
+            self._migrate_daily_source(connection)
+
+    # 存量修复标记：v4.0.4 之前写入的 daily_source 是适配层标签或空哨兵，
+    # 列表只能显示 quan_parquet /「—」。一次性按报告自身指纹纠正，之后不再扫描。
+    _DAILY_SOURCE_MIGRATION_KEY = "backtests_daily_source_v2_migrated"
+
+    def _migrate_daily_source(self, connection: sqlite3.Connection) -> None:
+        """一次性纠正存量报告的 daily_source 摘要列（幂等，标记落 app_settings）。
+
+        只处理 NULL / 空串 / ``quan_parquet`` 三类错误值；判定不出的写空串哨兵，
+        与旧逻辑一致（前端显示「—」）。整库解压一次，执行完写标记，后续启动跳过。
+        """
+        if connection.execute(
+            "SELECT 1 FROM app_settings WHERE key=?", (self._DAILY_SOURCE_MIGRATION_KEY,)
+        ).fetchone():
+            return
+        rows = connection.execute(
+            "SELECT id,payload FROM backtests"
+            " WHERE daily_source IS NULL OR daily_source IN ('','quan_parquet')"
+        ).fetchall()
+        for row in rows:
+            try:
+                report = json.loads(_decompress_report_payload(row["payload"]))
+            except (ValueError, TypeError, zlib.error):
+                continue
+            # 判不出也写空串哨兵，清除可能残留的 quan_parquet 错误标签；
+            # 前端统一把空串/NULL 映射成「—」，不再误标成 quan。
+            source = resolve_daily_source(report) or ""
+            connection.execute(
+                "UPDATE backtests SET daily_source=? WHERE id=?", (source, row["id"])
+            )
+        connection.execute(
+            "INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES(?,?,?)",
+            (self._DAILY_SOURCE_MIGRATION_KEY, "1", utc_now()),
+        )
 
     def get_setting(self, key: str) -> str | None:
         with self._connect() as connection:
