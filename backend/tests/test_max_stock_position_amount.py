@@ -1,8 +1,9 @@
 """v4.1.0「最大个股持仓金额」上限（equity 口径，单只个股累计永久投入封顶）。
 
 口径（资金规则类硬要求，按 AGENTS.md 铁律补 pytest）：
-- ``StrategyConfig.max_stock_position_amount``（元，None/0 = 不限）：仅 ``equity``
-  金额口径生效；``fixed`` 模式零行为变化。
+- ``StrategyConfig.max_stock_position_amount``（元，**0 = 不限**，字段非空 float、
+  默认 0.0；老配置/显式 null 映射为 0.0）：仅 ``equity`` 金额口径生效；
+  ``fixed`` 模式零行为变化。
 - 封顶 = ``min(等比缩放金额, 上限 − account.permanent_cost)``；成本口径是
   ``permanent_cost``（含买入费用），做T/逆T/ETF 腿不计入。
 - 达上限先到先停：剩余额度为 0 时返回 0，四条永久仓发单路径（on_daily 首仓/加仓、
@@ -105,18 +106,37 @@ def _capped_equity_config(**overrides) -> StrategyConfig:
 
 
 # ---------------------------------------------------------------------------
-# 1. domain 层：默认 None / 0 归一 / 负数 ValueError / float 化
+# 1. domain 层：默认 0.0 / 0 保持 0.0 / None 映射 0.0 / 负数 ValueError / float 化
 # ---------------------------------------------------------------------------
 
-def test_default_is_none() -> None:
-    """默认不封顶：老账户/旧配置零行为变化。"""
-    assert StrategyConfig().max_stock_position_amount is None
+def test_default_is_zero() -> None:
+    """默认 0.0 = 不封顶：字段非空 float，存储/接口/UI 统一以 0 表示不限。"""
+    cfg = StrategyConfig()
+    assert cfg.max_stock_position_amount == 0.0
+    assert isinstance(cfg.max_stock_position_amount, float)
 
 
-def test_zero_normalized_to_none() -> None:
-    """0 = 不限，归一到 None（与其它「0 = 关闭」字段同口径）。"""
-    assert StrategyConfig(max_stock_position_amount=0).max_stock_position_amount is None
-    assert StrategyConfig(max_stock_position_amount=0.0).max_stock_position_amount is None
+def test_zero_stays_zero() -> None:
+    """0 = 不限且保持 0.0（不再归一为 None）。"""
+    assert StrategyConfig(max_stock_position_amount=0).max_stock_position_amount == 0.0
+    assert StrategyConfig(max_stock_position_amount=0.0).max_stock_position_amount == 0.0
+
+
+def test_none_maps_to_zero() -> None:
+    """老配置/显式 null → 0.0（向后兼容，字段非空）。"""
+    cfg = StrategyConfig(max_stock_position_amount=None)
+    assert cfg.max_stock_position_amount == 0.0
+    assert isinstance(cfg.max_stock_position_amount, float)
+    # 走 from_dict 的老快照（键存在但值为 null）同样映射为 0.0。
+    loaded = StrategyConfig.from_dict({"max_stock_position_amount": None})
+    assert loaded.max_stock_position_amount == 0.0
+
+
+def test_to_dict_serializes_zero_not_null() -> None:
+    """存储/接口口径：to_dict() 输出 0.0（不是 null），落库与前端拿到同一表示。"""
+    dumped = StrategyConfig().to_dict()
+    assert dumped["max_stock_position_amount"] == 0.0
+    assert dumped["max_stock_position_amount"] is not None
 
 
 def test_negative_raises_value_error_with_field_name() -> None:
@@ -192,12 +212,37 @@ def test_equity_returns_zero_when_cap_reached() -> None:
         assert strat._installment_amount(acct, index) == pytest.approx(0.0)
 
 
-def test_equity_without_cap_unchanged() -> None:
-    """不设上限（None）：equity 缩放行为与 v4.0 一致（回归护栏）。"""
+def test_equity_cap_zero_unlimited_unchanged() -> None:
+    """cap=0（默认，不限）：equity 缩放行为与 v4.0 完全一致（回归护栏）。"""
     cfg = StrategyConfig(installment_scale_mode="equity", installment_scale_floor=0.5)
+    assert cfg.max_stock_position_amount == 0.0
     acct = BrokerAccount(initial_cash=4_000_000.0, config=cfg)
     acct.cash = 8_000_000.0
     assert LayeredTStrategy(cfg)._installment_amount(acct, 0) == pytest.approx(200_000.0)
+
+
+def test_equity_cap_zero_equals_unset_all_tiers() -> None:
+    """equity + cap=0 与「未设置上限」逐项一致：16 档与越界收敛都不封顶。"""
+    default_cfg = StrategyConfig(installment_pattern="tier_decreasing",
+                                 installment_scale_mode="equity",
+                                 installment_scale_floor=0.5)
+    zero_cfg = StrategyConfig(installment_pattern="tier_decreasing",
+                              installment_scale_mode="equity",
+                              installment_scale_floor=0.5,
+                              max_stock_position_amount=0.0)
+    assert zero_cfg.max_stock_position_amount == 0.0
+    acct_default = BrokerAccount(initial_cash=4_000_000.0, config=default_cfg)
+    acct_zero = BrokerAccount(initial_cash=4_000_000.0, config=zero_cfg)
+    acct_default.cash = 8_000_000.0
+    acct_zero.cash = 8_000_000.0
+    strat_default = LayeredTStrategy(default_cfg)
+    strat_zero = LayeredTStrategy(zero_cfg)
+    for index in range(16):
+        expected = strat_default._installment_amount(acct_default, index)
+        assert strat_zero._installment_amount(acct_zero, index) == pytest.approx(expected)
+    assert strat_zero._installment_amount(acct_zero, 99) == pytest.approx(
+        strat_default._installment_amount(acct_default, 99)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +354,29 @@ def test_round_snapshot_freezes_cap() -> None:
     assert strat._installment_amount(acct, 0) == pytest.approx(expected)
 
 
+def test_round_snapshot_freezes_zero_as_float() -> None:
+    """cap=0（不限）也定格：快照写入 float 0.0，轮内改为 50 万仍按 0 不限执行。"""
+    cfg = StrategyConfig(installment_pattern="tier_decreasing",
+                         installment_scale_mode="equity",
+                         installment_scale_floor=0.5)  # max_stock_position_amount 默认 0.0
+    acct = BrokerAccount(initial_cash=4_000_000.0, config=cfg)
+    acct.cash = 8_000_000.0
+    hist = _history()
+    acct.submit(OrderRequest(symbol=SYM, side="BUY", quantity=100, purpose="PERMANENT",
+                             execution_mode="NEXT_BAR"), hist[-1].timestamp)
+    fills = acct.process_bar(hist[-1], modes={"NEXT_BAR"})
+    strat = LayeredTStrategy(cfg)
+    strat.on_fill(fills[-1], session_index=100)
+    snapshot = strat.round_installment_snapshot
+    assert snapshot is not None
+    assert snapshot["max_stock_position_amount"] == 0.0
+    assert isinstance(snapshot["max_stock_position_amount"], float)
+
+    # 轮内把 config 改成 50 万：快照 0.0（不限）仍生效，本笔按缩放后约 80 万放行。
+    strat.config = _capped_equity_config(max_stock_position_amount=500_000.0)
+    assert strat._installment_amount(acct, 0) == pytest.approx(800_000.0, rel=1e-4)
+
+
 # ---------------------------------------------------------------------------
 # 7. 模拟盘接线：API 白名单 / defaults / 开关面板
 # ---------------------------------------------------------------------------
@@ -340,16 +408,16 @@ def test_api_config_accepts_and_persists_cap(client, account_id) -> None:
     assert reloaded["max_stock_position_amount"] == pytest.approx(500_000.0)
 
 
-def test_api_config_zero_normalized_to_none(client, account_id) -> None:
-    """POST /config 传 0 → 200 且归一为 None（不限），重读一致。"""
+def test_api_config_zero_clears_to_unlimited(client, account_id) -> None:
+    """POST /config 传 0 → 200 且回读 0.0（清回不限），重读一致。"""
     client.post(f"/api/paper/accounts/{account_id}/config",
                 json={"max_stock_position_amount": 500_000})
     resp = client.post(f"/api/paper/accounts/{account_id}/config",
                        json={"max_stock_position_amount": 0})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["config"]["max_stock_position_amount"] is None
+    assert resp.json()["config"]["max_stock_position_amount"] == 0.0
     reloaded = client.get(f"/api/paper/accounts/{account_id}").json()["config"]
-    assert reloaded["max_stock_position_amount"] is None
+    assert reloaded["max_stock_position_amount"] == 0.0
 
 
 def test_api_config_rejects_negative(client, account_id) -> None:
@@ -360,10 +428,11 @@ def test_api_config_rejects_negative(client, account_id) -> None:
 
 
 def test_strategy_defaults_exposes_cap(client) -> None:
-    """/api/strategy/defaults 顶层返回该字段（默认 None = 不限，PAPER_DEFAULT_CONFIG_PATCH 不含）。"""
+    """/api/strategy/defaults 顶层与 config 都返回 0.0（0 = 不限，不再是 null）。"""
     body = client.get("/api/strategy/defaults").json()
     assert "max_stock_position_amount" in body
-    assert body["max_stock_position_amount"] is None
+    assert body["max_stock_position_amount"] == 0.0
+    assert body["config"]["max_stock_position_amount"] == 0.0
 
 
 def _switch_item(account: BrokerAccount) -> dict:
@@ -387,9 +456,10 @@ def test_switch_disabled_in_fixed_mode() -> None:
     assert item["enabled"] is False
 
 
-def test_switch_disabled_when_unset() -> None:
-    """equity 但未设上限（None）→ enabled=False，value="不限"。"""
+def test_switch_disabled_when_zero() -> None:
+    """equity 但 cap=0（不限）→ enabled=False，value="不限"。"""
     cfg = StrategyConfig(installment_scale_mode="equity")
+    assert cfg.max_stock_position_amount == 0.0
     item = _switch_item(BrokerAccount(initial_cash=4_000_000.0, config=cfg))
     assert item["enabled"] is False
     assert item["value"] == "不限"

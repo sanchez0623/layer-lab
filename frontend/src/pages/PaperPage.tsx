@@ -672,8 +672,8 @@ export default function PaperPage() {
   const [savingScale, setSavingScale] = useState(false);
   const scaleMode = account?.config?.installment_scale_mode ?? 'fixed';
   const scaleFloor = account?.config?.installment_scale_floor ?? 0.5;
-  // 最大个股持仓金额（元；null/0 = 不限），UI 以「万」为单位编辑。
-  const maxPosAmount = account?.config?.max_stock_position_amount ?? null;
+  // 最大个股持仓金额（元；0 = 不限），UI 以「万」为单位编辑。
+  const maxPosAmount = account?.config?.max_stock_position_amount ?? 0;
   const saveScale = async () => {
     if (!account) return;
     setSavingScale(true); setError('');
@@ -690,7 +690,7 @@ export default function PaperPage() {
         }
         if (Math.abs(floor - scaleFloor) > 1e-9) patch.installment_scale_floor = floor;
       }
-      // 最大个股持仓金额：留空 = 沿用当前值（不回写，保持后端语义）；显式 0 = 不限（发 0）。
+      // 最大个股持仓金额：留空 = 沿用当前值（不回写）；显式 0 = 不限（发 0 清回不限）。
       // 负值无需再判：NumberInput 已按 min=0 clamp 为 0。
       if (maxPosInput !== '') {
         const wan = Number(maxPosInput);
@@ -701,7 +701,7 @@ export default function PaperPage() {
         const amount = wan * 10000;
         if (wan === 0) {
           if (maxPosAmount !== 0) patch.max_stock_position_amount = 0;
-        } else if (maxPosAmount == null || Math.abs(amount - maxPosAmount) > 1e-9) {
+        } else if (Math.abs(amount - maxPosAmount) > 1e-9) {
           patch.max_stock_position_amount = amount;
         }
       }
@@ -1970,8 +1970,8 @@ export default function PaperPage() {
                   <NumberInput step={0.1} min={0.05} max={1} allowEmpty placeholder={number(scaleFloor, 2)} value={scaleFloorInput} onChange={setScaleFloorInput} disabled={savingScale} />
                 </Field>
                 {(scaleModeInput || scaleMode) === 'equity' && (
-                  <Field label="最大个股持仓金额" hint={`equity 口径下单只个股累计永久投入封顶（单位万元，留空=沿用当前值，0=不限）。达上限后不再加仓（先到先停），保存后下一笔加仓起生效；当前 ${maxPosAmount != null && maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}`} className="w-40">
-                    <NumberInput unit="万" min={0} step={10} allowEmpty placeholder={maxPosAmount != null && maxPosAmount > 0 ? number(maxPosAmount / 10000, 2) : '不限'} value={maxPosInput} onChange={setMaxPosInput} disabled={savingScale} />
+                  <Field label="最大个股持仓金额" hint={`equity 口径下单只个股累计永久投入封顶（单位万元，0 = 不限；留空 = 沿用当前值）。达上限后不再加仓（先到先停），保存后下一笔加仓起生效；当前 ${maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}`} className="w-40">
+                    <NumberInput unit="万" min={0} step={10} allowEmpty placeholder={maxPosAmount > 0 ? number(maxPosAmount / 10000, 2) : '0'} value={maxPosInput} onChange={setMaxPosInput} disabled={savingScale} />
                   </Field>
                 )}
                 <Button size="sm" className="h-8" onClick={() => void saveScale()} disabled={savingScale}>{savingScale ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingScale ? '正在保存' : '保存金额口径'}</Button>
