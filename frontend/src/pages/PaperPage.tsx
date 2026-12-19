@@ -690,11 +690,12 @@ export default function PaperPage() {
         }
         if (Math.abs(floor - scaleFloor) > 1e-9) patch.installment_scale_floor = floor;
       }
-      // 最大个股持仓金额：0 = 不限（显式发 0）；留空不回写，保持后端语义。
+      // 最大个股持仓金额：留空 = 沿用当前值（不回写，保持后端语义）；显式 0 = 不限（发 0）。
+      // 负值无需再判：NumberInput 已按 min=0 clamp 为 0。
       if (maxPosInput !== '') {
         const wan = Number(maxPosInput);
-        if (!Number.isFinite(wan) || wan < 0) {
-          setError('最大个股持仓金额需为 ≥ 0 的金额（万元，0 = 不限）。');
+        if (!Number.isFinite(wan)) {
+          setError('最大个股持仓金额需为有效金额（万元，0 = 不限）。');
           return;
         }
         const amount = wan * 10000;
@@ -1969,7 +1970,7 @@ export default function PaperPage() {
                   <NumberInput step={0.1} min={0.05} max={1} allowEmpty placeholder={number(scaleFloor, 2)} value={scaleFloorInput} onChange={setScaleFloorInput} disabled={savingScale} />
                 </Field>
                 {(scaleModeInput || scaleMode) === 'equity' && (
-                  <Field label="最大个股持仓金额" hint={`equity 口径下单只个股累计永久投入封顶（单位万元，留空/0 = 不限）。达上限后不再加仓（先到先停）；当前 ${maxPosAmount != null && maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}`} className="w-40">
+                  <Field label="最大个股持仓金额" hint={`equity 口径下单只个股累计永久投入封顶（单位万元，留空=沿用当前值，0=不限）。达上限后不再加仓（先到先停），保存后下一笔加仓起生效；当前 ${maxPosAmount != null && maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}`} className="w-40">
                     <NumberInput unit="万" min={0} step={10} allowEmpty placeholder={maxPosAmount != null && maxPosAmount > 0 ? number(maxPosAmount / 10000, 2) : '不限'} value={maxPosInput} onChange={setMaxPosInput} disabled={savingScale} />
                   </Field>
                 )}
