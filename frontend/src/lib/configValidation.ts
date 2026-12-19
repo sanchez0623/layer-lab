@@ -389,7 +389,8 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
   if (scaleMode === 'equity' && !(isNum(scaleFloor) && scaleFloor > 0 && scaleFloor <= 1)) {
     issue('installment_scale_floor', '须为 0~100%（不含 0）的倍数（放大倍数下限）');
   }
-  // 最大个股持仓金额（元；null/0 = 不限）：非有限数或负数视为非法（与后端 __post_init__ 同口径）。
+  // 最大个股持仓金额（元；0 = 不限）：0 合法，仅非有限数或负数视为非法
+  // （与后端 __post_init__ 同口径；null 兼容老配置）。
   const maxStockPos = config.max_stock_position_amount;
   if (maxStockPos !== undefined && maxStockPos !== null && !(isNum(maxStockPos) && maxStockPos >= 0)) {
     issue('max_stock_position_amount', '须为 ≥ 0 的金额（元，0 = 不限）');

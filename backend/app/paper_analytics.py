@@ -766,6 +766,8 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
     amount_preview = " / ".join(_fmt_wan(item) for item in amounts[:3])
     if len(amounts) > 3:
         amount_preview += f" … 共 {len(amounts)} 档"
+    # 最大个股持仓金额（元；0 = 不限）：老账户可能是 null，统一按 0.0 处理。
+    max_stock_pos = float(config.max_stock_position_amount or 0.0)
 
     switches = {
         _SWITCH_GROUP_RISK: [
@@ -893,9 +895,8 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
             _switch(
                 "max_stock_position_amount", "最大个股持仓",
                 config.installment_scale_mode == "equity"
-                and config.max_stock_position_amount is not None,
-                _fmt_wan(config.max_stock_position_amount)
-                if config.max_stock_position_amount else "不限",
+                and max_stock_pos > 0,
+                _fmt_wan(max_stock_pos) if max_stock_pos > 0 else "不限",
                 _SWITCH_GROUP_ADD,
                 "仅 equity 口径生效；达上限后不再加仓（先到先停）",
             ),

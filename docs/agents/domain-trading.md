@@ -79,13 +79,13 @@
   - 可视化：回测页「加仓」分组四卡选择器（替代 SwitchRow）、模拟盘「16 笔加仓模式」面板点选即保存；`AccountConfigRequest.installment_pattern` 白名单 + 正则约束；`paper_analytics` 开关面板展示模式中文名。单测 `test_installment_pattern.py`（15 项：派生/覆盖/旧配置/非法值/缩放继承/轮次定格/API 接线）。
 
 - **最大个股持仓金额（`max_stock_position_amount`，v4.1.0）**
-  - **字段与单位**：`StrategyConfig.max_stock_position_amount: float | None`，单位**元**；`None`/`0` = 不限（0 在 `__post_init__` 归一为 `None`；负数抛 `ValueError`，直接 `from_dict` 路径 → 400，模拟盘白名单 `ge=0` 在 Pydantic 层先拦为 422）。
+  - **字段与单位**：`StrategyConfig.max_stock_position_amount: float`，单位**元**；**`0` = 不限**（字段非空、默认 `0.0`；老配置/显式 `null` 在 `__post_init__` 映射为 `0.0`，存储/接口/UI 三处统一以 0 为准）。负数抛 `ValueError`，直接 `from_dict` 路径 → 400，模拟盘白名单 `ge=0` 在 Pydantic 层先拦为 422。
   - **生效范围**：**仅** `installment_scale_mode="equity"` 生效；`fixed` 口径零行为变化（16 档金额与越界收敛完全不变）。封顶口径 = `min(等比缩放金额, 上限 − account.permanent_cost)`，在 `strategy._installment_amount()` 单一真相源内实现（首仓/加仓/尾盘首笔/做T 同一入口）。
   - **成本口径**：`account.permanent_cost`（本轮累计永久投入，**含买入费用**），不是当前市值；做T/逆T/ETF 腿（`t_cost`/`beta_cost`）**不计入**上限——做T 独立账本，`_t_order_amount` 传 `apply_position_cap=False`，底仓满额时做T 也不缩量。
   - **先到先停**：剩余额度为 0 时 `_installment_amount` 返回 0；四条永久仓发单路径（`on_daily` 首仓/加仓、`_tail_entry_requests`、`_tail_add_requests`）在 `amount <= 0` 时直接 `return []`，不产出 `quantity=0` 的废单、也不触发 ETF 让位卖单。允许最后一手按板块最小申报（`board_buy_quantity`）略微透支上限（≤1 手），不因「买不起最小申报」跳过该笔。
   - **轮次定格（架构原则 3）**：首仓成交时写入 `strategy_state.round_installment_snapshot["max_stock_position_amount"]`，轮内改全局 config 不回填在途轮次；`reset_round` 清零，老账户无快照回落 config。
-  - **可视化**：回测页「加仓」分组「缩放下限（倍）」之后的金额输入（单位万）、模拟盘「最大个股持仓」面板；`AccountConfigRequest.max_stock_position_amount` 白名单（`ge=0`，负数 422）、`/api/strategy/defaults` 顶层返回、`paper_analytics.paper_strategy_switches` 加仓分组展示（`enabled` 仅在 equity 且有值时 True，`value` 形如「50万」/「不限」）。
-  - 单测：`backend/tests/test_max_stock_position_amount.py`（domain 归一/负数、fixed 全档回归、equity 封顶/剩余额度/达上限、四条发单路径无废单、做T 不受限、快照定格、API 接线、开关面板）。
+  - **可视化**：回测页「加仓」分组「缩放下限（倍）」之后的金额输入（单位万，常显数字、`0 = 不限`）、模拟盘「最大个股持仓」面板（留空 = 沿用当前值，显式 0 清回不限）；`AccountConfigRequest.max_stock_position_amount` 白名单（`ge=0`，负数 422）、`/api/strategy/defaults` 顶层返回 `0.0`、`paper_analytics.paper_strategy_switches` 加仓分组展示（`enabled` 仅在 equity 且 cap>0 时 True，`value` 形如「50万」/「不限」）。
+  - 单测：`backend/tests/test_max_stock_position_amount.py`（domain 默认 0.0/0 保持/None 映射/负数、fixed 全档回归、equity cap=0 不封顶/封顶/剩余额度/达上限、四条发单路径无废单、做T 不受限、快照定格、API 接线、开关面板）。
 
 - **加仓按档位「先松后紧」（`add_tier_strict`，默认开；新配置由 `installment_pattern` 派生）**
   - A3 浮亏加仓信号按 `sequence_index // 4` 分 4 档逐级叠加条件：档1 最松（浮亏+缩量<5日均量）→ 档2 +收盘站回前3日低点 → 档3 +此前破过新低（`a3_require_new_low`，**默认 `true` = 要求**，让档3 真正区别于档2；设 `false` 时不要求，此时 `new_low_ok` 恒真、**档3 与档2 条件相同**）→ 档4 最严（缩量须 < 5日均量×`oversold_volume_ratio`，默认 **0.80**；原 0.50，2026-11-27 放宽）。
