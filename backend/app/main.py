@@ -545,7 +545,7 @@ class AccountConfigRequest(BaseModel):
     # 指数 beta 腿（ETF）：空仓期间用创业板 ETF 承接 beta，选到个股后卖出换股。
     etf_beta_enabled: bool | None = None
     etf_symbol: str | None = Field(default=None, pattern=r"^(sh|sz)\.\d{6}$")
-    etf_position_pct: float | None = Field(default=None, gt=0, le=1)
+    etf_position_pct: float | None = Field(default=None, gt=0, le=0.7)
     etf_entry_ma_days: int | None = Field(default=None, ge=2, le=250)
     etf_exit_ma_days: int | None = Field(default=None, ge=2, le=250)
     etf_hard_stop_pct: float | None = Field(default=None, gt=0, lt=1)
@@ -1042,7 +1042,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.0.7",
+        version="4.0.8",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage

@@ -6,7 +6,7 @@
    尾盘加仓（``_tail_add_requests``）**都不再发新的加仓单**——硬顶、先到先停、
    剩余档位不补。做T 占用（t_cost）不计入个股腿预算。
 2. 双腿预算（新语义）：个股腿可满仓（``max_invested_pct`` 可到 1.0），ETF 底仓
-   ``etf_position_pct`` 单腿封顶 50%；并存模式不再要求两腿相加 ≤1.0、不再夹取 etf 腿
+   ``etf_position_pct`` 单腿封顶 70%；并存模式不再要求两腿相加 ≤1.0、不再夹取 etf 腿
    （ETF 是个股的资金储备池，被个股挤占时让位，现金不足由 strategy 卖 ETF 补缺口）。
 
 资金/风控改动，按 AGENTS.md 铁律补 pytest。
@@ -158,7 +158,7 @@ def test_dual_leg_budget_no_longer_autoclamps_over_100():
     """新语义：并存模式不再要求两腿相加 ≤1.0，也不再把 etf 腿夹到剩余额度。
 
     个股腿可满仓（max_invested_pct 可到 1.0），ETF 底仓是被个股挤占时让位的资金储备池，
-    故 0.70 + 0.40 = 1.10 > 1.0 也放行，etf_position_pct 保持 0.40（≤0.5 单腿上限）不被夹取。
+    故 0.70 + 0.40 = 1.10 > 1.0 也放行，etf_position_pct 保持 0.40（≤0.7 单腿上限）不被夹取。
     """
     cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=0.70, etf_position_pct=0.40)
     assert cfg.etf_position_pct == pytest.approx(0.40)  # 不再夹到 0.30
@@ -166,10 +166,10 @@ def test_dual_leg_budget_no_longer_autoclamps_over_100():
 
 
 def test_dual_leg_budget_full_exposure_plus_etf_reserve():
-    """个股满仓 1.0 + ETF 底仓 0.5（上限）并存放行——「个股优先 + ETF 储备」的目标组合。"""
-    cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=1.0, etf_position_pct=0.5)
+    """个股满仓 1.0 + ETF 底仓 0.7（上限）并存放行——「个股优先 + ETF 储备」的目标组合。"""
+    cfg = StrategyConfig(etf_beta_coexist=True, max_invested_pct=1.0, etf_position_pct=0.7)
     assert cfg.max_invested_pct == pytest.approx(1.0)
-    assert cfg.etf_position_pct == pytest.approx(0.5)
+    assert cfg.etf_position_pct == pytest.approx(0.7)
 
 
 def test_dual_leg_budget_allows_sum_within_100():
@@ -196,10 +196,10 @@ def test_max_invested_pct_full_exposure_1_0_is_legal():
     assert StrategyConfig(max_invested_pct=1.0).max_invested_pct == pytest.approx(1.0)
 
 
-def test_etf_position_pct_capped_at_50():
-    """ETF 底仓单腿上限 50%：0.5 合法；>0.5 → ValueError（单腿校验保留）。"""
-    assert StrategyConfig(etf_position_pct=0.5).etf_position_pct == pytest.approx(0.5)
-    for bad in (0.51, 0.6, 1.0):
+def test_etf_position_pct_capped_at_70():
+    """ETF 底仓单腿上限 70%：0.7 合法；>0.7 → ValueError（单腿校验保留）。"""
+    assert StrategyConfig(etf_position_pct=0.7).etf_position_pct == pytest.approx(0.7)
+    for bad in (0.71, 0.8, 1.0):
         with pytest.raises(ValueError):
             StrategyConfig(etf_position_pct=bad)
 
