@@ -580,3 +580,76 @@ def test_delete_missing_job_raises_key_error(tmp_path):
     manager = BacktestJobManager(storage, builder)
     with pytest.raises(KeyError):
         manager.delete("no-such-job")
+
+
+def test_checkpoint_throttle_resume_matches_full_run_across_milestones(tmp_path):
+    """检查点节流（每 CHECKPOINT_EVERY_DAYS 天写一次）后，跨里程碑取消再续跑，
+    结果与一次性跑完逐字段一致——验证「降频只回退里程碑、不损坏续跑正确性」。
+
+    用可控暂停引擎跑到第 31 天（已跨过 day≈20 里程碑、写过第二份 checkpoint）时阻塞，
+    manager 取消后续跑，最终 equity_curve 与全程完全相同。
+    """
+    from app.backtest_jobs import CHECKPOINT_EVERY_DAYS
+
+    total = 42
+    block_at = CHECKPOINT_EVERY_DAYS + 11  # 31：跨过首个里程碑但未到第二个
+    reached = threading.Event()
+    release = threading.Event()
+    finished: list[dict] = []
+
+    class _MilestoneEngine:
+        def __init__(self):
+            self.account = _StubAccount()
+            self.strategy = _StubStrategy()
+            self.hooks: dict = {}
+            self._blocked_once = False
+
+        def run(self, resume_state=None):
+            start = int(resume_state.get("cursor_index", -1)) if resume_state else -1
+            equity = list(resume_state.get("equity_curve", [])) if resume_state else []
+            for index in range(start + 1, total):
+                if self.hooks.get("should_cancel") and self.hooks["should_cancel"]():
+                    return {"status": "CANCELLED", "equity_curve": equity, "metrics": {},
+                            "trades": [], "orders": [], "rounds": []}
+                equity.append({"date": f"d{index}", "equity": 1.0 + index})
+                self.hooks["on_progress"](index + 1, total, f"d{index}",
+                                          {"cursor_index": index, "equity_curve": equity})
+                # 首次运行到 block_at 时停住，等测试线程取消后再放行
+                if not self._blocked_once and index + 1 == block_at:
+                    self._blocked_once = True
+                    reached.set()
+                    release.wait(timeout=5.0)
+            return {"status": "COMPLETED", "equity_curve": equity, "metrics": {},
+                    "trades": [], "orders": [], "rounds": [], "events": [], "warnings": [],
+                    "data_info": {}, "config": {}, "name": "milestone"}
+
+    def builder(params, hooks, resume_state, checkpoint):
+        engine = _MilestoneEngine()
+        engine.hooks = hooks
+        return Execution(engine, lambda reports: finished.extend(reports))
+
+    storage = SQLiteStorage(tmp_path / "throttle_resume.db")
+    manager = BacktestJobManager(storage, builder)
+    job_id = manager.submit({}, "节流续跑")["job_id"]
+
+    assert reached.wait(timeout=5.0), "引擎未到达里程碑暂停点"
+    assert manager.cancel(job_id)["cancelled"] is True
+    release.set()
+    cancelled = wait_for_terminal(manager, storage, job_id)
+    assert cancelled["status"] == "CANCELLED"
+
+    ckpt = storage.get_checkpoint(job_id)
+    assert ckpt is not None
+    ckpt_day = int(ckpt["engine_state"].get("cursor_index", -1)) + 1
+    assert ckpt_day >= CHECKPOINT_EVERY_DAYS, f"检查点未跨过首里程碑: day={ckpt_day}"
+
+    resumed = manager.resume(job_id)
+    assert resumed["resumed"] is True
+    done = wait_for_terminal(manager, storage, job_id)
+    assert done["status"] == "COMPLETED"
+    assert len(finished) == 1
+
+    full_engine = _MilestoneEngine()
+    full_engine.hooks = {"on_progress": lambda *a: None, "should_cancel": lambda: False}
+    full = full_engine.run()
+    assert finished[0]["equity_curve"] == full["equity_curve"], "跨里程碑续跑的净值与全程不一致"
