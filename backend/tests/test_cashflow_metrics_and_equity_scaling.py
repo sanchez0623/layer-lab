@@ -123,6 +123,36 @@ def test_installment_amount_equity_mode_scales_with_account() -> None:
     assert strategy._installment_amount(withdrawn, 0) == pytest.approx(100_000.0, rel=1e-9)
 
 
+def test_installment_amount_equity_mode_position_cap() -> None:
+    """v4.1.0 单只个股累计持仓金额上限：仅 equity 生效，封顶到「上限 − 已投入永久成本」。
+
+    上限 15 万、权益 2×（首档 10 万 → 缩放 20 万）：无持仓时封顶 15 万；已投入
+    永久成本 10 万 → 本笔剩 5 万；已投入 ≥ 上限 → 0（先到先停）。
+    """
+    from app.broker import BrokerAccount
+
+    config = StrategyConfig(
+        installment_scale_mode="equity",
+        installment_scale_floor=0.5,
+        max_stock_position_amount=150_000.0,
+    )
+    strategy = LayeredTStrategy(config)
+
+    def _acct(*, cost: float) -> BrokerAccount:
+        account = BrokerAccount(initial_cash=4_000_000.0, config=config)
+        # equity 恒为 8M（scale 2）：现金 + 持仓市值；cost 部分以 100 元/股折算市值。
+        position = account.position("sz.301205")
+        position.permanent_qty = int(cost / 100.0)
+        position.permanent_cost = cost
+        position.last_price = 100.0
+        account.cash = 8_000_000.0 - cost
+        return account
+
+    assert strategy._installment_amount(_acct(cost=0.0), 0) == pytest.approx(150_000.0, rel=1e-9)
+    assert strategy._installment_amount(_acct(cost=100_000.0), 0) == pytest.approx(50_000.0, rel=1e-9)
+    assert strategy._installment_amount(_acct(cost=150_000.0), 0) == pytest.approx(0.0, abs=1e-9)
+
+
 def test_installment_scale_mode_validation() -> None:
     """非法 mode / floor 必须在源头 400（fail fast），而不是让该项悄悄失效。"""
     with pytest.raises(ValueError, match="installment_scale_mode"):

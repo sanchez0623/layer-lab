@@ -602,6 +602,7 @@ def test_paper_strategy_switches_reads_config_snapshot():
         "t_min_expected_net_spread", "t_target_net_spread", "t_exit_cutoff",
         "t_deep_drop_pct", "add_tier_strict", "min_add_gap_days",
         "installment_amounts", "installment_scale_mode", "installment_scale_floor",
+        "max_stock_position_amount",
         "max_holding_days", "force_exit_holding_days", "etf_beta_enabled",
         "etf_symbol", "etf_position_pct", "etf_entry_ma_days", "etf_exit_ma_days",
         "etf_hard_stop_pct", "etf_beta_coexist",
