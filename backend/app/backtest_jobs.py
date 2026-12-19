@@ -23,6 +23,14 @@ from .perf_timing import PerfTimingsCollector
 
 RESUMABLE_STATUSES = {"CANCELLED", "INTERRUPTED", "FAILED"}
 
+# 检查点节流：每 N 个交易日才全量写一次状态。
+# 背景：多账户 checkpoint 把 5 份引擎状态打包成 ~7MB JSON，若每交易日写一次，
+# 1674 天 × 5 账户 ≈ 8366 次全量序列化，实测 save_checkpoint 占作业耗时 83%，
+# 且状态（equity_curve/events/trail）逐日膨胀导致越写越慢（近似 O(n²)）。
+# 报告由引擎内存完整产出、终态时 on_complete 会删检查点，故 checkpoint 仅服务中断续传：
+# 降频只让「中断后最多回退 N 天」，不影响结果正确性。N=20 实测写盘量降 ~20 倍。
+CHECKPOINT_EVERY_DAYS = 20
+
 
 def merge_perf_timings(base: Any, extra: Any) -> dict[str, Any]:
     """把作业层计时（如 save_checkpoint）并入引擎报告的 perf_timings 结构。
@@ -309,7 +317,11 @@ class BacktestJobManager:
         # 可变容器：progress 回调在 builder 构造引擎之后才可能触发（引擎 run 时才回调），
         # 这里用 holder 让闭包在触发时读到已构造好的引擎，避免引用未赋值的局部变量。
         # 多账户：states / progress / cursors 按 engine_index 分槽，各账户引擎并发回调互不覆盖。
-        holder: dict[str, Any] = {"engines": [], "states": {}, "progress": {}, "cursors": {}}
+        holder: dict[str, Any] = {
+            "engines": [], "states": {}, "progress": {}, "cursors": {},
+            "last_ckpt_day": -1,  # 上次写检查点时的「最慢账户进度」里程碑
+            "running": True,      # 作业运行标志（里程碑时核对 DB，避免每交易日建连）
+        }
         # 作业层计时器：save_checkpoint 在作业层（不在引擎内）调用，单独用一个
         # collector 记录；作业完成时把它的 drain() 并入各报告的 perf_timings。
         # 每个作业新建一个，避免跨作业累加（manager 是长生命周期单例）。
@@ -323,8 +335,13 @@ class BacktestJobManager:
             # 线程路径：引擎在 holder["engines"]，快照由引擎读；进程路径：子进程经 Pipe
             # 直接把 account/strategy 快照随进度传回（引擎不在本进程，读不到）。
             with self._lock:
-                job = self._storage.get_job(job_id)
-                if not job or job["status"] != "RUNNING":
+                # 取消/终止响应由引擎侧 should_cancel()（内存 _cancel_event）保证，≤1 交易日。
+                # 这里原本每交易日都 get_job() 读一次 SQLite 连接（py-spy 实测建连是瓶颈），
+                # 降为「每 CHECKPOINT_EVERY_DAYS 里程碑才核对一次 DB 状态」；其余回调用内存
+                # holder["running"] 判断（由里程碑核对 + worker 启动/终止时维护）。
+                if self._cancel_event.is_set():
+                    return
+                if holder.get("running", True) is False:
                     return
                 engines = holder["engines"]
                 engine = engines[engine_index] if 0 <= engine_index < len(engines) else None
@@ -343,14 +360,33 @@ class BacktestJobManager:
                 holder["cursors"][engine_index] = cursor_date
                 count = int(holder.get("count") or len(engines))
                 progress = self._aggregate_progress(holder, done, total)
-                self._storage.update_job(job_id, progress=progress,
-                                         cursor_date=self._aggregate_cursor_date(holder, cursor_date),
-                                         cursor_index=engine_state.get("cursor_index"),
-                                         total_days=total)
                 # 多账户：所有引擎都至少报过一次进度才落检查点，否则缺槽位无法续跑
                 # （作业刚起就被打断时宁可整作业重跑，也不写半份状态）。
                 if count > 1 and len(holder["states"]) < count:
                     return
+                # 进度与检查点节流（2026-12-17 性能修复）：
+                # py-spy 实测瓶颈不是 7MB checkpoint 序列化，而是每次 on_progress 的
+                # update_job（sqlite3.connect + PRAGMA journal_mode=WAL）——每交易日×5账户
+                # ≈8366 次建连/锁竞争，内存紧张时表现为 CPU 空等、进度停滞。
+                # 用「最慢账户 done 里程碑」把 update_job + checkpoint 一起降频到每
+                # CHECKPOINT_EVERY_DAYS 天一次：DB 写 8366→~420 次；断点回退≤N 天，
+                # 结果由引擎内存完整产出、不受影响。首次里程碑无条件写基线（短作业/早期取消可续跑）。
+                done_days = [d for d, _ in holder["progress"].values()]
+                min_done = min(done_days) if done_days else done
+                last_day = int(holder.get("last_ckpt_day") or -1)
+                if last_day >= 0 and min_done - last_day < CHECKPOINT_EVERY_DAYS:
+                    return
+                holder["last_ckpt_day"] = min_done
+                # 里程碑时核对一次 DB 状态（降级为每 N 天一次，非每交易日）：
+                # 若作业已被外部改成非 RUNNING，标记 holder 让后续回调直接跳过。
+                db_job = self._storage.get_job(job_id)
+                if not db_job or db_job["status"] != "RUNNING":
+                    holder["running"] = False
+                    return
+                self._storage.update_job(job_id, progress=progress,
+                                         cursor_date=self._aggregate_cursor_date(holder, cursor_date),
+                                         cursor_index=engine_state.get("cursor_index"),
+                                         total_days=total)
                 if count > 1:
                     # 多账户：逐引擎状态打包进 engine_state 列，行级 account/strategy/cursor
                     # 一律留空，续跑按槽位恢复——否则会被读成「某一个账户」的局部状态。

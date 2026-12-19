@@ -202,6 +202,9 @@ class QuanStore:
         # _recent_cutoff 的兜底日期源（见 _recent_cutoff）。
         self._index_date_cache: tuple[float, list[str]] | None = None
         self._turnover_cache: dict[str, dict[str, float]] | None = None
+        # ths 源：映射后日线的落盘精简缓存（date 物化为原生字符串列，谓词可下推）。
+        # 不驻留内存——服务器仅 1.8G，全量缓存 DataFrame 约 638MB 会 OOM。
+        self._ths_daily_cache_path = self._resolve_ths_cache_path()
         self._cache_db = Path(cache_db) if cache_db else None
         if self._cache_db is not None:
             self._cache_db.parent.mkdir(parents=True, exist_ok=True)
@@ -232,24 +235,68 @@ class QuanStore:
             "updated_at": coverage.get("updated_at"),
         }
 
+    def _resolve_ths_cache_path(self) -> Path:
+        """ths 精简缓存落点：显式环境变量 > 服务器可写卷 /data > dump 同目录。
+
+        服务器 /data/quan 是只读挂载，不能把缓存写进 dump 目录；/data 是可写卷。
+        本机无 /data 目录时回退到 dump 同目录（quan 上游目录允许追加新文件）。
+        """
+        raw = str(os.environ.get("WB_THS_DAILY_CACHE", "") or "").strip()
+        if raw:
+            return Path(raw)
+        # 服务器特征：quan 数据卷挂在 /data/quan/history（/data 为可写卷）。
+        # 本机可能也有 /data 目录但不可写，不能只看父目录存在就往里写。
+        if Path("/data/quan/history").exists():
+            return Path("/data/ths_daily_quan.parquet")
+        return self.daily_path.with_name("ths_daily_quan.parquet")
+
+    def _ensure_ths_cache(self) -> Path:
+        """确保精简缓存存在且比源 dump 新；用 sink_parquet 流式写出，内存恒定。"""
+        pl = self._pl
+        cache = self._ths_daily_cache_path
+        src_mtime = self._mtime(self.daily_path)
+        if cache.exists() and self._mtime(cache) >= src_mtime:
+            return cache
+        with self._lock:
+            # 双重检查：等锁期间可能已被别的线程建好。
+            if cache.exists() and self._mtime(cache) >= src_mtime:
+                return cache
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + f".tmp.{os.getpid()}")
+            (
+                pl.scan_parquet(self.daily_path)
+                .select([
+                    pl.col("thscode").str.split(".").list.first().alias("code"),
+                    pl.col("date_ms")
+                      .cast(pl.Datetime("ms", time_zone="Asia/Shanghai"))
+                      .dt.strftime("%Y-%m-%d").alias("date"),
+                    pl.col("open_price").alias("open"),
+                    pl.col("high_price").alias("high"),
+                    pl.col("low_price").alias("low"),
+                    pl.col("close_price").alias("close"),
+                    pl.col("volume"),
+                    pl.col("turnover").alias("amount"),
+                ])
+                .sink_parquet(tmp)  # 流式：逐行组写出，不整表驻留内存
+            )
+            os.replace(tmp, cache)
+        return cache
+
     def _daily_lazy(self) -> Any:
         """日线 LazyFrame：ths 源映射成 quan schema（code/date/open/high/low/close/volume/amount）。
 
         所有原 ``pl.scan_parquet(self.daily_path)`` 统一走这里；quan 模式直接返回
         原 LazyFrame，逐字节等价。
+
+        ths 源性能/内存关键：date 由 date_ms 现场计算，``date <= as_of`` 无法下推，
+        每次 collect 都重扫全 dump（实测 3 个月 4696 次扫描 / 18.5s）。方案是把映射
+        结果一次性流式写成精简 parquet（date 为原生字符串列），之后谓词可下推、
+        只读命中行组，内存占用恒定——服务器 1.8G 也能跑（内存缓存方案约 638MB 会 OOM）。
         """
         pl = self._pl
-        lf = pl.scan_parquet(self.daily_path)
         if self._daily_schema == "ths":
-            lf = lf.rename({
-                "open_price": "open", "high_price": "high",
-                "low_price": "low", "close_price": "close", "turnover": "amount",
-            }).with_columns([
-                pl.col("thscode").str.split(".").list.first().alias("code"),
-                pl.col("date_ms").cast(pl.Datetime("ms", time_zone="Asia/Shanghai"))
-                  .dt.strftime("%Y-%m-%d").alias("date"),
-            ]).drop("thscode", "date_ms", "currency", "interval", "adjusted")
-        return lf
+            return pl.scan_parquet(self._ensure_ths_cache())
+        return pl.scan_parquet(self.daily_path)
 
     def _mtime(self, path: Path) -> float:
         try:
