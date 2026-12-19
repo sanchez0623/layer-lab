@@ -2382,11 +2382,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         </Field>
                         <Field
                           label="仓位（%权益）"
-                          hint="空仓时买入的 ETF 市值占账户权益比例（上限 50%，个股腿可满仓）"
+                          hint="空仓时买入的 ETF 市值占账户权益比例（上限 70%，个股腿可满仓）"
                           error={configIssues.etf_position_pct}
                           action={<InlineSwitch checked={Boolean(config.etf_beta_coexist)} onCheckedChange={(checked) => updateConfig('etf_beta_coexist', checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" />}
                         >
-                          <NumberInput unit="%" min={1} max={50} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
+                          <NumberInput unit="%" min={1} max={70} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
                         </Field>
                         <Field
                           label="入场均线（日）"

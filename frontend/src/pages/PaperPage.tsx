@@ -1409,7 +1409,7 @@ export default function PaperPage() {
     if (etfSymbolInput) patch.etf_symbol = etfSymbolInput;
     if (etfPctInput !== '') {
       const pct = Number(etfPctInput);
-      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) { setError('ETF 仓位需为 0–100 之间的百分数。'); return; }
+      if (!Number.isFinite(pct) || pct <= 0 || pct > 70) { setError('ETF 仓位需为 0–70 之间的百分数（上限 70%）。'); return; }
       patch.etf_position_pct = pct / 100;
     }
     if (etfEntryMaInput !== '') {
@@ -2057,7 +2057,7 @@ export default function PaperPage() {
                   hint={`当前 ${number(etfPct * 100, 0)}%`}
                   action={<InlineSwitch checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" disabled={savingEtf || !etfEnabled} />}
                 >
-                  <NumberInput unit="%" min={1} max={100} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} />
+                  <NumberInput unit="%" min={1} max={70} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} />
                 </Field>
                 <Field
                   label="入场均线（日）"

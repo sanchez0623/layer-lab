@@ -284,8 +284,8 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
       issue('etf_symbol', '须为 sh/sz 前缀的 6 位代码（如 sz.159915）');
     }
     const position = config.etf_position_pct;
-    if (!(isNum(position) && position > 0 && position <= 0.5)) {
-      issue('etf_position_pct', '须为 1~50% 的百分数（ETF 底仓上限 50%，个股腿可满仓）');
+    if (!(isNum(position) && position > 0 && position <= 0.7)) {
+      issue('etf_position_pct', '须为 1~70% 的百分数（ETF 底仓上限 70%，个股腿可满仓）');
     }
     const stop = config.etf_hard_stop_pct;
     if (!(isNum(stop) && stop > 0 && stop < 1)) {

@@ -627,12 +627,12 @@ class StrategyConfig:
         if not re.fullmatch(r"(sh|sz)\.\d{6}", symbol):
             raise ValueError("etf_symbol 必须是 sh/sz 前缀的 6 位代码（如 sz.159915）")
         self.etf_symbol = symbol
-        if not 0 < float(self.etf_position_pct) <= 0.5:
-            raise ValueError("etf_position_pct 必须在 (0, 0.5] 内（ETF 底仓占账户权益比例，上限 50%）")
+        if not 0 < float(self.etf_position_pct) <= 0.7:
+            raise ValueError("etf_position_pct 必须在 (0, 0.7] 内（ETF 底仓占账户权益比例，上限 70%）")
         self.etf_position_pct = float(self.etf_position_pct)
         # 双腿预算（新语义，个股优先 / ETF 让位）：
         #   个股腿 max_invested_pct 可占满 100%（满仓优先，1.0 合法）；
-        #   ETF 底仓 etf_position_pct 单腿封顶 50%（上面已校验）。
+        #   ETF 底仓 etf_position_pct 单腿封顶 70%（上面已校验）。
         # 不再要求并存模式「两腿相加 ≤ 1.0」——因为个股腿可满仓，两腿相加可 >1.0
         # （如 1.0 + 0.5）。个股买入现金不足时由 strategy 层卖 ETF 套钱补缺口
         # （ETF 是个股的资金储备池，被个股挤占时让位），见 strategy._beta_funding_request。
