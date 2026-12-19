@@ -1035,6 +1035,59 @@ def _rotation_data_fresh(
         return False
 
 
+def _daily_stale_note(
+    dataset_end: str | None,
+    bar_date: str,
+    symbol: str,
+    *,
+    store: "QuanStore | None" = None,
+) -> str | None:
+    """绑定日线数据集陈旧告警文案（纯函数，便于单测）：落后 >2 个交易日返回文案，否则 None。
+
+    背景：live-tick 每天会刷新日线数据集，但刷新来自本地 parquet 源——若源数据本身
+    不推进（如 sh.688220 只到 12-03），刷新在跑而 ``end`` 永远停在旧日期，加仓判定
+    ``_add_signal`` 用的 ``daily_history`` 因此冻结，尾盘加仓窗口每天静默落空。本函数
+    把这类「刷新在跑但源数据不推进」显式暴露成告警日志。
+
+    判定口径（复用现有能力，不自造交易日历）：
+    - 优先 ``store.trade_days``：取 (dataset_end, bar_date] 内的交易日数 = 落后交易日数，
+      >2 才告警（≤2 属正常未开盘/节假日滞后，不打以免刷屏）。
+    - 日历无法可靠给出交易日数（store 缺失 / trade_days 返回 None，即无可用日历）时，
+      退化为自然日粗判：落后 >5 个自然日才告警（5 自然日通常 ≥3 交易日，保守不误报）。
+    - 不抛异常：store 异常一律回落自然日，文案生成永不打断调用方（旁路降级）。
+    """
+    try:
+        end_text = str(dataset_end or "")[:10]
+        if not end_text or end_text >= bar_date:
+            return None
+        trade_lag: int | None = None
+        if store is not None:
+            try:
+                days = store.trade_days(end_text, bar_date)
+            except Exception:  # noqa: BLE001 - 日历异常回落自然日
+                days = None
+            if days:  # 非空列表：日历覆盖该区间，滞后天数 = 区间内交易日数（不含 end 自身）
+                trade_lag = sum(1 for day in days if day > end_text)
+        if trade_lag is not None:
+            if trade_lag <= 2:
+                return None
+            return (
+                f"绑定日线数据集陈旧: symbol={symbol} end={end_text} "
+                f"bar={bar_date} 落后{trade_lag}个交易日(阈值2) 刷新在跑但源数据未推进?"
+            )
+        # 自然日粗判回落（日历缺失/异常）：>5 自然日才告警，注释见函数头。
+        natural_lag = (date.fromisoformat(bar_date) - date.fromisoformat(end_text)).days
+        if natural_lag <= 5:
+            return None
+        return (
+            f"绑定日线数据集陈旧: symbol={symbol} end={end_text} "
+            f"bar={bar_date} 落后约{natural_lag}个自然日(无交易日历粗判,阈值5) "
+            f"刷新在跑但源数据未推进?"
+        )
+    except Exception:  # noqa: BLE001 - 告警路径任何异常都吞掉，绝不影响撮合主流程
+        return None
+
+
 def create_app() -> FastAPI:
     data_dir = Path(os.environ.get("WB_DATA_DIR", str(BASE_DIR / "data")))
     upload_dir = data_dir / "uploads"
@@ -1702,6 +1755,8 @@ def create_app() -> FastAPI:
     scheduler_stop = threading.Event()
     tick_lock = threading.Lock()
     daily_refresh_marks: dict[str, str] = {}
+    # 日线数据集陈旧告警节流：同一 symbol 同一天只打一次 [daily-stale] 日志。
+    daily_stale_marks: dict[str, str] = {}
 
     def is_trading_session(moment: datetime) -> bool:
         if moment.weekday() >= 5:
@@ -2015,6 +2070,19 @@ def create_app() -> FastAPI:
                     index_dataset = bundle.get("index") or index_dataset
                 except (requests.RequestException, ValueError):
                     pass  # 刷新失败保持旧数据集，次日再试
+            # 日线数据集陈旧告警（旁路降级）：数据集 end 落后 bar.date 超过 2 个交易日时
+            # 打一条 [daily-stale] 日志。线上事故——本地 parquet 源里 sh.688220 只到 12-03，
+            # 每天刷新虽跑但内容永远停在 12-03，加仓判定用的 daily_history 冻结，尾盘加仓
+            # 每天静默落空。本告警把这类「刷新在跑但源数据不推进」显式暴露出来。
+            # 硬约束：只打日志，绝不抛异常 / 绝不影响撮合主流程；同 symbol 同天只打一次。
+            if daily_stale_marks.get(symbol) != bar.date:
+                note = _daily_stale_note(
+                    getattr(daily_dataset, "end", None), bar.date, symbol,
+                    store=getattr(application.state, "quan_store", None),
+                )
+                if note:
+                    daily_stale_marks[symbol] = bar.date
+                    print(f"[daily-stale] {account.id[:8]}: {note}")
             if daily_dataset is None or index_dataset is None:
                 bundle = application.state.market_service.fetch_history_bundle(
                     raw_symbol, include_intraday=False,
