@@ -281,7 +281,8 @@ def test_repo_daily_legacy_report_empty(api):
 def test_defaults_expose_repo_config(api):
     _application, client = api
     config = client.get("/api/strategy/defaults").json()["config"]
-    assert config["idle_cash_repo_enabled"] is False
+    # v4.0.1 起新建默认与 E75 回测口径对齐，逆回购闲置现金增益默认开启。
+    assert config["idle_cash_repo_enabled"] is True
     assert config["repo_yield_min"] == pytest.approx(0.010)
     assert config["repo_yield_max"] == pytest.approx(0.015)
 

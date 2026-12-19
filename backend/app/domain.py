@@ -1076,3 +1076,52 @@ STRATEGY_RULES = [
     "日线无intraday时仅用上一收盘及更早信号，次日开盘执行并明确降级。",
     "行情接入：quan_quant历史日线（前复权）+腾讯实时快照/5分钟K线；模拟撮合只读行情，不连接券商。",
 ]
+
+
+# 模拟盘新建账户 / 回测页回落默认策略参数（v4.0.1）。
+# 来源：E75 基线回测作业 76d48313 的 config + 实跑 patch（withdraw_mode=none、
+# price_take_profit/account_take_profit=0.1、deep_loss_threshold=-0.08、
+# right_drawdown_max_adds=2），归一到 StrategyConfig 全字段后，仅保留与
+# StrategyConfig 默认值不同的字段（未列字段仍取各自默认，便于后续新增字段自动兼容）。
+# 目的：让模拟盘与回测用同一套经过回测验证的策略口径，避免两边默认值漂移导致
+# 回测结论无法映射到模拟盘。费率字段不在此列（由全局 fee_config 单独管理）。
+# 只影响「新建默认」（/api/strategy/defaults）；已有账户按架构原则 3 定格，不回填。
+PAPER_DEFAULT_CONFIG_PATCH: dict = {
+    "installment_scale_mode": "equity",
+    "enable_t": False,
+    "slippage_model": "impact",
+    "impact_coefficient": 0.01,
+    "right_drawdown_max_adds": 2,
+    "price_take_profit": 0.1,
+    "account_take_profit": 0.1,
+    "trailing_take_profit_enabled": True,
+    "trailing_drawdown_pct": 0.05,
+    "trailing_atr_adaptive": False,
+    "trailing_atr_cap": 0.08,
+    "t_min_amplitude": 0.02,
+    "t_min_turnover": 0.02,
+    "t_max_turnover": 0.2,
+    "t_min_expected_net_spread": 0.015,
+    "t_target_net_spread": 0.02,
+    "t_exit_cutoff": "14:45",
+    "deep_loss_threshold": -0.08,
+    "max_holding_days": 22,
+    "max_holding_mode": "tp_override",
+    "holding_tp_override": 0.03,
+    "force_exit_holding_days": 30,
+    "t_min_base_entries": 1,
+    "t_deep_drop_pct": 0.06,
+    "t_daily_count": 3,
+    "etf_position_pct": 0.5,
+    "etf_entry_max_deviation": 0.06,
+    "etf_entry_require_exit_ma": False,
+    "etf_reentry_cooldown_days": 1,
+    "etf_beta_coexist": True,
+    "withdraw_ratio": 0.25,
+    "idle_cash_repo_enabled": True,
+    "reverse_t_target_net_spread": 0.02,
+    "reverse_t_stop_loss_pct": -0.02,
+    "reverse_t_exit_cutoff": "14:45",
+    "reverse_t_rally_pct": 0.06,
+    "reverse_t_daily_loss_cap": -0.03,
+}
