@@ -890,6 +890,15 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
                 config.installment_scale_mode == "equity",
                 _fmt_pct(config.installment_scale_floor), _SWITCH_GROUP_ADD,
             ),
+            _switch(
+                "max_stock_position_amount", "最大个股持仓",
+                config.installment_scale_mode == "equity"
+                and config.max_stock_position_amount is not None,
+                _fmt_wan(config.max_stock_position_amount)
+                if config.max_stock_position_amount else "不限",
+                _SWITCH_GROUP_ADD,
+                "仅 equity 口径生效；达上限后不再加仓（先到先停）",
+            ),
         ],
         _SWITCH_GROUP_EXIT: [
             _switch(

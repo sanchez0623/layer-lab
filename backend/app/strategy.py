@@ -331,7 +331,9 @@ class LayeredTStrategy(Strategy):
         snapshot = self.round_installment_snapshot
         return snapshot.get(name, default) if isinstance(snapshot, dict) else default
 
-    def _installment_amount(self, account: BrokerAccount, index: int) -> float:
+    def _installment_amount(
+        self, account: BrokerAccount, index: int, *, apply_position_cap: bool = True,
+    ) -> float:
         """取第 ``index`` 笔的实际下注金额（应用 16 笔规模口径）。
 
         - ``fixed``（默认）：直接取配置的绝对金额，行为与历史完全一致。
@@ -349,6 +351,19 @@ class LayeredTStrategy(Strategy):
 
         v3.19：轮次进行中优先读 ``round_installment_snapshot``（首仓时定格），
         中途切换加仓模式不影响在途轮次（架构原则 3）；老账户无快照则回落 config。
+
+        v4.1.0 单只个股累计持仓金额上限（``max_stock_position_amount``，元）：
+        - 只对 ``equity`` 口径生效（fixed 模式零行为变化）；``None``/0 = 不限。
+        - 封顶口径：``min(等比缩放金额, 上限 − account.permanent_cost)``。
+          成本口径是 ``permanent_cost``（含买入费用），不是当前市值；
+          做T/逆T/ETF 腿（t_cost/beta_cost）**不计入**上限，做T 独立账本。
+        - 达上限先到先停：剩余额度为 0 时返回 0，调用方据此不再发新的永久仓买单。
+        - ``apply_position_cap=False``（做T ``_t_order_amount``）跳过封顶——做T
+          不占累计投入额度，也不因底仓已满额而缩量。
+        - 轮次内上限值定格：首仓时写入 ``round_installment_snapshot``，中途改 config
+          不影响在途轮次。
+        - 允许最后一手按板块最小申报略微透支上限（``board_buy_quantity`` 保证
+          ≥ 最小申报，最多透支 1 手），不因「剩余额度买不起最小申报」而跳过该笔。
         """
         amounts = self._round_config("installment_amounts", self.config.installment_amounts)
         index = max(0, min(int(index), len(amounts) - 1))
@@ -364,7 +379,12 @@ class LayeredTStrategy(Strategy):
             return base
         scale = base_equity / initial
         scale_floor = self._round_config("installment_scale_floor", self.config.installment_scale_floor)
-        return base * max(scale, float(scale_floor))
+        scaled = base * max(scale, float(scale_floor))
+        # 单只个股累计投入上限（v4.1.0，仅 equity）：先到先停，剩余额度不足即封顶。
+        cap = self._round_config("max_stock_position_amount", self.config.max_stock_position_amount)
+        if apply_position_cap and cap is not None:
+            scaled = min(scaled, max(0.0, float(cap) - float(account.permanent_cost)))
+        return max(0.0, scaled)
 
     def state_dict(self) -> dict:
         dump: dict = {"state_version": STATE_VERSION}
@@ -492,6 +512,7 @@ class LayeredTStrategy(Strategy):
                     "installment_amounts": [float(x) for x in self.config.installment_amounts],
                     "installment_scale_mode": self.config.installment_scale_mode,
                     "installment_scale_floor": float(self.config.installment_scale_floor),
+                    "max_stock_position_amount": self.config.max_stock_position_amount,
                     "add_tier_strict": bool(self.config.add_tier_strict),
                 }
         if fill.purpose == "T":
@@ -877,6 +898,9 @@ class LayeredTStrategy(Strategy):
             if not self.daily_entry_gate_open(index_history):
                 return []
             amount = self._installment_amount(account, 0)
+            # v4.1.0：累计投入达上限（剩余额度 0）→ 不再发首仓，避免 quantity=0 废单。
+            if amount <= 0:
+                return []
             # 首仓也要让位：现金不足时先整体卖补位 ETF，回款优先到账再建个股。
             funding = self._beta_funding_requests(account, amount)
             return [*funding, self._buy_request(bar, amount, "换票日首笔")]
@@ -893,6 +917,9 @@ class LayeredTStrategy(Strategy):
         signal = self._add_signal(history, account)
         if signal and not self._add_cap_blocked(account):
             amount = self._installment_amount(account, account.sequence_index)
+            # v4.1.0：累计投入达上限 → 先到先停，不再发加仓单（也不触发 ETF 让位）。
+            if amount <= 0:
+                return []
             # 个股优先：现金不足时先整体卖补位 ETF 套钱（排在 BUY 前，回款先到账）。
             funding = self._beta_funding_requests(account, amount)
             return [*funding, self._buy_request(bar, amount, signal)]
@@ -1221,6 +1248,9 @@ class LayeredTStrategy(Strategy):
         if not self._index_gate_open(index_history, bar):
             return []
         amount = self._installment_amount(account, 0)
+        # v4.1.0：累计投入达上限（剩余额度 0）→ 不发首仓，避免 quantity=0 废单。
+        if amount <= 0:
+            return []
         # 首仓也要让位（与 on_daily 首仓同一口径）：现金不足时先整体卖补位 ETF，
         # 回款优先到账再建个股；个股买单随之降级为 NEXT_OPEN，理由同 _tail_add_requests。
         funding = self._beta_funding_requests(account, amount)
@@ -1348,6 +1378,9 @@ class LayeredTStrategy(Strategy):
         # installment_amounts[seq]，equity 模式下尾盘加仓会系统性偏小（漏乘
         # 权益缩放系数），与其它三条路径口径分裂——违反架构原则 1。
         amount = self._installment_amount(account, account.sequence_index)
+        # v4.1.0：累计投入达上限 → 先到先停，不再发加仓单（也不触发 ETF 让位）。
+        if amount <= 0:
+            return []
         # 个股优先：现金不足时先整体卖补位 ETF 腾现金——与 on_daily 日线加仓同一口径
         # （架构原则 1，单一真相源）。此前这条让位逻辑只接在日线加仓上，而 5 分钟
         # 数据回测里所有加仓都走 14:30 尾盘路径（日线分支被 add_submitted_date 挡住），
@@ -1374,7 +1407,8 @@ class LayeredTStrategy(Strategy):
         （最后一笔金额），保证满仓阶段做T体量与最大加仓档一致。
         """
         index = min(account.sequence_index, len(self.config.installment_amounts) - 1)
-        return self._installment_amount(account, index)
+        # 做T 独立账本：不占「最大个股持仓金额」额度，也不因底仓已满额而缩量。
+        return self._installment_amount(account, index, apply_position_cap=False)
 
     def _t_roundtrip_cost(self) -> float:
         """一次完整做T往返的成本率估算（占投入金额的比例，小数）。
