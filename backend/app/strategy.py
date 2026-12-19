@@ -353,7 +353,8 @@ class LayeredTStrategy(Strategy):
         中途切换加仓模式不影响在途轮次（架构原则 3）；老账户无快照则回落 config。
 
         v4.1.0 单只个股累计持仓金额上限（``max_stock_position_amount``，元）：
-        - 只对 ``equity`` 口径生效（fixed 模式零行为变化）；``None``/0 = 不限。
+        - 只对 ``equity`` 口径生效（fixed 模式零行为变化）；``0`` = 不限
+          （老配置/显式 null 在 ``__post_init__`` 映射为 0.0，0 不再归一为 None）。
         - 封顶口径：``min(等比缩放金额, 上限 − account.permanent_cost)``。
           成本口径是 ``permanent_cost``（含买入费用），不是当前市值；
           做T/逆T/ETF 腿（t_cost/beta_cost）**不计入**上限，做T 独立账本。
@@ -381,8 +382,9 @@ class LayeredTStrategy(Strategy):
         scale_floor = self._round_config("installment_scale_floor", self.config.installment_scale_floor)
         scaled = base * max(scale, float(scale_floor))
         # 单只个股累计投入上限（v4.1.0，仅 equity）：先到先停，剩余额度不足即封顶。
+        # 0/None 一律视为不限、不封顶（字段非空 float，默认 0.0）。
         cap = self._round_config("max_stock_position_amount", self.config.max_stock_position_amount)
-        if apply_position_cap and cap is not None:
+        if apply_position_cap and cap is not None and float(cap) > 0:
             scaled = min(scaled, max(0.0, float(cap) - float(account.permanent_cost)))
         return max(0.0, scaled)
 
@@ -512,7 +514,9 @@ class LayeredTStrategy(Strategy):
                     "installment_amounts": [float(x) for x in self.config.installment_amounts],
                     "installment_scale_mode": self.config.installment_scale_mode,
                     "installment_scale_floor": float(self.config.installment_scale_floor),
-                    "max_stock_position_amount": self.config.max_stock_position_amount,
+                    "max_stock_position_amount": float(
+                        self.config.max_stock_position_amount or 0.0
+                    ),
                     "add_tier_strict": bool(self.config.add_tier_strict),
                 }
         if fill.purpose == "T":

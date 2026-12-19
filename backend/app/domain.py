@@ -175,10 +175,11 @@ class StrategyConfig:
     #   （默认 0.5 = 权益跌到初始本金一半以下也至少按半仓规模下注，防止尘粒单）。
     installment_scale_mode: str = "fixed"
     installment_scale_floor: float = 0.5
-    # 单只个股累计永久投入上限（元；None/0 = 不限，v4.1.0）：仅 equity 口径生效。
+    # 单只个股累计永久投入上限（元；0 = 不限，v4.1.0）：仅 equity 口径生效。
+    # 非空 float、默认 0.0；老配置/显式 null 在 __post_init__ 映射为 0.0。
     # 达上限后先到先停、不再加仓；成本口径 = account.permanent_cost（含买入费用），
     # 做T/逆T/ETF 腿不计入；首仓时定格进 round_installment_snapshot。
-    max_stock_position_amount: float | None = None
+    max_stock_position_amount: float = 0.0
     enable_t: bool = True
     # 已废弃：做T金额现跟随当前加仓档 installment_amounts[sequence_index]
     # （满仓后取最大档），不再使用本字段。保留字段仅为兼容老账户已快照的 config，
@@ -490,13 +491,13 @@ class StrategyConfig:
         if not 0 < float(self.installment_scale_floor) <= 1:
             raise ValueError("installment_scale_floor 必须在 (0,1] 内（放大倍数下限）")
         self.installment_scale_floor = float(self.installment_scale_floor)
-        # 单只个股累计投入上限（v4.1.0）：None/0 = 不限；负数在源头拦下（400）。
-        if self.max_stock_position_amount is not None:
-            self.max_stock_position_amount = float(self.max_stock_position_amount)
-            if self.max_stock_position_amount < 0:
-                raise ValueError("max_stock_position_amount 必须 >= 0（元，0 = 不限）")
-            if self.max_stock_position_amount == 0:
-                self.max_stock_position_amount = None
+        # 单只个股累计投入上限（v4.1.0）：0 = 不限；None（老配置/显式 null）映射为 0.0；
+        # 负数在源头拦下（400）。字段非空，存储/接口/UI 统一以 0 表示不限。
+        if self.max_stock_position_amount is None:
+            self.max_stock_position_amount = 0.0
+        self.max_stock_position_amount = float(self.max_stock_position_amount)
+        if self.max_stock_position_amount < 0:
+            raise ValueError("max_stock_position_amount 必须 >= 0（元，0 = 不限）")
         if not 0 < self.volume_participation <= 1:
             raise ValueError("volume_participation 必须在(0,1]内")
         # 方案A 两段式止盈：trailing 回撤幅度须在 (0,1] 内（浮盈回撤比例，不含 0）。
