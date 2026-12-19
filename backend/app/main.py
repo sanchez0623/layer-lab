@@ -526,6 +526,10 @@ class AccountConfigRequest(BaseModel):
     # 配套 scale_floor（默认 0.5）为放大倍数下限，防止权益大幅回撤时压出尘粒单。
     installment_scale_mode: str | None = Field(default=None, pattern=r"^(fixed|equity)$")
     installment_scale_floor: float | None = Field(default=None, gt=0, le=1)
+    # 单只个股累计永久投入上限（元；null/0 = 不限，v4.1.0）：仅 equity 口径生效。
+    # 达上限后先到先停、不再加仓；成本口径 account.permanent_cost（含买入费用），
+    # 做T/逆T/ETF 腿不计入。ge=0：负数在 Pydantic 层拒绝（422，同其它资金字段）。
+    max_stock_position_amount: float | None = Field(default=None, ge=0)
     # 深跌幅当日做T：日内跌幅（相对前收）≥ 该值绕过底仓笔数门槛；传 0 = 关闭
     # （__post_init__ 归一化为 None），开启时必须 >= 0.10（20cm 板极端恐慌线）。
     t_deep_drop_pct: float | None = Field(default=None, ge=0, le=1)
@@ -1095,7 +1099,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.0.10",
+        version="4.1.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2257,6 +2261,7 @@ def create_app() -> FastAPI:
             "installment_amounts": config.installment_amounts,
             "installment_scale_mode": config.installment_scale_mode,
             "installment_scale_floor": config.installment_scale_floor,
+            "max_stock_position_amount": config.max_stock_position_amount,
             "initial_cash": 4_000_000.0,
             "rules": STRATEGY_RULES,
         }

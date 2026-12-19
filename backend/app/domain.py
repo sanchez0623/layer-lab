@@ -175,6 +175,10 @@ class StrategyConfig:
     #   （默认 0.5 = 权益跌到初始本金一半以下也至少按半仓规模下注，防止尘粒单）。
     installment_scale_mode: str = "fixed"
     installment_scale_floor: float = 0.5
+    # 单只个股累计永久投入上限（元；None/0 = 不限，v4.1.0）：仅 equity 口径生效。
+    # 达上限后先到先停、不再加仓；成本口径 = account.permanent_cost（含买入费用），
+    # 做T/逆T/ETF 腿不计入；首仓时定格进 round_installment_snapshot。
+    max_stock_position_amount: float | None = None
     enable_t: bool = True
     # 已废弃：做T金额现跟随当前加仓档 installment_amounts[sequence_index]
     # （满仓后取最大档），不再使用本字段。保留字段仅为兼容老账户已快照的 config，
@@ -486,6 +490,13 @@ class StrategyConfig:
         if not 0 < float(self.installment_scale_floor) <= 1:
             raise ValueError("installment_scale_floor 必须在 (0,1] 内（放大倍数下限）")
         self.installment_scale_floor = float(self.installment_scale_floor)
+        # 单只个股累计投入上限（v4.1.0）：None/0 = 不限；负数在源头拦下（400）。
+        if self.max_stock_position_amount is not None:
+            self.max_stock_position_amount = float(self.max_stock_position_amount)
+            if self.max_stock_position_amount < 0:
+                raise ValueError("max_stock_position_amount 必须 >= 0（元，0 = 不限）")
+            if self.max_stock_position_amount == 0:
+                self.max_stock_position_amount = None
         if not 0 < self.volume_participation <= 1:
             raise ValueError("volume_participation 必须在(0,1]内")
         # 方案A 两段式止盈：trailing 回撤幅度须在 (0,1] 内（浮盈回撤比例，不含 0）。
@@ -1061,7 +1072,7 @@ class Dataset:
 
 
 STRATEGY_RULES = [
-    "初始资金400万元；16笔资金基准依次为10万×4、20万×4、30万×4、40万×4（fixed 口径为绝对金额；equity 口径按当前权益/初始本金缩放，下限 0.5）。",
+    "初始资金400万元；16笔资金基准依次为10万×4、20万×4、30万×4、40万×4（fixed 口径为绝对金额；equity 口径按当前权益/初始本金缩放，下限 0.5）。equity 口径可另设『最大个股持仓金额』封顶单只个股累计投入（0 = 不限）。",
     "永久仓只进不出，直至双轨整体止盈或事件熔断；T仓独立且不占加仓序列。",
     "做T底仓笔数门槛可配置（默认 1 笔 = 首笔建仓后即可做T；深跌幅当日可绕过）；每日最多 t_daily_count 次（默认 1 = 旧行为，可配置放大到每天多次），Armed暂停，14:50后用旧仓轧平。",
     "浮盈右侧加仓：近期小高点回撤≥5%、不破前三天低点；单轮最多 right_drawdown_max_adds（默认 3）次、两次回撤加仓至少隔 right_drawdown_gap_days（默认 2 = 相邻交易日不能连加）个交易日。",
