@@ -304,7 +304,12 @@ def _daily_bars(symbol: str, closes: list[float]) -> list[Bar]:
 
 
 def test_live_tick_writes_live_snapshot_only_at_day_close(application, client, monkeypatch):
-    account = _create_account(client, name="live日终", auto_strategy=False)
+    # 显式关闭逆回购：本测试只验证日终快照写入时点，不希望 idle_cash_repo 计提利息
+    # 污染 equity 数值（v4.0.1 起新建账户默认开启 repo，与 E75 回测口径一致）。
+    account = _create_account(
+        client, name="live日终", auto_strategy=False,
+        config={"idle_cash_repo_enabled": False},
+    )
     account_id = account["id"]
     market = application.state.market_service
 
