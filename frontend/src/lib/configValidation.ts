@@ -81,6 +81,7 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   right_drawdown_gap_days: '回撤加仓最小间隔',
   a3_require_new_low: 'A3 档3 要求破新低',
   installment_pattern: '16 笔加仓模式',
+  max_stock_position_amount: '最大个股持仓金额',
 };
 
 /** 把「字段 + 文案」拼成一句可读提示：`深跌幅当日做T：须为大于 0 且不超过 100% 的小数…`。 */
@@ -387,6 +388,11 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
   const scaleFloor = config.installment_scale_floor;
   if (scaleMode === 'equity' && !(isNum(scaleFloor) && scaleFloor > 0 && scaleFloor <= 1)) {
     issue('installment_scale_floor', '须为 0~100%（不含 0）的倍数（放大倍数下限）');
+  }
+  // 最大个股持仓金额（元；null/0 = 不限）：非有限数或负数视为非法（与后端 __post_init__ 同口径）。
+  const maxStockPos = config.max_stock_position_amount;
+  if (maxStockPos !== undefined && maxStockPos !== null && !(isNum(maxStockPos) && maxStockPos >= 0)) {
+    issue('max_stock_position_amount', '须为 ≥ 0 的金额（元，0 = 不限）');
   }
 
   // ---- 方案A 两段式止盈（达标转 Trailing）------------------------------------
