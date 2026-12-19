@@ -213,6 +213,7 @@ const fallbackConfig: StrategyConfig = {
   // 必须登记在 fallbackConfig 里，否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值。
   installment_scale_mode: 'fixed',
   installment_scale_floor: 0.5,
+  max_stock_position_amount: null,
   // 闲置资金逆回购（每日盘后结算）：空仓/未占用现金每日模拟国债逆回购收益。
   // 默认关闭（与后端 domain.py 一致）；必须登记在 fallbackConfig 里，
   // 否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值。
@@ -2262,6 +2263,12 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <Field label="缩放下限（倍）" hint="对所有加仓模式继承生效。equity 模式下的放大倍数下限：权益跌到初始本金一半以下也至少按半仓规模下注，防止尘粒单（0~1 小数）" error={configIssues.installment_scale_floor}>
                       <NumberInput unit="×" min={0.1} max={1} step={0.1} value={config.installment_scale_floor ?? 0.5} onChange={(value) => updateConfig('installment_scale_floor', Number(value))} />
                     </Field>
+                    {/* equity 口径：单只个股累计永久投入封顶（先到先停），仅 equity 模式生效 */}
+                    {config.installment_scale_mode === 'equity' && (
+                      <Field label="最大个股持仓金额" hint="equity 口径下单只个股累计永久投入封顶（单位万元，留空/0 = 不限）。达上限后不再加仓（先到先停）；做T 仓与 ETF 腿不计入" error={configIssues.max_stock_position_amount}>
+                        <NumberInput unit="万" min={0} step={10} allowEmpty placeholder="不限" value={config.max_stock_position_amount == null || config.max_stock_position_amount === 0 ? '' : config.max_stock_position_amount / 10000} onChange={(value) => updateConfig('max_stock_position_amount', value === '' ? null : Number(value) * 10000)} />
+                      </Field>
+                    )}
                   </FormGrid>
                   {/* 浮盈右侧回撤加仓节流（仅回撤信号，A3 浮亏加仓不受限） */}
                   <FormGrid className="mt-2">

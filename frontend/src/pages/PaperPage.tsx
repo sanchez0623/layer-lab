@@ -665,18 +665,23 @@ export default function PaperPage() {
       setSavingTier(false);
     }
   };
-  // 16 笔金额口径 + 缩放下限（与回测页同口径：fixed=绝对金额 / equity=按权益等比缩放）。
+  // 16 笔金额口径 + 缩放下限 + 最大个股持仓金额（与回测页同口径：fixed=绝对金额 / equity=按权益等比缩放）。
   const [scaleModeInput, setScaleModeInput] = useState('');
   const [scaleFloorInput, setScaleFloorInput] = useState('');
+  const [maxPosInput, setMaxPosInput] = useState('');
   const [savingScale, setSavingScale] = useState(false);
   const scaleMode = account?.config?.installment_scale_mode ?? 'fixed';
   const scaleFloor = account?.config?.installment_scale_floor ?? 0.5;
+  // 最大个股持仓金额（元；null/0 = 不限），UI 以「万」为单位编辑。
+  const maxPosAmount = account?.config?.max_stock_position_amount ?? null;
   const saveScale = async () => {
     if (!account) return;
     setSavingScale(true); setError('');
     try {
-      const patch: Record<string, unknown> = {};
-      if (scaleModeInput && scaleModeInput !== scaleMode) patch.installment_scale_mode = scaleModeInput;
+      const patch: Partial<Pick<StrategyConfig, 'installment_scale_mode' | 'installment_scale_floor' | 'max_stock_position_amount'>> = {};
+      if (scaleModeInput && scaleModeInput !== scaleMode) {
+        patch.installment_scale_mode = scaleModeInput as StrategyConfig['installment_scale_mode'];
+      }
       if (scaleFloorInput !== '') {
         const floor = Number(scaleFloorInput);
         if (!Number.isFinite(floor) || floor <= 0 || floor > 1) {
@@ -685,13 +690,27 @@ export default function PaperPage() {
         }
         if (Math.abs(floor - scaleFloor) > 1e-9) patch.installment_scale_floor = floor;
       }
+      // 最大个股持仓金额：0 = 不限（显式发 0）；留空不回写，保持后端语义。
+      if (maxPosInput !== '') {
+        const wan = Number(maxPosInput);
+        if (!Number.isFinite(wan) || wan < 0) {
+          setError('最大个股持仓金额需为 ≥ 0 的金额（万元，0 = 不限）。');
+          return;
+        }
+        const amount = wan * 10000;
+        if (wan === 0) {
+          if (maxPosAmount !== 0) patch.max_stock_position_amount = 0;
+        } else if (maxPosAmount == null || Math.abs(amount - maxPosAmount) > 1e-9) {
+          patch.max_stock_position_amount = amount;
+        }
+      }
       if (Object.keys(patch).length === 0) {
         setError('没有需要保存的改动。');
         return;
       }
       const next = await api.updateAccountConfig(account.id, patch);
       setAccount(next);
-      setScaleModeInput(''); setScaleFloorInput('');
+      setScaleModeInput(''); setScaleFloorInput(''); setMaxPosInput('');
       toast.success('16 笔金额口径已更新，下一笔加仓起生效。');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '16 笔金额口径更新失败。');
@@ -1949,6 +1968,11 @@ export default function PaperPage() {
                 <Field label="缩放下限（倍）" hint="equity 模式下的放大倍数下限：权益回撤时最少按该倍数下注（默认 0.5）；fixed 模式下不生效但可预填" className="w-40">
                   <NumberInput step={0.1} min={0.05} max={1} allowEmpty placeholder={number(scaleFloor, 2)} value={scaleFloorInput} onChange={setScaleFloorInput} disabled={savingScale} />
                 </Field>
+                {(scaleModeInput || scaleMode) === 'equity' && (
+                  <Field label="最大个股持仓金额" hint={`equity 口径下单只个股累计永久投入封顶（单位万元，留空/0 = 不限）。达上限后不再加仓（先到先停）；当前 ${maxPosAmount != null && maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}`} className="w-40">
+                    <NumberInput unit="万" min={0} step={10} allowEmpty placeholder={maxPosAmount != null && maxPosAmount > 0 ? number(maxPosAmount / 10000, 2) : '不限'} value={maxPosInput} onChange={setMaxPosInput} disabled={savingScale} />
+                  </Field>
+                )}
                 <Button size="sm" className="h-8" onClick={() => void saveScale()} disabled={savingScale}>{savingScale ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingScale ? '正在保存' : '保存金额口径'}</Button>
               </div>
               <div className="mt-2 border-t pt-2">

@@ -180,6 +180,8 @@ export interface StrategyConfig {
   installment_scale_mode?: 'fixed' | 'equity';
   /** equity 口径下的放大倍数下限（小数，0.5 = 权益跌到初始本金一半以下也至少按半仓规模下注） */
   installment_scale_floor?: number;
+  /** equity 口径下单只个股累计永久投入上限（元；null/0 = 不限），仅 equity 模式生效 */
+  max_stock_position_amount?: number | null;
   /** 闲置资金逆回购（每日盘后结算）：空仓/未占用现金每日模拟国债逆回购收益 */
   idle_cash_repo_enabled?: boolean;
   /** 逆回购年化收益率下限（小数，0.010 = 1.00%）；校验 0 <= min <= max <= 0.1 */
