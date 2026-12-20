@@ -115,6 +115,11 @@ rm -rf /root/ll-src-tmp
 ```
 
 - `git archive` 只导出**部署所需**的路径，`tar -x -C /root/layer-lab` 是覆盖到既有工作目录（不删库、不删卷）。
+- ⚠️ **`tar -x` 是覆盖语义**：`git archive | tar -x` 只覆盖同名文件，
+  **不删除** ECS 上 `main` 里已经没有的旧文件。
+  若本次 `main` 有**删除或重命名**，`/root/layer-lab/backend/app` 等目录里的陈旧文件会残留，并被
+  `Dockerfile` 的 `COPY backend/app ./backend/app`、`COPY backend/scripts ./backend/scripts`（整目录复制）
+  一并打进镜像——已删除的模块会「复活」进线上。（v4.1.0 纯新增未触发，2026-12-20 t3 验证发现，记为 R2。）
 - 想省事可用 here-string 整段下发：`$cmd = @'...'@` 后 `ecs_run.py run $cmd`（见下文「远程命令引号转义」）。
   但**认证被重置时 `ecs_run.py run` 同样会断**，此时只能靠云助手控制台 / VNC 登录 ECS 手动粘贴执行。
 
@@ -132,6 +137,10 @@ rm -rf /root/ll-src-tmp
 - **禁止**把任何密钥 / token / 密码写进仓库或 `docs/`：兜底路径全程不需要本机凭据，不要为了「方便」往里塞。
 - ECS 侧操作**只碰 `/root/layer-lab` 与临时目录**（`/root/ll-src-tmp`），不要动 `/data`、命名卷 `layerlab-data`、
   `/root/.ssh`、其他项目目录。
+- **含删除/重命名的版本，解包前必须先清理**：先备份 `cp -a /root/layer-lab /root/layer-lab.bak-<日期>`，
+  再**只清 `main` 已删除/重命名的那部分路径**，然后才 `tar -x`（例：`rm -rf /root/layer-lab/backend/app` 再解包）。
+  **禁止整目录清空** `/root/layer-lab` 或 `/root/layer-lab/backend`——`.env`、`backend/data/` 下的库/缓存/上传等
+  **未入库**内容会一起被删掉，且无法从 GitHub 恢复。
 - 收尾清理：**删临时克隆** `rm -rf /root/ll-src-tmp`；若本次为排障临时加过公钥，
   必须 `sed -i /<key注释>/d /root/.ssh/authorized_keys` 删除，并 `wc -l /root/.ssh/authorized_keys` 核对**恢复到原行数**。
 
