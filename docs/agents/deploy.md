@@ -48,6 +48,9 @@
 > 22 分钟都没传完）——它是云助手 base64 分块 + 每块一次 run 调用，大包等于
 > 几小时起步。**部署 tar 包一律走下节「临时公钥 + scp 直传」**；
 > `ecs_run.py upload` 只适合零散小文件（单脚本 / 单配置 / 数据文件 ≤50MB）。
+>
+> **⚠️ 若 scp / ssh 通道被重置（连临时公钥也进不去），走再下一节「兜底路径：ECS 侧拉取 main 源码」**
+> ——让 ECS 自己从 GitHub 拉 `main` 源码，完全绕开本机 → 服务器的上传通道。
 
 1. 本地验证通过后打包：`python deploy/pack_deploy.py`（产出 `layer-lab-deploy.tar.gz`）
 2. 上传：
@@ -85,6 +88,71 @@
 - 改后端/前端代码走上面全量重打包；只改配置/脚本可直接 `python deploy/ecs_run.py upload <本地> <远端>` 覆盖单个文件再重启容器。
 - 部署后自检：`docker compose -f deploy/compose.server.yaml ps` + `docker logs layer-lab --tail 50`；访问 `https://47.119.50.139:3444`。
 - 完整手册（端口/证书/Basic 认证/排错）：`deploy/README.md`。
+
+### 兜底路径：ECS 侧拉取 main 源码（2026-12-20 沉淀）
+
+> 适用：**本机 → ECS 的上传通道整体不可用**（ssh 认证被重置、scp 传不动、`ecs_run.py upload` 反复断）。
+> 思路：仓库是 public，ECS 自己能直连 GitHub，于是**跳过上传**，让服务器侧拉 `main` 源码覆盖 `/root/layer-lab` 再跑部署脚本。
+> 2026-12-20 v4.1.0 上线即用此路径（实测记录见 `reports/v4.1.0-release-notes.md` §5.1）。
+
+**触发症状**（出现其一即不要再硬刚 scp）：
+
+- `ssh -i <key> root@47.119.50.139` 在**认证阶段**被重置：
+  客户端 `Permission denied (publickey)`，服务端日志 `Connection reset by authenticating user root [preauth]`
+  ——公钥是刚写进去的也一样，属通道侧问题，不是公钥本身错。
+- `python deploy/ecs_run.py upload` 分块 base64 上传 1.5MB 的包也多次连接重置（连小包都过不去）。
+
+**命令序列**（ECS 上执行，可直接复制）：
+
+```bash
+# ECS 上执行（仓库为 public，可直连 GitHub）
+rm -rf /root/ll-src-tmp
+git clone --depth 1 https://github.com/sanchez0623/layer-lab.git /root/ll-src-tmp
+cd /root/ll-src-tmp && git rev-parse HEAD     # 必须 == origin/main 的最新 commit，否则停止
+git archive HEAD backend frontend deploy Dockerfile .dockerignore | tar -x -C /root/layer-lab
+cd /root/layer-lab && bash deploy/deploy_aliyun.sh   # 期望 exit 0
+rm -rf /root/ll-src-tmp
+```
+
+- `git archive` 只导出**部署所需**的路径，`tar -x -C /root/layer-lab` 是覆盖到既有工作目录（不删库、不删卷）。
+- 想省事可用 here-string 整段下发：`$cmd = @'...'@` 后 `ecs_run.py run $cmd`（见下文「远程命令引号转义」）。
+  但**认证被重置时 `ecs_run.py run` 同样会断**，此时只能靠云助手控制台 / VNC 登录 ECS 手动粘贴执行。
+
+**强制校验点（不可跳过）**：
+
+- **clone 出来的 `HEAD` 必须等于 `main`**：部署前先在本地 `git rev-parse origin/main` 记下 commit，
+  再和 ECS 上的 `git rev-parse HEAD` 逐字符比对，**不一致就停止**，别部署。
+  这是「线上 = `main`」铁律的落地校验——兜底路径绕过了本机打包，`main` 的正确性只能靠这一步守住。
+- `git archive` 后确认 `/root/layer-lab/backend/app/__init__.py` 里的 `__version__` 是预期版本，再跑部署脚本。
+
+**安全约束**：
+
+- **仓库是 public 才能直连 GitHub**：此路径依赖 ECS 免凭据访问公开仓库。若仓库改为 private，
+  本路径失效，必须回到「临时公钥 + scp」并在 ECS 上配部署凭据（凭据只落 ECS，**禁止**入仓）。
+- **禁止**把任何密钥 / token / 密码写进仓库或 `docs/`：兜底路径全程不需要本机凭据，不要为了「方便」往里塞。
+- ECS 侧操作**只碰 `/root/layer-lab` 与临时目录**（`/root/ll-src-tmp`），不要动 `/data`、命名卷 `layerlab-data`、
+  `/root/.ssh`、其他项目目录。
+- 收尾清理：**删临时克隆** `rm -rf /root/ll-src-tmp`；若本次为排障临时加过公钥，
+  必须 `sed -i /<key注释>/d /root/.ssh/authorized_keys` 删除，并 `wc -l /root/.ssh/authorized_keys` 核对**恢复到原行数**。
+
+**部署后核对**：
+
+```bash
+docker exec layer-lab grep __version__ /app/backend/app/__init__.py   # 容器内代码根是 /app/backend，不是 /app/app
+docker ps --filter name=layer-lab --format '{{.Names}} {{.Status}}'   # layer-lab Up (healthy) / layer-lab-https Up
+curl -k -o /dev/null -w '%{http_code}\n' https://47.119.50.139:3444/          # 期望 200
+curl -k -o /dev/null -w '%{http_code}\n' https://47.119.50.139:3444/api/health # 期望 200
+```
+
+**部署输出里「看似异常但正常」的现象**：
+
+| 输出 | 含义 | 处理 |
+|---|---|---|
+| `[2/7]` 端口 3011 / 3444 已被占用 | 旧容器仍在前台运行，部署脚本随后会重建 | 忽略，继续看后续步骤 |
+| `[7/8]` 健康检查首次返回 `000000` | 容器仍在启动，健康检查太早 | 等十几秒重试；`/api/health` 应回到 200 |
+
+**参考**：`reports/v4.1.0-release-notes.md` §5.1（2026-12-20 本次实测输出摘要：`DEPLOY_EXIT=0`、
+`[7/8]` 首次 `000000` 后 `/api/health` 200；§5.2 为上线后只读冒烟）。
 
 ## 内存相关环境变量（按机器内存决定，不是「越开越好」）
 
