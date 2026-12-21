@@ -822,8 +822,11 @@ def performance_metrics(
 # → 个股腿 = -161772.62，与成交明细里的个股已实现盈亏完全一致。
 
 #: 分腿口径版本。v2：beta 起点取建仓日当日收盘（对齐 start_equity）、建仓日 ETF 成交
-#: 不重复计入现金流。存量报告轮次无此标记 → 读时按 v2 重算，让历史报告也自动修正。
-PNL_SPLIT_VERSION = 2
+#: 不重复计入现金流。v3：轮次盘中闭合（当日净值点尚未追加）时 beta_end 取**全部 beta
+#: 腿市值合计**（与 equity_curve.beta_value 同口径）——修复 cash_parking 多补位 ETF
+#: 同持时只按「活跃腿」估值、把其余腿市值误记成 ETF 亏损的问题。存量报告轮次无此标记
+#: （或为 v2）→ 读时按 v3 重算，让历史报告也自动修正；已写 v3 的轮次幂等跳过。
+PNL_SPLIT_VERSION = 3
 
 
 def _beta_fill_cash_flows(
@@ -2519,11 +2522,19 @@ class FunnelRotationBacktest:
         return self.timeline[position - 1]
 
     def _current_beta_value(self) -> float:
-        """当前 ETF beta 腿市值（按最近一次 ETF 收盘价盯市）。"""
-        position = self._beta_position()
-        if position is None:
-            return 0.0
-        return money(position.beta_qty * position.last_price)
+        """当前**全部** ETF beta 腿市值合计（各腿按最近一次收盘价盯市）。
+
+        口径与写入 ``equity_curve[].beta_value`` 完全一致：遍历 ``account.positions``
+        里所有 ``beta_qty > 0`` 的持仓求和 ``beta_qty * last_price``。cash_parking
+        模式可同时持有多只补位 ETF，若只取「活跃腿」，闭合日其余腿的市值会被当成
+        ETF 亏损、个股腿作为残差被同等放大（报告 1bd2419b 的 R003/R004/R005）。
+        无 beta 持仓返回 0.0。
+        """
+        return money(sum(
+            position.beta_qty * position.last_price
+            for position in self.account.positions.values()
+            if position.beta_qty > 0
+        ))
 
     def _decompose_round(self, item: dict[str, Any], end_date: str | None) -> None:
         """轮次闭合 / 收尾时写入分腿字段（口径见 ``decompose_round_pnl``）。
@@ -2550,8 +2561,9 @@ class FunnelRotationBacktest:
         if end in self._beta_value_by_date:
             beta_end = money(self._beta_value_by_date[end])
         else:
-            # 轮次在当天盘中闭合：当日净值点尚未追加，用当前 beta 持仓市值
-            # （已按 ETF 当日收盘价盯市，与随后写入 equity_curve 的值一致）。
+            # 轮次在当天盘中闭合：当日净值点尚未追加，用当前**全部 beta 腿**市值合计
+            # （各腿按 ETF 当日收盘价盯市，与随后写入 equity_curve 的 beta_value 同口径）。
+            # 只看活跃腿会把多补位 ETF 同持时其余腿的市值误记成 ETF 亏损（v3 修复）。
             beta_end = self._current_beta_value()
         buy, sell = _beta_fill_cash_flows(self._beta_fills, start, end, include_start=False)
         beta_pnl = money(beta_end - beta_start - buy + sell)
