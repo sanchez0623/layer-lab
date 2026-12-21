@@ -38,6 +38,7 @@
 | 部署 / 改配置 / 碰服务器 / HTTPS 证书 | `docs/agents/deploy.md` |
 | commit / push / 开分支 / 版本号 / 解冲突 / git 凭据 / 行尾 CRLF | `docs/agents/git-workflow.md` |
 | 改交易撮合 / 做T / 止盈 / 加仓 / strategy_state / baostock | `docs/agents/domain-trading.md` |
+| 改回测工作台 / 模拟交易页的参数面板（分组、ParamSection、折叠持久化）、账户轨止盈口径、模拟盘订单/成交/提现分页 | `docs/agents/ui-param-sections.md` |
 | 日线不新鲜 / 某标的 parquet 停在 X 日 / 新入池标的没日线 / daily.parquet 增量同步 | `docs/agents/daily-parquet-sync.md` |
 | 新增 / 改动 `StrategyConfig` 配置字段，或把参数在回测 / 模拟盘做成可视化可调 | `docs/agents/config-field-sync.md` |
 | 新增列表接口 / 分页，或对齐架构原则全文 | `docs/agents/conventions.md` |

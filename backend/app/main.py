@@ -489,13 +489,19 @@ class AccountConfigRequest(BaseModel):
     # 后端 __post_init__ 同口径兜底（拼错写法直接 400）。
     t_exit_cutoff_day: str | None = Field(default=None, pattern=r"^T\+[01]$")
     # 超期降阈：持有 ≥N 交易日后止盈降到 override。两项需同时配置才生效
-    # （strategy._effective_take_profit 任一为 None 即维持原止盈）。
+    # （strategy._effective_take_profits 任一为 None 即维持原止盈，价格轨/账户轨各自降阈）。
     max_holding_days: int | None = Field(default=None, ge=1, le=250)
     # 超期未 arm 处理模式：unarmed_clear（持有 ≥N 日未arm即清，默认）/ tp_override（超期降阈止盈）。
     # 与 max_holding_days 配套；拼错写法在源头 400（同 __post_init__ 口径）。
     max_holding_mode: str | None = Field(default=None, pattern=r"^(unarmed_clear|tp_override)$")
     # 降阈后止盈：须为 (0,1] 小数（0 会让 min(base,0)=0 触发「任意微利即清」，无意义，源头拦下）。
     holding_tp_override: float | None = Field(default=None, gt=0, le=1)
+    # 价格轨/账户轨止盈阈值（(0,1] 小数，默认 15%）：两轨各用自身阈值独立判定
+    # （strategy._effective_take_profits）。下界用 ge=0 而非 gt=0：0 是「合法浮点、业务非法」，
+    # 交给单一真相源 StrategyConfig.__post_init__ 拦成 ValueError → 端点 400（与 /config
+    # 既有路径一致）；>1 由 Pydantic le=1 直接 422。两值相等时与旧实现逐字等价。
+    price_take_profit: float | None = Field(default=None, ge=0, le=1)
+    account_take_profit: float | None = Field(default=None, ge=0, le=1)
     # 硬性最大持仓天数：持有 ≥N 个交易日后无条件强平；0 = 不限/关闭。
     force_exit_holding_days: int | None = Field(default=None, ge=0, le=250)
     # 硬止损（开关：0 = 关闭，负值 = 启用）。持仓价格收益 ≤ 止损线即立即清仓，
@@ -1396,10 +1402,24 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=410, detail="数据集CSV文件已丢失")
         return read_csv_bars(dataset.file_path, dataset.timeframe, dataset.symbol)
 
+    def _paper_state_response(account: BrokerAccount) -> dict:
+        """模拟账户主状态响应（出站瘦身）：抽走三个随时间增长的明细数组，只留条数。
+
+        全量明细仍完整落库（``save_paper`` 落库前调用 ``to_dict(include_internal=True)``）；
+        这里只在出站时抽字段——15s 轮询的账户 payload 不再随成交数量线性增长。
+        明细改由 ``GET /api/paper/accounts/{id}/orders|trades|withdrawals`` 分页读取。
+        """
+        payload = account.to_dict()
+        for field in ("orders", "trades", "withdrawals"):
+            rows = payload.pop(field, [])
+            payload[f"{field}_total"] = len(rows) if isinstance(rows, list) else 0
+        return payload
+
     def save_paper(account: BrokerAccount) -> dict:
+        # 落库路径不变：存储侧保留全量明细（include_internal=True），仅响应瘦身。
         internal = account.to_dict(include_internal=True)
         storage.save_paper(internal)
-        return account.to_dict()
+        return _paper_state_response(account)
 
     def get_paper(account_id: str) -> BrokerAccount:
         state = storage.get_paper(account_id)
@@ -3302,11 +3322,11 @@ def create_app() -> FastAPI:
                 **load_fee_config().to_strategy_patch(), **PAPER_DEFAULT_CONFIG_PATCH,
             }))
             return save_paper(account)
-        return BrokerAccount.from_dict(state).to_dict()
+        return _paper_state_response(BrokerAccount.from_dict(state))
 
     @application.get("/api/paper/accounts/{account_id}")
     def paper_account(account_id: str):
-        return get_paper(account_id).to_dict()
+        return _paper_state_response(get_paper(account_id))
 
     # -- 读时派生指标（阶段 1） ------------------------------------------
     # 刻意不放进轮询用的 to_dict()：账户 payload 每 15 秒全量拉一次，指标
@@ -3395,6 +3415,40 @@ def create_app() -> FastAPI:
     def paper_switches_endpoint(account_id: str):
         """账户配置快照里的策略开关（架构原则 3：在途账户不回读全局配置）。"""
         return paper_strategy_switches(get_paper(account_id))
+
+    def _paper_records_desc(rows: list[dict], key: str) -> list[dict]:
+        """按时间字段倒序；同一时间戳按落库顺序逆序（稳定排序后整体反转）。"""
+        return sorted(rows, key=lambda item: str(item.get(key) or ""))[::-1]
+
+    @application.get("/api/paper/accounts/{account_id}/orders")
+    def paper_account_orders(
+        account_id: str, params: tuple[int, int] = Depends(page_params),
+    ):
+        """委托记录（后台分页，按 created_at 倒序）。"""
+        account = get_paper(account_id)
+        page, page_size = params
+        rows = _paper_records_desc([order.to_dict() for order in account.orders], "created_at")
+        return paginate(rows, page=page, page_size=page_size)
+
+    @application.get("/api/paper/accounts/{account_id}/trades")
+    def paper_account_trades(
+        account_id: str, params: tuple[int, int] = Depends(page_params),
+    ):
+        """成交记录（后台分页，按 timestamp 倒序）。"""
+        account = get_paper(account_id)
+        page, page_size = params
+        rows = _paper_records_desc([fill.to_dict() for fill in account.trades], "timestamp")
+        return paginate(rows, page=page, page_size=page_size)
+
+    @application.get("/api/paper/accounts/{account_id}/withdrawals")
+    def paper_account_withdrawals(
+        account_id: str, params: tuple[int, int] = Depends(page_params),
+    ):
+        """提现记录（后台分页，按 date 倒序；同日多笔按落库顺序逆序）。"""
+        account = get_paper(account_id)
+        page, page_size = params
+        rows = _paper_records_desc([item.to_dict() for item in account.withdrawals], "date")
+        return paginate(rows, page=page, page_size=page_size)
 
     @application.get("/api/paper/accounts/{account_id}/equity")
     def paper_equity_history(
@@ -3603,7 +3657,7 @@ def create_app() -> FastAPI:
         save_paper(account)
         # 手工委托同样是一条信号：推「拟买入/拟卖出」，成交后由 apply_bar 推确认卡片。
         feishu.notify_orders(account, [order], notify=True)
-        return {"order": order.to_dict(), "account": account.to_dict()}
+        return {"order": order.to_dict(), "account": _paper_state_response(account)}
 
     @application.post("/api/paper/accounts/{account_id}/orders/{order_id}/cancel")
     def cancel_paper_order(account_id: str, order_id: str):
@@ -3654,7 +3708,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except requests.RequestException:
                 raise HTTPException(status_code=502, detail="腾讯实时行情请求失败")
-            return account.to_dict()
+            return _paper_state_response(account)
 
     @application.post("/api/paper/accounts/{account_id}/advance")
     def advance_paper(account_id: str, request: AdvanceRequest):

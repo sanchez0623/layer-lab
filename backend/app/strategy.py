@@ -723,25 +723,41 @@ class LayeredTStrategy(Strategy):
         index = bisect_right(history, entry, key=lambda item: item.date)
         return len(history) - index
 
-    def _effective_take_profit(self, holding_days: int) -> tuple[float, bool]:
-        """返回 (有效止盈阈值, 是否因超期降阈)。
+    def _effective_take_profits(self, holding_days: int) -> tuple[float, float, bool]:
+        """返回 (价格轨生效阈值, 账户轨生效阈值, 是否因超期降阈)。
+
+        两轨各用自身基准（单一真相源）：
+        - 价格轨基准 ``price_take_profit``；
+        - 账户轨基准 ``account_take_profit``（旧实现账户轨复用价格轨阈值，已废弃）。
+        两值相等时（默认配置）行为与旧实现逐字等价，零回归。
 
         超期处理模式 ``max_holding_mode`` 决定：
         - ``tp_override``（旧「超期降阈止盈」）：持有 ≥max_holding_days 个交易日后，
-          价格轨/账户轨止盈阈值降为 ``holding_tp_override``（若两者均配置）。
-        - ``unarmed_clear``（默认，实验 M1 硬二元）：不降阈，恒为 price_take_profit；
+          两轨**各自**取 ``min(自身基准, holding_tp_override)``（若两者均配置）。
+        - ``unarmed_clear``（默认，实验 M1 硬二元）：不降阈，两轨各取基准；
           超期未 arm 的弱家由 _risk_requests 的「未 arm 即清」分支直接清仓。
         """
-        base = self.config.price_take_profit
+        base_price = self.config.price_take_profit
+        base_account = self.config.account_take_profit
         if self.config.max_holding_mode != "tp_override":
-            return base, False
+            return base_price, base_account, False
         max_days = self.config.max_holding_days
         override = self.config.holding_tp_override
         if max_days is None or override is None:
-            return base, False
+            return base_price, base_account, False
         if holding_days < int(max_days):
-            return base, False
-        return min(base, float(override)), True
+            return base_price, base_account, False
+        floor = float(override)
+        return min(base_price, floor), min(base_account, floor), True
+
+    def _effective_take_profit(self, holding_days: int) -> tuple[float, bool]:
+        """兼容包装：返回 (价格轨生效阈值, 是否因超期降阈)。
+
+        既有调用点（报告/诊断/旧测试）只关心价格轨，语义保持不变；新代码请用
+        ``_effective_take_profits`` 取两轨阈值。
+        """
+        price_tp, _account_tp, overridden = self._effective_take_profits(holding_days)
+        return price_tp, overridden
 
     def _risk_requests(
         self, history: list[Bar], bar: Bar, account: BrokerAccount,
@@ -750,20 +766,22 @@ class LayeredTStrategy(Strategy):
         position = account.position(bar.symbol)
         price_return, account_return = self._returns(account, bar.symbol, bar.close, self.round_t_start)
         holding_days = self._holding_days(history)
-        effective_tp, tp_overridden = self._effective_take_profit(holding_days)
+        # 两轨各用自己的生效阈值（价格轨/账户轨独立判定；tp_override 超期时两轨各自降阈）。
+        price_tp, account_tp, tp_overridden = self._effective_take_profits(holding_days)
         if self.event_halt:
             self.close_reason = self.close_reason or "事件熔断"
             self._set_close_signal("事件熔断", bar, account)
             return self._liquidation_requests(position, mode)
-        if price_return >= effective_tp:
+        # 判定顺序保持：价格轨先、账户轨后（改的只是每处用的阈值，不是顺序）。
+        if price_return >= price_tp:
             # 方案A 两段式止盈：见 _take_profit_hit。返回非 None = 旧清仓（开关关）；
             # 返回 None = 已激活 trailing 或 trailing_armed 已 True，落到下方 trailing 判定块。
-            result = self._take_profit_hit("价格轨", price_return, effective_tp, holding_days,
+            result = self._take_profit_hit("价格轨", price_return, price_tp, holding_days,
                                            tp_overridden, bar, account, mode)
             if result is not None:
                 return result
-        if account_return >= effective_tp:
-            result = self._take_profit_hit("账户轨", account_return, effective_tp, holding_days,
+        if account_return >= account_tp:
+            result = self._take_profit_hit("账户轨", account_return, account_tp, holding_days,
                                            tp_overridden, bar, account, mode)
             if result is not None:
                 return result
@@ -784,8 +802,8 @@ class LayeredTStrategy(Strategy):
         # 已 arm 的赢家不受此规则限制（trailing_armed 已 True → 跳过本分支，继续走下方
         # trailing，赢家不被强平打断）。放在 take-profit/止损之后（赢家先 arm / 止损优先）、
         # trailing_armed 判定之前（否则未 arm 分支不可达）。max_holding_days=None 关闭（向后兼容）。
-        # 仅 max_holding_mode == "unarmed_clear" 生效；"tp_override" 模式走 _effective_take_profit
-        # 的降阈路径（超期后降阈等回落，不硬清）。
+        # 仅 max_holding_mode == "unarmed_clear" 生效；"tp_override" 模式走
+        # _effective_take_profits 的降阈路径（超期后两轨各自降阈等回落，不硬清）。
         deadline = self.config.max_holding_days
         if (self.config.max_holding_mode == "unarmed_clear" and deadline
                 and holding_days >= int(deadline) and not self.trailing_armed):

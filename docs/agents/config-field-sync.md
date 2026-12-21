@@ -8,18 +8,23 @@
 
 - **回测**：`BacktestPage.tsx` 完整配置面板（几乎全字段可 `updateConfig`）；草稿走 `PUT /api/backtest/config-draft`。
 - **模拟盘**：`POST /api/paper/accounts/{id}/config`（`AccountConfigRequest`，`main.py`）只接受一个**字段白名单**做局部更新；前端 `lib/api.ts::updateAccountConfig` 有对应的 `Pick<...>` 白名单；`PaperPage.tsx` 只暴露少量编辑面板。
+  参数面板的分组口径（哪个字段属于哪个分组、模拟盘是否渲染）见 `docs/agents/ui-param-sections.md` §1.2。
 
 新加字段时若漏改其中某一处，就会出现「回测能调、模拟盘不能调」的**配置漂移**。完整审计见 `reports/config-parity-audit.md`。
 
-## 现状结论（2026-12-07 审计）
+## 现状结论（2026-12-07 审计，v4.2.0 更新）
 
 - **回测是模拟盘的严格超集**：模拟盘可编辑的字段回测全能调（B 类反向不对称 = 0）。
-- **A 类不对称 11 条**（回测可调 / 模拟盘不可调），最值得关注的：
+- **A 类不对称 9 条**（回测可调 / 模拟盘不可调），最值得关注的：
   - `stop_loss_mode` + `stop_loss_atr_mult/floor/cap`（4 条）——后端白名单 + api.ts `Pick` 早已放行，**只差 `PaperPage` UI**，实盘用不上 ATR 自适应止损。补齐成本最低。
   - `right_drawdown_max_adds` / `right_drawdown_gap_days`（2 条）——三处齐备，只缺 `PaperPage` UI（现仅 `paper_analytics` 只读展示）。
-  - `price_take_profit` / `account_take_profit`（2 条）——**连后端白名单都没有**，实盘创建后被冻结，需产品决策（补三件套 vs 明确「仅创建时定」）。
   - `enable_t`（1 条）——实盘无法一键关做T，只差 UI。
   - `volume_participation` / `slippage_bps`（2 条）——撮合摩擦口径，**建议保持冻结**（实盘由真实盘口决定），文档标注「回测专用」即可。
+- **已从 A 类清单移除（v4.2.0）**：`price_take_profit` / `account_take_profit`（原 2 条）——三件套已补齐：
+  `AccountConfigRequest` 放行（`ge=0, le=1`）+ `api.ts` `Pick` 白名单 + `PaperPage` 止盈分组内两个独立可编辑字段
+  （各自保存按钮，走 `POST /api/paper/accounts/{id}/config`）。两轨语义见
+  `docs/agents/ui-param-sections.md` §5 与 `docs/agents/domain-trading.md`「止盈」。
+  审计清单的 11 条因此降为 9 条。
 - **已发生的真实漂移（机制缺失的后果）**：
   - `frontend/src/types.ts` 的 `StrategyConfig` 接口缺 ~14 个后端字段。
   - `lib/api.ts` 的 `updateAccountConfig` `Pick` 白名单缺 `installment_scale_mode/floor`，被 `PaperPage` 用 `Record<string, unknown>` 传 patch **绕过类型**才跑通——`Pick` 形同虚设，失去「漏改白名单就编译报错」的保护。
@@ -48,8 +53,31 @@
 ## 开关控件选型（2026-12-16 约定）
 
 - **大模块开关**（整块功能启停，如「启用做 T」「指数 beta 腿」「补位 ETF 停车场」「闲置资金逆回购」）：继续用 `SwitchRow`。
+  **例外（v4.2.0）**：这些开关进了统一 `ParamSection` 分组后，只出现在分组的 **header action 槽**（裸 `Switch`），
+  不再用 `SwitchRow`、body 内不得重复；关闭模块用 `<fieldset disabled>` 置灰不隐藏。见
+  `docs/agents/ui-param-sections.md` §3.3。
 - **单个参数 / 条件开关**（如补位出场均线、补位硬止损、ATR 自适应、与个股并存、当月不盈利不提取）：用 `Field` 的 `action` 插槽 + `InlineSwitch`（参数级小开关），不占额外行高；纯开关行可省略 `Field.children`。
 - 关闭时**保留数值并置灰输入框**（`disabled`），不要隐藏，避免布局跳动；完整语义放 `InlineSwitch.title` 悬停提示，`label` 只放极短说明（如「启用」「双均线」）。
+
+## 模拟盘订单 / 成交 / 提现已分页（v4.2.0）
+
+模拟盘的「会随时间变长」的列表不再随账户主状态一起下发，改走后端分页（约定见
+`docs/agents/conventions.md`，完整契约见 `docs/agents/ui-param-sections.md` §6）：
+
+- **主状态瘦身**：`GET /api/paper/accounts/{id}`（以及 `current` / 下单 / 撤单 / 推进 / `reset` /
+  `fees` / `config` / `apply-config` 等所有返回账户状态的端点）统一走
+  `main.py::_paper_state_response`，响应**不再含** `orders` / `trades` / `withdrawals` 三个数组，
+  只留计数 `orders_total` / `trades_total` / `withdrawals_total`。落库仍全量
+  （`BrokerAccount.to_dict(include_internal=True)` 与 `broker.py` 未改）。
+- **三个分页端点**：`GET /api/paper/accounts/{id}/orders`、`/trades`、`/withdrawals`，
+  统一 `page_params`（`page>=1`、`1<=page_size<=200`）+ `paginate()` 信封
+  `{items,total,page,page_size,total_pages,has_prev,has_next}`，按时间**倒序**；
+  账户不存在 404，`page=0` / `page_size>200` 为 422。
+- **前端**：`types.ts` 的 `AccountState` 三个数组改可选 + 新增 `*_total`；`lib/api.ts` 的
+  `accountOrders` / `accountTrades` / `accountWithdrawals` 把 `pageSize` clamp 到 `MAX_PAGE_SIZE`（200）；
+  `PaperPage.tsx` 三列表用 `PaginationBar`，只拉当前 Tab，写操作后回第 1 页。
+- **新增字段注意**：若新字段要在列表里展示，字段本身仍按上面的 checklist 同步；
+  列表数据一律走分页端点，**别**指望从主状态响应里读数组（那里已经没有）。
 
 ## 治本加固（能把「靠 grep」升级成「靠 CI」）
 

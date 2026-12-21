@@ -1,6 +1,6 @@
 import type { ReactNode, Ref } from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, ChevronDownIcon, FlaskConical, Inbox, Loader2, X } from 'lucide-react';
+import { AlertCircle, ChevronDownIcon, ChevronsDownUp, ChevronsUpDown, FlaskConical, Inbox, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge as ShadcnBadge } from '@/components/ui/badge';
@@ -79,6 +79,160 @@ export function Panel({
         <CollapsibleContent>{body}</CollapsibleContent>
       </Collapsible>
     </Card>
+  );
+}
+
+/**
+ * 参数分组外壳（v4.2.0「参数面板统一」）：回测工作台与模拟交易页共用的可折叠参数块。
+ * 规范见 `docs/agents/ui-param-sections.md` §3.1。
+ *
+ * 约定：
+ * - header 左侧（icon + title + description）**整体是一个 `type="button"` 的折叠按钮**，
+ *   带 `aria-expanded` / `aria-controls`，箭头随开合旋转（收起时 `-rotate-90`）；
+ * - `action` 渲染在该按钮之外（同一行右侧），可独立点击，点开关不触发折叠；
+ * - 内容区复用 `@/components/ui/collapsible`，收起时**不渲染** body（不是 CSS 隐藏）；
+ * - 收起态在标题下方显示 `summary`（当前值摘要），展开态显示 `description`；
+ * - 组件本身不做持久化、不感知页面语义：折叠态由调用方用 `open` / `onOpenChange` 托管（§4）。
+ *
+ * 与 `Panel` 的关系：`ParamSection` 是新增组件，不改写也不复用 `Panel` 的折叠实现，
+ * 其他页面的 `Panel` 调用点零改动。
+ */
+export interface ParamSectionProps {
+  /** 分组 id（与 paramSections.ts 的 SectionId 对齐；手工选股卡用 'manual'）。 */
+  id: string;
+  /** 中文标题（与 SECTION_META.title 完全一致）。 */
+  title: string;
+  icon?: ReactNode;
+  /** 一句语义说明；不写参数默认值（默认值写在 summary / hint 里）。 */
+  description?: ReactNode;
+  /** 收起态显示的「当前值摘要」（展开时隐藏，避免与 description 重复）。 */
+  summary?: ReactNode;
+  /** header 右侧动作槽：模块开关 / 只读 Badge / 板块 chips。 */
+  action?: ReactNode;
+  /** 该分组待修正的校验错误条数；>0 时 header 显示红色「N 处待修正」。 */
+  errorCount?: number;
+  /** default = 常规外壳；primary = 强调外壳（手工选股卡）。 */
+  tone?: 'default' | 'primary';
+  /** default = 常规密度；sm = 子块密度（配合 bare 化的子面板）。 */
+  density?: 'default' | 'sm';
+  /** 是否可折叠，默认 true。 */
+  collapsible?: boolean;
+  /** 非受控初始态：默认 false（展开）。受控时忽略。 */
+  defaultCollapsed?: boolean;
+  /** 受控展开态：由 useSectionState 托管。 */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children: ReactNode;
+}
+
+export function ParamSection({
+  id, title, icon, description, summary, action, errorCount = 0,
+  tone = 'default', density = 'default', collapsible = true,
+  defaultCollapsed = false, open, onOpenChange, children,
+}: ParamSectionProps) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(!defaultCollapsed);
+  const controlled = open !== undefined;
+  const isOpen = collapsible ? (controlled ? open : uncontrolledOpen) : true;
+  const contentId = `param-section-${id}`;
+
+  const handleOpenChange = (next: boolean) => {
+    if (!collapsible) return;
+    if (!controlled) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
+
+  // 收起态优先显示当前值摘要；展开态显示语义说明。
+  const subline = !isOpen && summary ? summary : description;
+  const heading = (
+    <span className="min-w-0">
+      <span className="flex flex-wrap items-center gap-1.5">
+        {icon}
+        <span className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">{title}</span>
+        {errorCount > 0 && <Badge tone="red">{errorCount} 处待修正</Badge>}
+      </span>
+      {subline && <span className="mt-0.5 block text-[12px] leading-5 text-muted-foreground">{subline}</span>}
+    </span>
+  );
+
+  const header = (
+    <div className="flex flex-row items-start justify-between gap-3">
+      {collapsible ? (
+        <button
+          type="button"
+          aria-expanded={isOpen}
+          aria-controls={contentId}
+          onClick={() => handleOpenChange(!isOpen)}
+          className="flex min-w-0 flex-1 items-start gap-2 rounded-md text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+        >
+          <ChevronDownIcon className={cn('mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform', !isOpen && '-rotate-90')} />
+          {heading}
+        </button>
+      ) : (
+        <div className="flex min-w-0 flex-1 items-start gap-2">{heading}</div>
+      )}
+      {action && <div className="flex shrink-0 items-center gap-2 text-muted-foreground">{action}</div>}
+    </div>
+  );
+
+  const shellClass = cn(
+    'rounded-xl border shadow-xs',
+    tone === 'primary' ? 'border-primary/20 bg-accent/20' : 'border bg-card',
+    density === 'sm' ? 'p-2' : 'p-3',
+  );
+  const bodyClass = cn('mt-2.5', density === 'sm' && 'mt-2');
+
+  return (
+    <div className={shellClass}>
+      {collapsible ? (
+        <Collapsible open={isOpen} onOpenChange={handleOpenChange}>
+          {header}
+          <div id={contentId}>
+            <CollapsibleContent className={bodyClass}>{children}</CollapsibleContent>
+          </div>
+        </Collapsible>
+      ) : (
+        <>
+          {header}
+          <div id={contentId} className={bodyClass}>{children}</div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 分组工具栏（规范 §3.2）：全部展开 / 全部收起两个动作，放在参数区顶部（第一组之前）。
+ *
+ * 可用态：`allOpen === true` → 「全部展开」disabled；`allCollapsed === true` → 「全部收起」disabled；
+ * 混合态两个都可用。只改折叠态，不触发保存、不重置表单。
+ */
+export interface SectionToolbarProps {
+  /** 传入集合是否已全部展开：为 true 时「全部展开」置灰。 */
+  allOpen: boolean;
+  onExpandAll: () => void;
+  onCollapseAll: () => void;
+  /** 可选：传入集合是否已全部收起（不传时「全部收起」保持可用）。 */
+  allCollapsed?: boolean;
+  /** 可选右侧补充信息（如「13 组 · 6 组已展开」）。 */
+  hint?: ReactNode;
+  className?: string;
+}
+
+export function SectionToolbar({
+  allOpen, allCollapsed = false, onExpandAll, onCollapseAll, hint, className,
+}: SectionToolbarProps) {
+  return (
+    <div className={cn('flex flex-wrap items-center gap-2', className)}>
+      <div className="flex items-center gap-1.5">
+        <Button type="button" variant="outline" size="sm" className="h-8" onClick={onExpandAll} disabled={allOpen}>
+          <ChevronsUpDown />全部展开
+        </Button>
+        <Button type="button" variant="outline" size="sm" className="h-8" onClick={onCollapseAll} disabled={allCollapsed}>
+          <ChevronsDownUp />全部收起
+        </Button>
+      </div>
+      {hint && <span className="text-[11px] text-muted-foreground">{hint}</span>}
+    </div>
   );
 }
 

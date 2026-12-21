@@ -1145,13 +1145,20 @@ export interface AccountState {
   total_fees: number;
   /** 盈利提现：累计已提现金额（真实离开账户的资金）。 */
   total_withdrawn: number;
-  /** 盈利提现明细（日期/金额/方式/触发来源）。 */
-  withdrawals: Withdrawal[];
+  /** 盈利提现明细（日期/金额/方式/触发来源）。后台分页后主状态只带 *_total，明细分页端点拉取。 */
+  withdrawals?: Withdrawal[];
+  /** 提现记录总笔数（主状态瘦身后替代 withdrawals.length）。 */
+  withdrawals_total?: number;
   positions: Position[];
   /** 后端行情缓存（含未持仓标的的最新价）；旧后端未返回该字段时前端回退到 positions。 */
   quotes?: PositionQuote[];
-  orders: Order[];
-  trades: Trade[];
+  /** 委托明细（后台分页，GET /paper/accounts/{id}/orders）；主状态不再内联。 */
+  orders?: Order[];
+  trades?: Trade[];
+  /** 委托记录总数（主状态瘦身后替代 orders.length；旧后端缺省按 0 处理）。 */
+  orders_total?: number;
+  /** 成交记录总数（主状态瘦身后替代 trades.length；旧后端缺省按 0 处理）。 */
+  trades_total?: number;
   t_net_profit: number;
   sequence_index: number;
   armed_state: 'Idle' | 'Armed' | 'Exit' | string;

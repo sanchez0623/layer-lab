@@ -74,6 +74,16 @@ import type {
 //   HTTPS 站点若写死 http://IP:端口 会被浏览器当 mixed content 拦截，故部署一律用同源相对路径。
 export const API_BASE = (import.meta.env.VITE_API_BASE || '/api').replace(/\/$/, '');
 
+/** 后端分页 page_size 上限（与 backend/app/pagination.py 同值）；分页方法内部统一 clamp。 */
+const MAX_PAGE_SIZE = 200;
+
+/** 把调用方传入的 pageSize 收敛到 [1, MAX_PAGE_SIZE]（非法值回落 1），避免无意超限 422。 */
+const clampPageSize = (pageSize: number): number => {
+  const size = Math.trunc(pageSize);
+  if (!Number.isFinite(size) || size < 1) return 1;
+  return Math.min(size, MAX_PAGE_SIZE);
+};
+
 export class ApiError extends Error {
   status: number;
   isNetworkError: boolean;
@@ -376,6 +386,26 @@ export const api = {
   // 策略指标汇总（胜率 / 盈亏比 / 平均单轮 / 加仓与退出原因分布）：只吃轮次 + 成交。
   accountRoundsSummary: (id: string) =>
     request<PaperStrategyMetricsResponse>(`/paper/accounts/${encodeURIComponent(id)}/rounds/summary`),
+  // 订单 / 成交 / 提现：后台分页（规范 §6）。主状态只带 *_total，明细按当前 Tab 分页拉取。
+  // pageSize 统一 clamp 到 MAX_PAGE_SIZE（200），与后端 page_params 的 le=200 对齐。
+  accountOrders: (id: string, page = 1, pageSize = 20) =>
+    request<Paginated<Order>>(
+      `/paper/accounts/${encodeURIComponent(id)}/orders${query({
+        page: String(page), page_size: String(clampPageSize(pageSize)),
+      })}`,
+    ),
+  accountTrades: (id: string, page = 1, pageSize = 20) =>
+    request<Paginated<Trade>>(
+      `/paper/accounts/${encodeURIComponent(id)}/trades${query({
+        page: String(page), page_size: String(clampPageSize(pageSize)),
+      })}`,
+    ),
+  accountWithdrawals: (id: string, page = 1, pageSize = 20) =>
+    request<Paginated<Withdrawal>>(
+      `/paper/accounts/${encodeURIComponent(id)}/withdrawals${query({
+        page: String(page), page_size: String(clampPageSize(pageSize)),
+      })}`,
+    ),
   // 策略开关状态：来自账户自己的 config 快照（在途逻辑定格，不读全局配置）。
   accountSwitches: (id: string) =>
     request<PaperSwitchesResponse>(`/paper/accounts/${encodeURIComponent(id)}/switches`),
@@ -385,7 +415,7 @@ export const api = {
   setAutoStrategy: (id: string, enabled: boolean) =>
     request<AccountState>(`/paper/accounts/${encodeURIComponent(id)}/auto-strategy`, { method: 'POST', body: JSON.stringify({ enabled }) }),
   /** 局部更新模拟账户策略配置（非费率）；下一根K线起的新操作立刻生效。 */
-  updateAccountConfig: (id: string, patch: Partial<Pick<StrategyConfig, 'enable_t' | 'enable_reverse_t' | 'reverse_t_target_net_spread' | 'reverse_t_stop_loss_pct' | 'reverse_t_exit_cutoff' | 'reverse_t_entry_start' | 'reverse_t_rally_pct' | 'reverse_t_daily_count' | 'reverse_t_max_gap_ratio' | 'reverse_t_daily_loss_cap' | 't_target_net_spread' | 't_exit_cutoff' | 't_exit_cutoff_day' | 't_min_amplitude' | 't_min_turnover' | 't_max_turnover' | 't_min_expected_net_spread' | 't_min_base_entries' | 't_daily_count' | 'max_holding_days' | 'max_holding_mode' | 'holding_tp_override' | 'force_exit_holding_days' | 'stop_loss_pct' | 'stop_loss_mode' | 'stop_loss_atr_mult' | 'stop_loss_atr_floor' | 'stop_loss_atr_cap' | 'add_tier_strict' | 'installment_pattern' | 'installment_scale_mode' | 'installment_scale_floor' | 'max_stock_position_amount' | 'right_drawdown_max_adds' | 'right_drawdown_gap_days' | 't_deep_drop_pct' | 'etf_beta_enabled' | 'etf_symbol' | 'etf_position_pct' | 'etf_entry_ma_days' | 'etf_exit_ma_days' | 'etf_hard_stop_pct' | 'etf_entry_max_deviation' | 'etf_reentry_cooldown_days' | 'etf_entry_require_exit_ma' | 'etf_beta_coexist' | 'withdraw_mode' | 'withdraw_method' | 'withdraw_ratio' | 'withdraw_fixed_amount' | 'withdraw_skip_when_no_profit' | 'risk_volume_caliber' | 'risk_volume_ratio' | 'idle_cash_repo_enabled' | 'repo_yield_min' | 'repo_yield_max' | 'slippage_model' | 'impact_coefficient' | 'trailing_take_profit_enabled' | 'trailing_drawdown_pct' | 'trailing_atr_adaptive' | 'trailing_atr_cap'>>) =>
+  updateAccountConfig: (id: string, patch: Partial<Pick<StrategyConfig, 'enable_t' | 'enable_reverse_t' | 'reverse_t_target_net_spread' | 'reverse_t_stop_loss_pct' | 'reverse_t_exit_cutoff' | 'reverse_t_entry_start' | 'reverse_t_rally_pct' | 'reverse_t_daily_count' | 'reverse_t_max_gap_ratio' | 'reverse_t_daily_loss_cap' | 't_target_net_spread' | 't_exit_cutoff' | 't_exit_cutoff_day' | 't_min_amplitude' | 't_min_turnover' | 't_max_turnover' | 't_min_expected_net_spread' | 't_min_base_entries' | 't_daily_count' | 'max_holding_days' | 'max_holding_mode' | 'holding_tp_override' | 'force_exit_holding_days' | 'price_take_profit' | 'account_take_profit' | 'stop_loss_pct' | 'stop_loss_mode' | 'stop_loss_atr_mult' | 'stop_loss_atr_floor' | 'stop_loss_atr_cap' | 'add_tier_strict' | 'installment_pattern' | 'installment_scale_mode' | 'installment_scale_floor' | 'max_stock_position_amount' | 'right_drawdown_max_adds' | 'right_drawdown_gap_days' | 't_deep_drop_pct' | 'etf_beta_enabled' | 'etf_symbol' | 'etf_position_pct' | 'etf_entry_ma_days' | 'etf_exit_ma_days' | 'etf_hard_stop_pct' | 'etf_entry_max_deviation' | 'etf_reentry_cooldown_days' | 'etf_entry_require_exit_ma' | 'etf_beta_coexist' | 'withdraw_mode' | 'withdraw_method' | 'withdraw_ratio' | 'withdraw_fixed_amount' | 'withdraw_skip_when_no_profit' | 'risk_volume_caliber' | 'risk_volume_ratio' | 'idle_cash_repo_enabled' | 'repo_yield_min' | 'repo_yield_max' | 'slippage_model' | 'impact_coefficient' | 'trailing_take_profit_enabled' | 'trailing_drawdown_pct' | 'trailing_atr_adaptive' | 'trailing_atr_cap'>>) =>
     request<AccountState>(`/paper/accounts/${encodeURIComponent(id)}/config`, { method: 'POST', body: JSON.stringify(patch) }),
   /** 把回测配置整套应用到模拟账户（策略字段 config 已 strip 费率 + 费率 fees 万分之）；下一根K线起生效。 */
   applyAccountConfig: (id: string, payload: { config: Partial<StrategyConfig>; fees?: FeeConfig }) =>

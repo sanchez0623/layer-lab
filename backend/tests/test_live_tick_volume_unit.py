@@ -125,8 +125,13 @@ def test_live_tick_tencent_m5_stock_volume_single_fill(tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
 
     body = client.get(f"/api/paper/accounts/{account['id']}").json()
-    target = next(o for o in body["orders"] if o["id"] == order_id)
-    fills = [f for f in body["trades"] if f["order_id"] == order_id]
+    assert "orders" not in body and body["orders_total"] == 1
+    assert "trades" not in body and body["trades_total"] == 1
+    orders = client.get(f"/api/paper/accounts/{account['id']}/orders").json()
+    trades = client.get(f"/api/paper/accounts/{account['id']}/trades").json()
+    assert (orders["total"], trades["total"]) == (1, 1)
+    target = next(o for o in orders["items"] if o["id"] == order_id)
+    fills = [f for f in trades["items"] if f["order_id"] == order_id]
     assert target["status"] == "FILLED", target
     # 个股 volume 129,600 股 × 0.2 = 25,920 股容量 ≥ 600 → 单笔全成。
     assert len(fills) == 1, f"应单笔成交，实际 {len(fills)} 笔：{fills}"

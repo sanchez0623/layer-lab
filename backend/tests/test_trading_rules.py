@@ -317,7 +317,8 @@ def test_manual_order_rejected_returns_400_without_persisting(tmp_path, monkeypa
     assert "最小申报 200" in response.json()["detail"]
     # 不落库：账户里没有这笔被拒单。
     state = client.get(f"/api/paper/accounts/{account['id']}").json()
-    assert state["orders"] == []
+    assert "orders" not in state and state["orders_total"] == 0
+    assert client.get(f"/api/paper/accounts/{account['id']}/orders").json()["items"] == []
 
 
 def test_manual_star_order_201_accepted_by_api(tmp_path, monkeypatch):
