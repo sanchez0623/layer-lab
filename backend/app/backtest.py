@@ -891,15 +891,47 @@ def beta_peak_capital(
 
     窗口起点向前一天（``previous_day``）：互斥模式下「选到个股换仓」的 ETF 在建仓日开盘
     卖出，其占用成本发生在窗口之前，须并入峰值；并存模式下 ETF 与个股同持、建仓成交落在
-    窗口内。ETF 关闭 / 区间内无 beta 成交时返回 0.0（向后兼容，退化为个股腿-only 口径）。
+    窗口内。
+
+    **窗口开始时已持有的 ETF 成本也计入峰值**：cash_parking 的补位 ETF 常跨轮持有
+    （上一轮之前买入、本轮窗口内零成交），这类轮次此前返回 0.0，分母退化成个股腿-only，
+    收益率被放大（报告 1bd2419b 的 R001/R003/R004/R005/R013/R024/R026）。窗口内零成交
+    但窗口开始时持有 → 返回窗口开始时的持仓成本（含费）。ETF 关闭 / 从未持有 ETF
+    （空 ``beta_fills``）时仍返回 0.0（向后兼容，退化为个股腿-only 口径）。
+
+    ``beta_fills`` 按成交时间升序回放（引擎 ``_beta_fills`` / ``account.trades`` 均为
+    成交顺序），遇到窗口后第一笔成交（``day > end_date``）即停止回放。
 
     ``beta_fills`` 兼容两种形态：引擎的紧凑 dict（``_beta_fills``，已是 BETA 腿）与
     ``Fill`` 对象（``account.trades``，按 ``purpose == "BETA"`` 过滤）。
     """
     window_start = previous_day or start_date
+    if not window_start:
+        return 0.0
     peak = 0.0
     cost = 0.0
     qty = 0
+    # 窗口开始时已持有的成本（跨轮 carry-in）：在进入窗口的第一笔成交前并入峰值；
+    # 窗口内零成交时它本身就是本轮的占用峰值。
+    carry_in_pending = True
+
+    def apply_fill(side: Any, quantity: int, amount: float, fee: float) -> None:
+        """把一笔成交记进 beta 成本账本（复用撮合同一套成本分配实现）。"""
+        nonlocal cost, qty
+        if side == "BUY":
+            cost, _ = add_position_buy_cost(cost, 0.0, float(amount or 0.0), fee)
+            qty += quantity
+        elif side == "SELL":
+            if qty <= 0:
+                cost, qty = 0.0, 0
+            else:
+                sold = min(quantity, qty)
+                allocated, _ = allocate_ledger_on_sell(cost, 0.0, sold, qty)
+                cost = money(max(0.0, cost - allocated))
+                qty -= sold
+                if qty == 0:
+                    cost = 0.0
+
     for fill in beta_fills or []:
         if isinstance(fill, dict):
             day = str(fill.get("date") or "")
@@ -917,26 +949,27 @@ def beta_peak_capital(
             quantity = int(getattr(fill, "quantity", 0) or 0)
             amount = float(getattr(fill, "amount", 0.0) or 0.0)
             fee = float(getattr(fill, "total_fee", 0.0) or 0.0)
-        in_window = bool(window_start) and bool(day) and (window_start <= day <= end_date)
-        if in_window:
-            # 本笔成交**前**已占用的成本也计入峰值：互斥模式下建仓日开盘的卖出，其占用
-            # 成本是窗口之前建仓时投入的，若只看卖出后的残值会把峰值漏成 0。
+        if not day:
+            continue
+        # 成交按时间升序：窗口后第一笔成交即停止回放，窗口内的成交不会出现在它之后。
+        if day > end_date:
+            break
+        if day < window_start:
+            # 窗口之前的成交只回放账本（不更新峰值），用于还原窗口开始时的持仓成本。
+            apply_fill(side, quantity, amount, fee)
+            continue
+        if carry_in_pending:
+            # 跨轮持有：窗口开始时已持有的成本并入峰值；互斥模式「窗口前建仓、建仓日
+            # 开盘卖出」也在这里取到窗口前的建仓成本（若只看卖出后的残值会漏成 0）。
             peak = max(peak, cost)
-        if side == "BUY":
-            cost, _ = add_position_buy_cost(cost, 0.0, float(amount or 0.0), fee)
-            qty += quantity
-        elif side == "SELL":
-            if qty <= 0:
-                cost, qty = 0.0, 0
-            else:
-                sold = min(quantity, qty)
-                allocated, _ = allocate_ledger_on_sell(cost, 0.0, sold, qty)
-                cost = money(max(0.0, cost - allocated))
-                qty -= sold
-                if qty == 0:
-                    cost = 0.0
-        if in_window:
-            peak = max(peak, cost)
+            carry_in_pending = False
+        # 本笔成交**前**已占用的成本也计入峰值（加仓前 / 减仓前）。
+        peak = max(peak, cost)
+        apply_fill(side, quantity, amount, fee)
+        peak = max(peak, cost)
+    if carry_in_pending:
+        # 窗口内没有任何 ETF 成交：窗口开始时已持有的成本就是本轮占用峰值。
+        peak = max(peak, cost)
     return money(peak)
 
 
