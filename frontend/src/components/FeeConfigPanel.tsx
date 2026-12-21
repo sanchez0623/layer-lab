@@ -5,6 +5,7 @@ import { api } from '../lib/api';
 import { FEE_FIELDS } from '../lib/feeConfig';
 import { Button } from '@/components/ui/button';
 import { NumberInput } from '@/components/ui/number-input';
+import { cn } from '@/lib/utils';
 import type { AccountState, FeeConfig } from '../types';
 
 type Busy = 'save' | 'reset' | 'apply' | null;
@@ -14,9 +15,11 @@ interface Props {
   onChange: (next: FeeConfig) => void;
   accountId?: string;
   onAccountUpdated?: (state: AccountState) => void;
+  /** 嵌入统一外壳（ParamSection）时置 true：不渲染自带 rounded-xl border bg-muted/25 p-3 外壳。 */
+  bare?: boolean;
 }
 
-export default function FeeConfigPanel({ value, onChange, accountId, onAccountUpdated }: Props) {
+export default function FeeConfigPanel({ value, onChange, accountId, onAccountUpdated, bare = false }: Props) {
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState('');
 
@@ -55,7 +58,7 @@ export default function FeeConfigPanel({ value, onChange, accountId, onAccountUp
   const sellSide = buySide + value.stamp_tax_rate;
 
   return (
-    <div className="rounded-xl border bg-muted/25 p-3">
+    <div className={cn(!bare && 'rounded-xl border bg-muted/25 p-3')}>
       <div className="grid gap-2 lg:grid-cols-[minmax(0,1fr)_220px]">
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
           {FEE_FIELDS.map((field) => (
@@ -101,5 +104,4 @@ export default function FeeConfigPanel({ value, onChange, accountId, onAccountUp
     </div>
   );
 }
-
 

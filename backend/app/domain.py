@@ -792,6 +792,11 @@ class StrategyConfig:
         unknown = set(value) - set(names)
         if unknown:
             raise ValueError(f"未知策略配置: {', '.join(sorted(unknown))}")
+        # 迁移兜底（未知键校验之后、__post_init__ 之前）：老账户/旧预设只带
+        # price_take_profit，若直接回落 dataclass 默认 0.15 会把「曾经 price_tp=10%」
+        # 的老账户悄悄放宽到 15%。缺 account_take_profit 且有 price_take_profit 时回填，
+        # 与旧实现（账户轨复用价格轨阈值）逐字等价。
+        cls._backfill_account_take_profit(value)
         return cls(**value)
 
     @classmethod
@@ -817,7 +822,19 @@ class StrategyConfig:
             merged["etf_defensive_enabled"] = False
         names = cls.__dataclass_fields__.keys()
         known = {key: item for key, item in merged.items() if key in names}
+        # 同 from_dict：先丢弃未知键、再做缺失回填（老报告/旧预设迁移兜底）。
+        cls._backfill_account_take_profit(known)
         return cls(**known)
+
+    @classmethod
+    def _backfill_account_take_profit(cls, value: dict[str, Any]) -> None:
+        """缺 ``account_take_profit`` 且存在 ``price_take_profit`` 时回填为后者。
+
+        方向单向（只回填账户轨，不回填价格轨），显式传了 ``account_take_profit``
+        则不动（即使与价格轨不等）；空入参已在调用方提前返回，不触发回填。
+        """
+        if "account_take_profit" not in value and "price_take_profit" in value:
+            value["account_take_profit"] = value["price_take_profit"]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1081,7 +1098,7 @@ STRATEGY_RULES = [
     "换票日检查指数20日收益；20日跌幅<0时不建立新永久仓。",
     "首仓：有5分钟数据时在尾盘14:30–14:50发NEXT_BAR市价单（下一根5分钟K撮合，当日仅一笔）；无盘中数据或非尾盘时按收盘信号次日开盘执行。",
     "永久仓价格轨收益≥15%立即清；10%-15%进入Armed，<9.5%解除。",
-    "账户轨：(永久仓浮盈+本轮T净价差)≥永久投入成本15%立即清。",
+    "账户轨：(永久仓浮盈+本轮T净价差)按 account_take_profit 独立判定，≥永久投入成本×该阈值（默认15%）立即清。",
     "Armed内20日新高且量价背离三选二，连续3根5分钟K线确认后清仓。",
     "VWAP下方且窗口账户收益回撤4%，连续3根5分钟K线确认后兜底清仓。",
     "止损默认不启用；事件熔断接口保留。",

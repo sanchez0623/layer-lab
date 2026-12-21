@@ -11,7 +11,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import type { InstallmentPattern } from '../components/InstallmentPatternPicker';
-import { Badge, EmptyState, ErrorBanner, Field, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, ParamSection, SectionToolbar, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/number-input';
@@ -22,7 +22,11 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import { groupExitReasonDetail, pnlToneClass } from '@/lib/exitReasons';
 import { defaultFeeConfig, feeBreakdownTitle, strategyToFeeConfig, stripFeeFields } from '../lib/feeConfig';
-import type { AccountState, BoardRules, Dataset, FeeConfig, FeishuConfig, FeishuConfigPatch, FeishuTestResponse, OrderPurpose, OrderSide, OrderType, Paginated, PaperBetaSummary, PaperMetrics, PaperRound, PaperStrategyMetrics, PaperSwitchesResponse, PositionQuote, RotationPoolItem, SchedulerStatus, StrategyConfig, TradingRulesResponse, TradingSession } from '../types';
+import { validateStrategyConfig } from '../lib/configValidation';
+import { PAPER_SECTIONS, SECTION_META } from '../lib/paramSections';
+import type { SectionId } from '../lib/paramSections';
+import { useSectionState } from '../lib/sectionState';
+import type { AccountState, BoardRules, Dataset, FeeConfig, FeishuConfig, FeishuConfigPatch, FeishuTestResponse, Order, OrderPurpose, OrderSide, OrderType, Paginated, PaperBetaSummary, PaperMetrics, PaperRound, PaperStrategyMetrics, PaperSwitchesResponse, PositionQuote, RotationPoolItem, SchedulerStatus, StrategyConfig, Trade, TradingRulesResponse, TradingSession, Withdrawal } from '../types';
 
 const POOL_PREVIEW_LIMIT = 10;
 
@@ -102,6 +106,12 @@ function Segmented({ options, value, onChange }: { options: Array<{ value: strin
   );
 }
 
+/** 分组图标：从注册表取对应 Lucide 图标（id 含连字符，不能直接写成 JSX 成员表达式）。 */
+function SectionIcon({ id }: { id: SectionId }) {
+  const Icon = SECTION_META[id].icon;
+  return <Icon className="size-4" />;
+}
+
 export default function PaperPage() {
   const [account, setAccount] = useState<AccountState | null>(null);
   const [datasets, setDatasets] = useState<Dataset[]>([]);
@@ -130,6 +140,10 @@ export default function PaperPage() {
   const [tradingSession, setTradingSession] = useState<TradingSession | null>(null);
   // 记录已知成交笔数：轮询发现新增成交时给一条提示，避免「成交了但页面没反应」。
   const knownTradeCountRef = useRef<number | null>(null);
+  // 记录已知委托笔数：轮询发现新增委托（自动推进）时同样把当前列表页拉回第 1 页。
+  const knownOrderCountRef = useRef<number | null>(null);
+  // 参数分组折叠态：按规范 §4 由 useSectionState 托管（localStorage 持久化，scope=paper）。
+  const sections = useSectionState('paper', PAPER_SECTIONS);
   // 读时派生指标（/metrics、/beta）：单独端点按需拉取，不塞进轮询用的账户 payload。
   const [accountMetrics, setAccountMetrics] = useState<PaperMetrics | null>(null);
   const [betaSummary, setBetaSummary] = useState<PaperBetaSummary | null>(null);
@@ -152,12 +166,26 @@ export default function PaperPage() {
   const [cancelling, setCancelling] = useState<string | number | null>(null);
   const [resetting, setResetting] = useState(false);
   const [recordTab, setRecordTab] = useState<'orders' | 'trades'>('orders');
+  // 订单 / 成交 / 提现：后台分页（规范 §6.5）。只拉当前 Tab；写操作成功后回到第 1 页并重拉。
+  const [ordersPage, setOrdersPage] = useState(1);
+  const [ordersPageSize, setOrdersPageSize] = useState(20);
+  const [ordersData, setOrdersData] = useState<Paginated<Order> | null>(null);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [tradesPage, setTradesPage] = useState(1);
+  const [tradesPageSize, setTradesPageSize] = useState(20);
+  const [tradesData, setTradesData] = useState<Paginated<Trade> | null>(null);
+  const [tradesLoading, setTradesLoading] = useState(false);
+  const [withdrawalsPage, setWithdrawalsPage] = useState(1);
+  const [withdrawalsPageSize, setWithdrawalsPageSize] = useState(20);
+  const [withdrawalsData, setWithdrawalsData] = useState<Paginated<Withdrawal> | null>(null);
+  const [withdrawalsLoading, setWithdrawalsLoading] = useState(false);
+  // 写操作 / 自动推进后自增，驱动当前列表重拉（不依赖展开数组）。
+  const [recordsVersion, setRecordsVersion] = useState(0);
   // 分板块交易规则：按 symbol 实时拉取，驱动快捷档位 / 默认数量 / 实时校验。
   const [tradingRules, setTradingRules] = useState<TradingRulesResponse | null>(null);
   const [allBoards, setAllBoards] = useState<BoardRules[]>([]);
   const [rulesView, setRulesView] = useState<'current' | 'all'>('current');
   const [rulesLoading, setRulesLoading] = useState(false);
-  const [rulesOpen, setRulesOpen] = useState(false);
   const [qtyError, setQtyError] = useState('');
   const [tierAmount, setTierAmount] = useState<number | null>(null);
   const [tierNote, setTierNote] = useState('');
@@ -254,9 +282,13 @@ export default function PaperPage() {
   // 与 `/beta`（ETF beta 腿摘要）都不在账户 payload 里，避免 15 秒轮询变重，这里按需拉取。
   // 触发键 = 账户 + 成交/提现笔数 + 权益（盯市后净利与收益率会变）+ ETF 配置。
   const derivedAccountId = account?.id ?? '';
+  // Tab 计数与表头统计一律用主状态瘦身后的 *_total（旧后端缺省按 0 处理，不做前端本地截断）。
+  const ordersTotal = account?.orders_total ?? 0;
+  const tradesTotal = account?.trades_total ?? 0;
+  const withdrawalsTotal = account?.withdrawals_total ?? 0;
   const derivedKey = account
     ? [
-      account.id, account.trades.length, account.withdrawals?.length ?? 0,
+      account.id, account.trades_total ?? 0, account.withdrawals_total ?? 0,
       account.equity, account.config.etf_beta_enabled, account.config.etf_symbol,
     ].join('|')
     : '';
@@ -292,6 +324,53 @@ export default function PaperPage() {
       .finally(() => { if (!cancelled) setRoundsLoading(false); });
     return () => { cancelled = true; };
   }, [derivedAccountId, derivedKey, roundsPage, roundsPageSize]);
+
+  // 订单 / 成交 / 提现：后台分页，只拉当前 Tab；切 Tab / 翻页 / 换账户 / 写操作后拉取。
+  useEffect(() => {
+    if (!derivedAccountId || recordTab !== 'orders') return;
+    let cancelled = false;
+    setOrdersLoading(true);
+    api.accountOrders(derivedAccountId, ordersPage, ordersPageSize)
+      .then((body) => {
+        if (cancelled) return;
+        setOrdersData(body);
+        if (body.page !== ordersPage) setOrdersPage(body.page);
+      })
+      .catch(() => { /* 订单列表失败不阻塞账户面板：表格显示空态，翻页/下一轮同步重试 */ })
+      .finally(() => { if (!cancelled) setOrdersLoading(false); });
+    return () => { cancelled = true; };
+  }, [derivedAccountId, recordTab, ordersPage, ordersPageSize, recordsVersion]);
+
+  useEffect(() => {
+    if (!derivedAccountId || recordTab !== 'trades') return;
+    let cancelled = false;
+    setTradesLoading(true);
+    api.accountTrades(derivedAccountId, tradesPage, tradesPageSize)
+      .then((body) => {
+        if (cancelled) return;
+        setTradesData(body);
+        if (body.page !== tradesPage) setTradesPage(body.page);
+      })
+      .catch(() => { /* 成交列表失败不阻塞账户面板：表格显示空态，翻页/下一轮同步重试 */ })
+      .finally(() => { if (!cancelled) setTradesLoading(false); });
+    return () => { cancelled = true; };
+  }, [derivedAccountId, recordTab, tradesPage, tradesPageSize, recordsVersion]);
+
+  // 提现面板仅在 withdrawals_total > 0 时渲染与拉取（旧后端缺省 0 → 不渲染）。
+  useEffect(() => {
+    if (!derivedAccountId || withdrawalsTotal <= 0) { setWithdrawalsData(null); return; }
+    let cancelled = false;
+    setWithdrawalsLoading(true);
+    api.accountWithdrawals(derivedAccountId, withdrawalsPage, withdrawalsPageSize)
+      .then((body) => {
+        if (cancelled) return;
+        setWithdrawalsData(body);
+        if (body.page !== withdrawalsPage) setWithdrawalsPage(body.page);
+      })
+      .catch(() => { /* 提现列表失败不阻塞账户面板：表格显示空态，翻页/下一轮同步重试 */ })
+      .finally(() => { if (!cancelled) setWithdrawalsLoading(false); });
+    return () => { cancelled = true; };
+  }, [derivedAccountId, withdrawalsTotal, withdrawalsPage, withdrawalsPageSize, recordsVersion]);
 
   // 策略指标汇总（胜率 / 盈亏比 / 平均单轮 / 加仓与退出原因分布）。
   useEffect(() => {
@@ -443,6 +522,14 @@ export default function PaperPage() {
     finally { if (!silent) setLoading(false); }
   };
 
+  /** 写操作 / 自动推进成功后：订单、成交、提现列表回到第 1 页并立即重拉（规范 §6.5）。 */
+  const resetRecordViews = () => {
+    setOrdersPage(1);
+    setTradesPage(1);
+    setWithdrawalsPage(1);
+    setRecordsVersion((version) => version + 1);
+  };
+
   const advance = async (bars: number, fromPlayer = false) => {
     if (!account || advancingRef.current) return;
     advancingRef.current = true;
@@ -451,6 +538,7 @@ export default function PaperPage() {
     try {
       const next = await api.advance(account.id, bars);
       setAccount(next);
+      resetRecordViews();
       if (lower(next.status) !== 'active' && fromPlayer) setPlaying(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '行情推送失败。');
@@ -475,6 +563,7 @@ export default function PaperPage() {
     try {
       const next = await api.liveTick(account.id, code);
       setAccount(next);
+      resetRecordViews();
       toast.success('已按腾讯实时快照刷新本地撮合账户。');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '腾讯实时行情刷新失败。');
@@ -498,6 +587,7 @@ export default function PaperPage() {
     let session: TradingSession | null = null;
     let sessionAt = 0;
     knownTradeCountRef.current = null;
+    knownOrderCountRef.current = null;
     // quan 日历是权威数据，当天内可一直用；工作日回落/行情探测可能随开盘变化，
     // 只缓存 5 分钟（例如节假日 09:25 醒来时还探测不到，09:35 后要重新确认）。
     const SESSION_TTL_MS = 5 * 60 * 1000;
@@ -516,13 +606,31 @@ export default function PaperPage() {
           api.scheduler().catch(() => null),
         ]);
         if (cancelled) return;
-        const tradeCount = next.trades.length;
-        const known = knownTradeCountRef.current;
-        if (known !== null && tradeCount > known) {
-          const latest = next.trades[tradeCount - 1];
-          toast.success(`后端已自动成交：${sideLabel(latest.side)} ${integer(latest.quantity)} 股 @ ${money(latest.price)}（${dateTime(latest.timestamp)}），页面已同步。`);
+        const tradeCount = next.trades_total ?? 0;
+        const orderCount = next.orders_total ?? 0;
+        const knownTrades = knownTradeCountRef.current;
+        const knownOrders = knownOrderCountRef.current;
+        // 自动推进（后端定时器）新增了成交或委托 → 当前 Tab 回到第 1 页并重拉。
+        const advanced = (knownTrades !== null && tradeCount > knownTrades)
+          || (knownOrders !== null && orderCount > knownOrders);
+        if (knownTrades !== null && tradeCount > knownTrades) {
+          // 主状态已不带成交明细：按最新倒序取第 1 条拼提示文案，取不到则只报新增笔数。
+          let latest: Trade | undefined;
+          try {
+            latest = (await api.accountTrades(accountId, 1, 1)).items[0];
+          } catch {
+            /* 最新成交摘要失败只影响提示文案，不影响同步 */
+          }
+          if (cancelled) return;
+          if (latest) {
+            toast.success(`后端已自动成交：${sideLabel(latest.side)} ${integer(latest.quantity)} 股 @ ${money(latest.price)}（${dateTime(latest.timestamp)}），页面已同步。`);
+          } else {
+            toast.success(`后端已自动成交 ${tradeCount - knownTrades} 笔，页面已同步。`);
+          }
         }
         knownTradeCountRef.current = tradeCount;
+        knownOrderCountRef.current = orderCount;
+        if (advanced) resetRecordViews();
         // 内容没变就不 setState，避免 15 秒一次的整页重渲染。
         setAccount((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         if (status) {
@@ -1293,6 +1401,53 @@ export default function PaperPage() {
     }
   };
 
+  // 价格轨 / 账户轨止盈：两条轨各自独立阈值、各自保存，互不影响（规范 §5.6 / §6.5）。
+  // 不做一致性提示、不做两值自动同步；保存后由后端在下一根 K 线起按新阈值判定。
+  const [priceTpInput, setPriceTpInput] = useState('');
+  const [savingPriceTp, setSavingPriceTp] = useState(false);
+  const [accountTpInput, setAccountTpInput] = useState('');
+  const [savingAccountTp, setSavingAccountTp] = useState(false);
+  const priceTpCurrent = account?.config?.price_take_profit ?? 0.15;
+  const accountTpCurrent = account?.config?.account_take_profit ?? 0.15;
+  const savePriceTakeProfit = async () => {
+    if (!account) return;
+    const pct = Number(priceTpInput);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      setError('价格轨止盈需为 0–100 之间的百分数（不含 0）。');
+      return;
+    }
+    setSavingPriceTp(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { price_take_profit: pct / 100 });
+      setAccount(next);
+      setPriceTpInput('');
+      toast.success(`价格轨止盈已更新为 ${number(pct, 2)}%，下一根 K 线起生效。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '价格轨止盈更新失败。');
+    } finally {
+      setSavingPriceTp(false);
+    }
+  };
+  const saveAccountTakeProfit = async () => {
+    if (!account) return;
+    const pct = Number(accountTpInput);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      setError('账户轨止盈需为 0–100 之间的百分数（不含 0）。');
+      return;
+    }
+    setSavingAccountTp(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, { account_take_profit: pct / 100 });
+      setAccount(next);
+      setAccountTpInput('');
+      toast.success(`账户轨止盈已更新为 ${number(pct, 2)}%，下一根 K 线起生效。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '账户轨止盈更新失败。');
+    } finally {
+      setSavingAccountTp(false);
+    }
+  };
+
   // 方案A 两段式止盈：达标转 trailing（激活点复用后端 price_take_profit=15%），从浮盈峰值回撤该比例清仓。
   const [savingTrailing, setSavingTrailing] = useState(false);
   const trailingEnabled = Boolean(account?.config?.trailing_take_profit_enabled);
@@ -1634,6 +1789,7 @@ export default function PaperPage() {
         purpose,
       });
       setAccount(result.account);
+      resetRecordViews();
       toast.success(`${sideLabel(side)}委托已提交，状态：${statusLabel(result.order.status)}。`);
     } catch (cause) { setError(cause instanceof Error ? cause.message : '委托提交失败。'); }
     finally { setSubmitting(false); }
@@ -1642,7 +1798,7 @@ export default function PaperPage() {
   const cancelOrder = async (id: string | number) => {
     if (!account) return;
     setCancelling(id); setError('');
-    try { setAccount(await api.cancelOrder(account.id, id)); toast.success('委托已撤销，账户状态已同步。'); }
+    try { setAccount(await api.cancelOrder(account.id, id)); resetRecordViews(); toast.success('委托已撤销，账户状态已同步。'); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '撤单失败。'); }
     finally { setCancelling(null); }
   };
@@ -1652,6 +1808,7 @@ export default function PaperPage() {
     setResetting(true); setError(''); setPlaying(false);
     try {
       setAccount(await api.resetAccount(account.id));
+      resetRecordViews();
       toast.success('虚拟账户已恢复至初始状态。');
       setPendingReset(false);
     } catch (cause) { setError(cause instanceof Error ? cause.message : '账户重置失败。'); }
@@ -1663,6 +1820,34 @@ export default function PaperPage() {
   // 本轮入口日（后端从 strategy_state 只读投影）：用于「本轮持有自然日」卡片。
   const roundEntryDate = account?.round_entry_date ?? null;
   const roundHoldingDays = holdingDaysSince(roundEntryDate);
+
+  // 各分组待修正校验条数（规范 §3.3 第 3 条）：展示校验错误，不改变保存语义。
+  const configIssues = useMemo(() => validateStrategyConfig(account?.config ?? defaultConfig), [account?.config]);
+  const sectionErrorCount = (id: SectionId) => SECTION_META[id].fields.filter((field) => field in configIssues).length;
+
+  // 各分组收起态摘要（规范 §3.3 第 4 条）：显示当前值，展开态不显示避免重复。
+  const sectionSummaries: Partial<Record<SectionId, string>> = {
+    t: `净利 ${number(tNetSpread * 100, 1)}% · ${tCutoffDay} ${tCutoff} · 振幅 ≥ ${number(tMinAmplitude * 100, 1)}%${enableT ? '' : ' · 做T关'}`,
+    'reverse-t': `逆 T ${enableReverseT ? '开' : '关'} · 回补 ${number(rtNetSpread * 100, 1)}% · ${rtExitCutoff}`,
+    installment: `模式 ${pattern === 'uniform' ? '全档统一' : pattern === 'tier_decreasing' ? '多到少' : pattern === 'tier_flat' ? '平均' : '少到多'} · 口径 ${scaleMode === 'equity' ? '按权益等比' : '绝对金额'}`,
+    'take-profit': `价格轨 ${number(priceTpCurrent * 100, 1)}% / 账户轨 ${number(accountTpCurrent * 100, 1)}% · Trailing ${trailingEnabled ? '开' : '关'}`,
+    holding: `${holdingMode === 'tp_override' ? `超期降阈 ${holdingTp != null ? `${number(holdingTp * 100, 1)}%` : '—'}` : '未 arm 即清'} · ${holdingDays != null ? `${holdingDays} 日` : '超期不限'} · ${forceExitDays > 0 ? `强平 ${forceExitDays} 日` : '强平不限'}`,
+    'stop-loss': stopLossMode === 'atr'
+      ? `ATR ${number(slAtrMult, 1)}× · 幅度 ${number(slAtrFloor * 100, 0)}~${number(slAtrCap * 100, 0)}%`
+      : (stopLossPct < 0 ? `固定止损 ${number(Math.abs(stopLossPct) * 100, 0)}%` : '止损关闭'),
+    'risk-volume': `口径 ${riskCaliberCurrent} · 阈值 ${number(riskRatioCurrent * 100, 0)}%`,
+    'etf-beta': `${etfSymbol} · ${number(etfPct * 100, 0)}% · ${etfEntryMa}/${etfExitMa} 日线${etfEnabled ? '' : ' · 关'}`,
+    repo: `${repoEnabledCurrent ? '开' : '关'} · 年化 ${number(repoMinCurrent * 100, 2)}~${number(repoMaxCurrent * 100, 2)}%`,
+    withdraw: wdMode === 'none'
+      ? '提现关闭'
+      : `${wdMode === 'monthly' ? '每月提现' : '每笔提现'} · ${wdMethod === 'fixed' ? `固定 ${money(wdFixed)}` : `${number(wdRatio * 100, 0)}%`}`,
+    friction: `佣金万${Number(fees.commission_rate.toFixed(3))} · 滑点 ${number(account?.config?.slippage_bps ?? 0, 0)}bps${slipModelCurrent === 'impact' ? '（冲击模型）' : ''}`,
+  };
+
+  // 当前分页返回的明细行（旧后端 / 加载中为空数组，表格显示空态；不做前端本地截断）。
+  const orderRows = ordersData?.items ?? [];
+  const tradeRows = tradesData?.items ?? [];
+  const withdrawalRows = withdrawalsData?.items ?? [];
 
   return (
     <div className="animate-[page-in_.22s_ease-out]">
@@ -1723,7 +1908,7 @@ export default function PaperPage() {
               label="盈利出金"
               value={money(accountMetrics?.profit_withdrawn)}
               tone={accountMetrics && accountMetrics.profit_withdrawn > 0 ? 'positive' : ''}
-              sub={`累计提现 ${money(accountMetrics?.total_withdrawn ?? account.total_withdrawn)} · ${integer(accountMetrics?.withdrawn_count ?? account.withdrawals?.length ?? 0)} 笔`}
+              sub={`累计提现 ${money(accountMetrics?.total_withdrawn ?? account.total_withdrawn)} · ${integer(accountMetrics?.withdrawn_count ?? account.withdrawals_total ?? 0)} 笔`}
             />
             <Metric label="可用资金" value={money(account.available_cash)} sub={`账面现金 ${money(account.cash)}`} />
             <Metric label="持仓市值" value={money(account.market_value)} sub={`敞口 ${account.equity ? number(account.market_value / account.equity * 100, 1) : '0.0'}%`} />
@@ -1731,9 +1916,9 @@ export default function PaperPage() {
               label="已实现盈亏"
               value={signedMoney(account.realized_pnl)}
               tone={account.realized_pnl >= 0 ? 'positive' : 'negative'}
-              sub={`${integer(accountMetrics?.total_trades ?? account.trades.length)} 笔成交 · 总费用 ${money(account.total_fees)}`}
+              sub={`${integer(accountMetrics?.total_trades ?? account.trades_total ?? 0)} 笔成交 · 总费用 ${money(account.total_fees)}`}
             />
-            <Metric label="累计提现" value={money(account.total_withdrawn)} tone={account.total_withdrawn > 0 ? 'positive' : undefined} sub={account.total_withdrawn > 0 ? `${account.withdrawals?.length ?? 0} 笔已取出` : '盈利提现关闭'} />
+            <Metric label="累计提现" value={money(account.total_withdrawn)} tone={account.total_withdrawn > 0 ? 'positive' : undefined} sub={account.total_withdrawn > 0 ? `${account.withdrawals_total ?? 0} 笔已取出` : '盈利提现关闭'} />
             <Metric
               label="ETF beta 净盈亏"
               value={signedMoney(accountMetrics?.beta_pnl)}
@@ -1806,151 +1991,158 @@ export default function PaperPage() {
             </Panel>
           )}
 
-          {account.auto_strategy && (
-            <>
-            <Panel className="mb-3" collapsible title="做 T 止盈与截止" description="T 仓扣完成本后净利达到该幅度即平 T（T0 当天满足就当天做完）；截止日到截止时间（默认 T+1 14:50）仍未止盈则无条件强平。改动保存后下一根 K 线起生效。" action={<Badge tone="indigo">即时生效</Badge>}>
-              <SwitchRow className="mb-2 border-b pb-2" label="启用做 T" description={`${enableT ? '已开启' : '已关闭'}；关闭后不再新开做T回合，当前持仓与轮动不受影响，下一根 K 线起生效。`} checked={enableT} onCheckedChange={(checked) => void toggleEnableT(checked)} disabled={savingEnableT} />
-              <div className="grid gap-2 lg:grid-cols-2">
-                <div className="flex items-start gap-2">
-                  <Field label="净利止盈（%）" hint={`当前 ${number(tNetSpread * 100, 2)}%（扣成本后）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(tNetSpread * 100, 2)} value={tSpreadInput} onChange={setTSpreadInput} disabled={savingTSpread} /></Field>
-                  <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveTNetSpread()} disabled={savingTSpread || tSpreadInput === ''}>{savingTSpread ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTSpread ? '正在保存' : '保存止盈'}</Button>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Field label="截止日" hint="T+1 = 次日尾盘截止（默认）；T+0 = 建仓当日到点即强平" className="w-44"><SelectField value={tCutoffDayInput || tCutoffDay} onValueChange={setTCutoffDayInput} disabled={savingTCutoff} options={[
-                    { value: 'T+1', label: 'T+1 · 次日尾盘（默认）' },
-                    { value: 'T+0', label: 'T+0 · 建仓当日' },
-                  ]} ariaLabel="做 T 截止日" /></Field>
-                  <Field label="截止时间" hint={`当前 ${tCutoff}（HH:MM，尾盘强平）`} className="flex-1"><Input type="time" step={300} value={tCutoffInput} onChange={(event) => setTCutoffInput(event.target.value)} disabled={savingTCutoff} /></Field>
-                  <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveTCutoff()} disabled={savingTCutoff || (tCutoffInput === '' && tCutoffDayInput === '')}>{savingTCutoff ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTCutoff ? '正在保存' : '保存截止'}</Button>
-                </div>
-              </div>
-              <div className="mt-1 flex flex-wrap items-end gap-2 border-t pt-2">
-                <div className="flex items-center gap-2 py-1.5">
-                  <Switch checked={deepDropPct != null} onCheckedChange={(checked) => (checked ? setDeepDropInput(String(Number(((deepDropPct ?? 0.1) * 100).toFixed(1)))) : void saveDeepDrop(false))} disabled={savingDeepDrop} />
-                  <div>
-                    <strong className="block text-[12px]">深跌幅当日做T</strong>
-                    <span className="text-[10px] text-muted-foreground">{deepDropPct != null ? `日内跌幅 ≥ ${number(deepDropPct * 100, 1)}% 时绕过底仓笔数门槛（极端恐慌日抢反弹）` : '关闭'}</span>
-                  </div>
-                </div>
-                {deepDropPct != null && (
-                  <>
-                    <Field label="阈值（%）" hint="大于 0 且 ≤100，0 = 关闭" className="w-40"><NumberInput unit="%" min={0.5} max={100} step={0.5} allowEmpty placeholder={number(deepDropPct * 100, 1)} value={deepDropInput} onChange={setDeepDropInput} disabled={savingDeepDrop} /></Field>
-                    <Button size="sm" className="h-8" onClick={() => void saveDeepDrop(true)} disabled={savingDeepDrop || deepDropInput === ''}>{savingDeepDrop ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDeepDrop ? '正在保存' : '保存阈值'}</Button>
-                  </>
-                )}
-              </div>
-              <div className="mt-2 border-t pt-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="text-[12px]">做 T 准入门槛</strong>
-                  <span className="text-[10px] text-muted-foreground">当前：振幅 ≥ {number(tMinAmplitude * 100, 2)}% · 换手 {number(tMinTurnover * 100, 2)}–{number(tMaxTurnover * 100, 2)}% · 期望净利 ≥ {number(tMinNetSpread * 100, 2)}%</span>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                  <Field label="最小振幅（%）" hint="近5根平均振幅下限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinAmplitude * 100, 2)} value={tGate.amplitude} onChange={(value) => setTGate((prev) => ({ ...prev, amplitude: value }))} disabled={savingTGate} /></Field>
-                  <Field label="换手下限（%）" hint="当日换手率下限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinTurnover * 100, 2)} value={tGate.minTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, minTurnover: value }))} disabled={savingTGate} /></Field>
-                  <Field label="换手上限（%）" hint="当日换手率上限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMaxTurnover * 100, 2)} value={tGate.maxTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, maxTurnover: value }))} disabled={savingTGate} /></Field>
-                  <Field label="期望净利（%）" hint="振幅扣成本后仍需 ≥" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinNetSpread * 100, 2)} value={tGate.netSpread} onChange={(value) => setTGate((prev) => ({ ...prev, netSpread: value }))} disabled={savingTGate} /></Field>
-                  <Button size="sm" className="h-8" onClick={() => void saveTGate()} disabled={savingTGate || !tGate.amplitude || !tGate.minTurnover || !tGate.maxTurnover || !tGate.netSpread}>{savingTGate ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTGate ? '正在保存' : '保存门槛'}</Button>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                  <Field label="底仓笔数门槛（笔）" hint="累计底仓达该笔数才允许做T准入（1~16，默认 1 = 首笔建仓后即可）；深跌幅当日可绕过" className="w-44">
-                    <NumberInput unit="笔" min={1} max={16} step={1} allowEmpty placeholder={String(baseEntries)} value={baseEntriesInput} onChange={setBaseEntriesInput} disabled={savingBaseEntries} />
-                  </Field>
-                  <Button size="sm" className="h-8" onClick={() => void saveBaseEntries()} disabled={savingBaseEntries || baseEntriesInput === ''}>{savingBaseEntries ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingBaseEntries ? '正在保存' : '保存门槛'}</Button>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                  <Field label="每日次数上限（次）" hint="日内最多做T回合数（1~20，默认1）" className="w-44">
-                    <NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(tDailyCount)} value={dailyCountInput} onChange={setDailyCountInput} disabled={savingDailyCount} />
-                  </Field>
-                  <Button size="sm" className="h-8" onClick={() => void saveDailyCount()} disabled={savingDailyCount || dailyCountInput === ''}>{savingDailyCount ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDailyCount ? '正在保存' : '保存次数'}</Button>
-                </div>
-                <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                  <Field label="缩量口径" hint="annualized=线性年化（默认）/debiased=实测去偏/cumulative=旧口径（回滚）" className="w-44">
-                    <SelectField value={riskCaliber || riskCaliberCurrent} onValueChange={setRiskCaliber} disabled={savingRisk} options={[
-                      { value: 'annualized', label: 'annualized · 线性年化（默认）' },
-                      { value: 'debiased', label: 'debiased · 实测分布去偏' },
-                      { value: 'cumulative', label: 'cumulative · 旧口径（回滚）' },
-                    ]} ariaLabel="Armed 量价背离缩量口径" />
-                  </Field>
-                  <Field label="缩量阈值（%）" hint="折算后当日量能 < 前5日均量 × 该比例即缩量" className="w-36">
-                    <NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(riskRatioCurrent * 100, 0)} value={riskRatio} onChange={setRiskRatio} disabled={savingRisk} />
-                  </Field>
-                  <Button size="sm" className="h-8" onClick={() => void saveRiskCaliber()} disabled={savingRisk}>{savingRisk ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingRisk ? '正在保存' : '保存口径'}</Button>
-                </div>
-                {/* 滑点模型：fixed=固定 bps（旧行为）/ impact=平方根冲击成本（随成交量变化） */}
-                <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                  <Field label="滑点模型" hint="fixed=固定 slippage（bps，旧行为）；impact=冲击成本模型，滑点随成交量变化（大单更贵）" className="w-56">
-                    <SelectField value={slipModelInput || slipModelCurrent} onValueChange={setSlipModelInput} disabled={savingSlip} options={[
-                      { value: 'fixed', label: '固定 slippage（bps）' },
-                      { value: 'impact', label: '冲击成本模型（随量变化）' },
-                    ]} ariaLabel="滑点模型" />
-                  </Field>
-                  {(slipModelInput || slipModelCurrent) === 'impact' && (
-                    <Field label="冲击系数" hint="rate = 系数 × √(本笔量/当日成交量)；默认 1.0 时满额单≈√(参与度)" className="w-36">
-                      <NumberInput unit="k" min={0} step={0.001} allowEmpty placeholder={number(impactKCurrent, 3)} value={impactKInput} onChange={setImpactKInput} disabled={savingSlip} />
-                    </Field>
-                  )}
-                  <Button size="sm" className="h-8" onClick={() => void saveSlippageModel()} disabled={savingSlip}>{savingSlip ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingSlip ? '正在保存' : '保存滑点'}</Button>
-                </div>
-                {/* 闲置资金逆回购：开关 + 年化收益率区间（盘后结算，与回测同一套算法） */}
-                <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                  <Field label="闲置资金逆回购" hint="空仓/未占用现金每日盘后结算，模拟国债逆回购收益" className="w-44">
-                    <Switch checked={repoEnabledDraft ?? repoEnabledCurrent} onCheckedChange={setRepoEnabledDraft} disabled={savingRepo} />
-                  </Field>
-                  <Field label="年化下限（%）" hint="每日收益率在 [下限, 上限] 区间按日期确定性取值" className="w-32">
-                    <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMinCurrent * 100, 2)} value={repoMinInput} onChange={setRepoMinInput} disabled={savingRepo} />
-                  </Field>
-                  <Field label="年化上限（%）" hint="上限最多 10%（防误填成 100%）；须 ≥ 下限" className="w-32">
-                    <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMaxCurrent * 100, 2)} value={repoMaxInput} onChange={setRepoMaxInput} disabled={savingRepo} />
-                  </Field>
-                  <Button size="sm" className="h-8" onClick={() => void saveRepo()} disabled={savingRepo}>{savingRepo ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingRepo ? '正在保存' : '保存逆回购'}</Button>
-                </div>
-              </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值（止盈 {number(tNetSpread * 100, 2)}%、截止 {tCutoffDay} {tCutoff}）；填入新值后点保存。做 T 为正 T，卖出走可卖底仓份额、不裸卖。</p>
-            </Panel>
+          <div className="mb-3 grid gap-2">
+            {/* 9 个策略参数分组及其工具条仅自动策略开启时渲染（恢复旧行为）；withdraw / friction 常显。 */}
+            {account.auto_strategy && (
+              <>
+              <SectionToolbar
+              allOpen={sections.allOpen}
+              allCollapsed={sections.allCollapsed}
+              onExpandAll={sections.expandAll}
+              onCollapseAll={sections.collapseAll}
+              hint={`${PAPER_SECTIONS.length} 组 · 已展开 ${PAPER_SECTIONS.filter((id) => sections.isOpen(id)).length} 组`}
+              />
 
-            <Panel className="mb-3" collapsible title="逆 T · 先卖后买" description="高位高抛一笔可卖底仓、价格回落到回补阈值再买回；与正 T 相互独立。改动保存后下一根 K 线起生效。" action={<Badge tone="indigo">即时生效</Badge>}>
-              <SwitchRow className="mb-2 border-b pb-2" label="启用逆 T" description={`${enableReverseT ? '已开启' : '已关闭'}；关闭后不再新开逆T回合，当前持仓不受影响，下一根 K 线起生效。`} checked={enableReverseT} onCheckedChange={toggleEnableReverseT} disabled={savingReverseT} />
-              {enableReverseT && (
-                <>
-                  <div className="grid gap-2 lg:grid-cols-2">
-                    <div className="flex items-start gap-2">
-                      <Field label="净利回补阈值（%）" hint={`当前 ${number(rtNetSpread * 100, 2)}%（高抛后回落该幅度即买回）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtNetSpread * 100, 2)} value={rtSpreadInput} onChange={setRtSpreadInput} disabled={savingReverseT} /></Field>
-                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTNetSpread} disabled={savingReverseT || rtSpreadInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存回补'}</Button>
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <Field label="缺口腿止损（%）" hint={`当前 ${number(rtStopLoss * 100, 2)}%（0 = 关闭，负值 = 止损比例）`} className="flex-1"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={number(rtStopLoss * 100, 2)} value={rtStopInput} onChange={setRtStopInput} disabled={savingReverseT} /></Field>
-                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTStop} disabled={savingReverseT || rtStopInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存止损'}</Button>
-                    </div>
-                  </div>
-                  <div className="mt-2 grid gap-2 border-t pt-2 lg:grid-cols-2">
-                    <div className="flex items-start gap-2">
-                      <Field label="尾盘截止时间" hint={`当前 ${rtExitCutoff}（HH:MM，到点未买回则尾盘买回）`} className="flex-1"><Input type="time" step={300} value={rtCutoffInput} onChange={(event) => setRtCutoffInput(event.target.value)} disabled={savingReverseT} /></Field>
-                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTCutoff} disabled={savingReverseT || rtCutoffInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存截止'}</Button>
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <Field label="入场窗口下限" hint={`当前 ${rtEntryStart ?? '不限制'}（HH:MM，上界固定 14:00；留空 = 不限制）`} className="flex-1"><Input type="time" step={300} value={rtEntryInput} onChange={(event) => setRtEntryInput(event.target.value)} disabled={savingReverseT} /></Field>
-                      <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTEntryStart} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存窗口'}</Button>
-                    </div>
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
-                    <Field label="高位触发涨幅（%）" hint="当日涨幅达到该幅度才高抛（0~100%，0 = 关闭该项）" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtRally * 100, 2)} value={rtRallyInput} onChange={setRtRallyInput} disabled={savingReverseT} /></Field>
-                    <Field label="每日次数上限（次）" hint="日内最多逆T回合数（1~20，默认1）" className="w-40"><NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(rtDailyCount)} value={rtCountInput} onChange={setRtCountInput} disabled={savingReverseT} /></Field>
-                    <Field label="缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" className="w-40"><NumberInput unit="%" min={0} max={100} step={5} allowEmpty placeholder={number(rtGapRatio * 100, 0)} value={rtGapInput} onChange={setRtGapInput} disabled={savingReverseT} /></Field>
-                    <Button size="sm" className="h-8" onClick={saveReverseTTriggers} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存触发与限额'}</Button>
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
-                    <Field label="当日亏损熔断（%）" hint={`当前 ${rtLossCap != null ? `${number(rtLossCap * 100, 2)}%` : '关闭'}（-100~0 且不为 0 的负值；留空 = 关闭）`} className="w-44"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={rtLossCap != null ? number(rtLossCap * 100, 2) : '留空=关闭'} value={rtLossCapInput} onChange={setRtLossCapInput} disabled={savingReverseT} /></Field>
-                    <Button size="sm" className="h-8" onClick={saveReverseTLossCap} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存熔断'}</Button>
-                  </div>
-                  <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；逆 T 为先卖后买，高抛走可卖底仓份额、不裸卖，回补阈值到位再买回。对应配置字段 enable_reverse_t / reverse_t_*（回测页同步可调，可先回测验证）。</p>
-                </>
+            {/* 1. 做 T（日内做差价） */}
+            <ParamSection
+              id="t"
+              title={SECTION_META.t.title}
+              icon={<SectionIcon id="t" />}
+              description="日内做差价：T 仓扣完成本后净利达到该幅度即平 T（T0 当天满足就当天做完）；截止日到截止时间（默认 T+1 14:50）仍未止盈则无条件强平。改动保存后下一根 K 线起生效。"
+              summary={sectionSummaries.t}
+              action={(
+                <span className="inline-flex items-center gap-1.5 text-[11px]">
+                  <span>启用</span>
+                  <Switch aria-label="启用做 T" checked={enableT} onCheckedChange={(checked) => void toggleEnableT(checked)} disabled={savingEnableT} />
+                </span>
               )}
-            </Panel>
-            </>
-          )}
+              errorCount={sectionErrorCount('t')}
+              open={sections.isOpen('t')}
+              onOpenChange={(next) => sections.setOpen('t', next)}
+            >
+              <fieldset disabled={!enableT} className="m-0 min-w-0 border-0 p-0">
+                <div className="grid gap-2 lg:grid-cols-2">
+                  <div className="flex items-start gap-2">
+                    <Field label="净利止盈（%）" hint={`当前 ${number(tNetSpread * 100, 2)}%（扣成本后）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(tNetSpread * 100, 2)} value={tSpreadInput} onChange={setTSpreadInput} disabled={savingTSpread} /></Field>
+                    <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveTNetSpread()} disabled={savingTSpread || tSpreadInput === ''}>{savingTSpread ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTSpread ? '正在保存' : '保存止盈'}</Button>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Field label="截止日" hint="T+1 = 次日尾盘截止（默认）；T+0 = 建仓当日到点即强平" className="w-44"><SelectField value={tCutoffDayInput || tCutoffDay} onValueChange={setTCutoffDayInput} disabled={savingTCutoff} options={[
+                      { value: 'T+1', label: 'T+1 · 次日尾盘（默认）' },
+                      { value: 'T+0', label: 'T+0 · 建仓当日' },
+                    ]} ariaLabel="做 T 截止日" /></Field>
+                    <Field label="截止时间" hint={`当前 ${tCutoff}（HH:MM，尾盘强平）`} className="flex-1"><Input type="time" step={300} value={tCutoffInput} onChange={(event) => setTCutoffInput(event.target.value)} disabled={savingTCutoff} /></Field>
+                    <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveTCutoff()} disabled={savingTCutoff || (tCutoffInput === '' && tCutoffDayInput === '')}>{savingTCutoff ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTCutoff ? '正在保存' : '保存截止'}</Button>
+                  </div>
+                </div>
+                <div className="mt-1 flex flex-wrap items-end gap-2 border-t pt-2">
+                  <div className="flex items-center gap-2 py-1.5">
+                    <Switch checked={deepDropPct != null} onCheckedChange={(checked) => (checked ? setDeepDropInput(String(Number(((deepDropPct ?? 0.1) * 100).toFixed(1)))) : void saveDeepDrop(false))} disabled={savingDeepDrop} />
+                    <div>
+                      <strong className="block text-[12px]">深跌幅当日做T</strong>
+                      <span className="text-[10px] text-muted-foreground">{deepDropPct != null ? `日内跌幅 ≥ ${number(deepDropPct * 100, 1)}% 时绕过底仓笔数门槛（极端恐慌日抢反弹）` : '关闭'}</span>
+                    </div>
+                  </div>
+                  {deepDropPct != null && (
+                    <>
+                      <Field label="阈值（%）" hint="大于 0 且 ≤100，0 = 关闭" className="w-40"><NumberInput unit="%" min={0.5} max={100} step={0.5} allowEmpty placeholder={number(deepDropPct * 100, 1)} value={deepDropInput} onChange={setDeepDropInput} disabled={savingDeepDrop} /></Field>
+                      <Button size="sm" className="h-8" onClick={() => void saveDeepDrop(true)} disabled={savingDeepDrop || deepDropInput === ''}>{savingDeepDrop ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDeepDrop ? '正在保存' : '保存阈值'}</Button>
+                    </>
+                  )}
+                </div>
+                <div className="mt-2 border-t pt-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="text-[12px]">做 T 准入门槛</strong>
+                    <span className="text-[10px] text-muted-foreground">当前：振幅 ≥ {number(tMinAmplitude * 100, 2)}% · 换手 {number(tMinTurnover * 100, 2)}–{number(tMaxTurnover * 100, 2)}% · 期望净利 ≥ {number(tMinNetSpread * 100, 2)}%</span>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-end gap-2">
+                    <Field label="最小振幅（%）" hint="近5根平均振幅下限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinAmplitude * 100, 2)} value={tGate.amplitude} onChange={(value) => setTGate((prev) => ({ ...prev, amplitude: value }))} disabled={savingTGate} /></Field>
+                    <Field label="换手下限（%）" hint="当日换手率下限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinTurnover * 100, 2)} value={tGate.minTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, minTurnover: value }))} disabled={savingTGate} /></Field>
+                    <Field label="换手上限（%）" hint="当日换手率上限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMaxTurnover * 100, 2)} value={tGate.maxTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, maxTurnover: value }))} disabled={savingTGate} /></Field>
+                    <Field label="期望净利（%）" hint="振幅扣成本后仍需 ≥" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinNetSpread * 100, 2)} value={tGate.netSpread} onChange={(value) => setTGate((prev) => ({ ...prev, netSpread: value }))} disabled={savingTGate} /></Field>
+                    <Button size="sm" className="h-8" onClick={() => void saveTGate()} disabled={savingTGate || !tGate.amplitude || !tGate.minTurnover || !tGate.maxTurnover || !tGate.netSpread}>{savingTGate ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTGate ? '正在保存' : '保存门槛'}</Button>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-end gap-2">
+                    <Field label="底仓笔数门槛（笔）" hint="累计底仓达该笔数才允许做T准入（1~16，默认 1 = 首笔建仓后即可）；深跌幅当日可绕过" className="w-44">
+                      <NumberInput unit="笔" min={1} max={16} step={1} allowEmpty placeholder={String(baseEntries)} value={baseEntriesInput} onChange={setBaseEntriesInput} disabled={savingBaseEntries} />
+                    </Field>
+                    <Button size="sm" className="h-8" onClick={() => void saveBaseEntries()} disabled={savingBaseEntries || baseEntriesInput === ''}>{savingBaseEntries ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingBaseEntries ? '正在保存' : '保存门槛'}</Button>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-end gap-2">
+                    <Field label="每日次数上限（次）" hint="日内最多做T回合数（1~20，默认1）" className="w-44">
+                      <NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(tDailyCount)} value={dailyCountInput} onChange={setDailyCountInput} disabled={savingDailyCount} />
+                    </Field>
+                    <Button size="sm" className="h-8" onClick={() => void saveDailyCount()} disabled={savingDailyCount || dailyCountInput === ''}>{savingDailyCount ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDailyCount ? '正在保存' : '保存次数'}</Button>
+                  </div>
+                </div>
+                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值（止盈 {number(tNetSpread * 100, 2)}%、截止 {tCutoffDay} {tCutoff}）；填入新值后点保存。做 T 为正 T，卖出走可卖底仓份额、不裸卖。</p>
+              </fieldset>
+            </ParamSection>
 
-          {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="16 笔加仓模式" description="金额曲线与 A3 严格度一次设定：少到多 / 多到少 / 平均 / 全档统一。切换后本轮保持不变，下一轮建仓起生效。" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{pattern === 'uniform' ? '全档统一' : pattern === 'tier_decreasing' ? '多到少' : pattern === 'tier_flat' ? '平均' : '少到多'}{savingTier ? ' · 保存中' : ''}</span>{savingTier ? <Loader2 className="animate-spin h-3.5 w-3.5" /> : null}</div>}>
+            {/* 2. 逆 T（先卖后买） */}
+            <ParamSection
+              id="reverse-t"
+              title={SECTION_META['reverse-t'].title}
+              icon={<SectionIcon id="reverse-t" />}
+              description="高位高抛一笔可卖底仓、价格回落到回补阈值再买回；与正 T 相互独立。改动保存后下一根 K 线起生效。"
+              summary={sectionSummaries['reverse-t']}
+              action={(
+                <span className="inline-flex items-center gap-1.5 text-[11px]">
+                  <span>启用</span>
+                  <Switch aria-label="启用逆 T" checked={enableReverseT} onCheckedChange={toggleEnableReverseT} disabled={savingReverseT} />
+                </span>
+              )}
+              errorCount={sectionErrorCount('reverse-t')}
+              open={sections.isOpen('reverse-t')}
+              onOpenChange={(next) => sections.setOpen('reverse-t', next)}
+            >
+              <fieldset disabled={!enableReverseT} className="m-0 min-w-0 border-0 p-0">
+                <div className="grid gap-2 lg:grid-cols-2">
+                  <div className="flex items-start gap-2">
+                    <Field label="净利回补阈值（%）" hint={`当前 ${number(rtNetSpread * 100, 2)}%（高抛后回落该幅度即买回）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtNetSpread * 100, 2)} value={rtSpreadInput} onChange={setRtSpreadInput} disabled={savingReverseT} /></Field>
+                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTNetSpread} disabled={savingReverseT || rtSpreadInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存回补'}</Button>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Field label="缺口腿止损（%）" hint={`当前 ${number(rtStopLoss * 100, 2)}%（0 = 关闭，负值 = 止损比例）`} className="flex-1"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={number(rtStopLoss * 100, 2)} value={rtStopInput} onChange={setRtStopInput} disabled={savingReverseT} /></Field>
+                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTStop} disabled={savingReverseT || rtStopInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存止损'}</Button>
+                  </div>
+                </div>
+                <div className="mt-2 grid gap-2 border-t pt-2 lg:grid-cols-2">
+                  <div className="flex items-start gap-2">
+                    <Field label="尾盘截止时间" hint={`当前 ${rtExitCutoff}（HH:MM，到点未买回则尾盘买回）`} className="flex-1"><Input type="time" step={300} value={rtCutoffInput} onChange={(event) => setRtCutoffInput(event.target.value)} disabled={savingReverseT} /></Field>
+                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTCutoff} disabled={savingReverseT || rtCutoffInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存截止'}</Button>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <Field label="入场窗口下限" hint={`当前 ${rtEntryStart ?? '不限制'}（HH:MM，上界固定 14:00；留空 = 不限制）`} className="flex-1"><Input type="time" step={300} value={rtEntryInput} onChange={(event) => setRtEntryInput(event.target.value)} disabled={savingReverseT} /></Field>
+                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTEntryStart} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存窗口'}</Button>
+                  </div>
+                </div>
+                <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
+                  <Field label="高位触发涨幅（%）" hint="当日涨幅达到该幅度才高抛（0~100%，0 = 关闭该项）" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtRally * 100, 2)} value={rtRallyInput} onChange={setRtRallyInput} disabled={savingReverseT} /></Field>
+                  <Field label="每日次数上限（次）" hint="日内最多逆T回合数（1~20，默认1）" className="w-40"><NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(rtDailyCount)} value={rtCountInput} onChange={setRtCountInput} disabled={savingReverseT} /></Field>
+                  <Field label="缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" className="w-40"><NumberInput unit="%" min={0} max={100} step={5} allowEmpty placeholder={number(rtGapRatio * 100, 0)} value={rtGapInput} onChange={setRtGapInput} disabled={savingReverseT} /></Field>
+                  <Button size="sm" className="h-8" onClick={saveReverseTTriggers} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存触发与限额'}</Button>
+                </div>
+                <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
+                  <Field label="当日亏损熔断（%）" hint={`当前 ${rtLossCap != null ? `${number(rtLossCap * 100, 2)}%` : '关闭'}（-100~0 且不为 0 的负值；留空 = 关闭）`} className="w-44"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={rtLossCap != null ? number(rtLossCap * 100, 2) : '留空=关闭'} value={rtLossCapInput} onChange={setRtLossCapInput} disabled={savingReverseT} /></Field>
+                  <Button size="sm" className="h-8" onClick={saveReverseTLossCap} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存熔断'}</Button>
+                </div>
+                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；逆 T 为先卖后买，高抛走可卖底仓份额、不裸卖，回补阈值到位再买回。对应配置字段 enable_reverse_t / reverse_t_*（回测页同步可调，可先回测验证）。</p>
+              </fieldset>
+            </ParamSection>
+
+            {/* 3. 加仓（16 笔） */}
+            <ParamSection
+              id="installment"
+              title={SECTION_META.installment.title}
+              icon={<SectionIcon id="installment" />}
+              description="金额曲线与 A3 严格度一次设定：少到多 / 多到少 / 平均 / 全档统一。切换后本轮保持不变，下一轮建仓起生效。"
+              summary={sectionSummaries.installment}
+              action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{pattern === 'uniform' ? '全档统一' : pattern === 'tier_decreasing' ? '多到少' : pattern === 'tier_flat' ? '平均' : '少到多'}{savingTier ? ' · 保存中' : ''}</span>{savingTier ? <Loader2 className="animate-spin h-3.5 w-3.5" /> : null}</div>}
+              errorCount={sectionErrorCount('installment')}
+              open={sections.isOpen('installment')}
+              onOpenChange={(next) => sections.setOpen('installment', next)}
+            >
               <InstallmentPatternPicker value={pattern} onChange={(value) => void savePattern(value)} disabled={savingTier} />
               <div className="mt-2 grid gap-1.5 text-[10px] leading-4 text-muted-foreground sm:grid-cols-2">
                 <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
@@ -1991,40 +2183,115 @@ export default function PaperPage() {
                 </div>
                 <p className="mt-1.5 text-[10px] leading-4 text-muted-foreground">仅约束浮盈右侧回撤加仓，A3 浮亏加仓不受限；下一根 K 线起生效。</p>
               </div>
-            </Panel>
-          )}
+            </ParamSection>
 
-          {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="超期未 arm 处理" description={`持有天数达到阈值后对未激活 trailing 的弱家的处理方式。当前：${holdingDays != null ? (holdingMode === 'unarmed_clear' ? `持有 ≥${holdingDays} 日未arm即清` : `持有 ≥${holdingDays} 日降阈止盈${holdingTp != null ? ` → ${number(holdingTp * 100, 2)}%` : ''}`) : '关闭'}。保存后下一根 K 线起生效。`} action={<Badge tone={holdingDays != null ? 'indigo' : 'neutral'}>{holdingDays != null ? (holdingMode === 'unarmed_clear' ? '未arm即清' : '降阈止盈') : '关闭'}</Badge>}>
-              <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                <Field label="模式" hint="unarmed_clear=持有N日未arm即清（默认）；tp_override=超期降阈止盈">
-                  <SelectField value={holdingModeInput || holdingMode} onValueChange={setHoldingModeInput} disabled={savingHolding} options={[
-                    { value: 'unarmed_clear', label: '持有 N 日未 arm 即清' },
-                    { value: 'tp_override', label: '超期降阈止盈（降阈后止盈）' },
-                  ]} ariaLabel="超期未 arm 处理模式" />
-                </Field>
-                <Field label="超期天数（交易日）" hint="持有 ≥N 个交易日后触发上方规则；留空=关闭"><NumberInput unit="日" min={1} max={250} step={1} allowEmpty placeholder={holdingDays != null ? String(holdingDays) : '22'} value={holdingDaysInput} onChange={setHoldingDaysInput} disabled={savingHolding} /></Field>
-                {(holdingModeInput || holdingMode) === 'tp_override' && (
-                  <Field label="降阈后止盈（%）" hint="价格轨/账户轨同时降为该值"><NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={holdingTp != null ? number(holdingTp * 100, 2) : '3'} value={holdingTpInput} onChange={setHoldingTpInput} disabled={savingHolding} /></Field>
-                )}
-                <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveHoldingOverride()} disabled={savingHolding || holdingDaysInput === '' || ((holdingModeInput || holdingMode) === 'tp_override' && holdingTpInput === '')}>{savingHolding ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingHolding ? '正在保存' : '保存超期规则'}</Button>
+            {/* 4. 止盈（价格轨 / 账户轨 / Trailing） */}
+            <ParamSection
+              id="take-profit"
+              title={SECTION_META['take-profit'].title}
+              icon={<SectionIcon id="take-profit" />}
+              description="价格轨与账户轨各自独立判定、各自保存；开启 Trailing 后达标转为跟踪浮盈峰值、从峰值回撤设定比例才清仓。"
+              summary={sectionSummaries['take-profit']}
+              action={(
+                <span className="inline-flex items-center gap-1.5 text-[11px]">
+                  <span>达标转 Trailing</span>
+                  <Switch aria-label="达标转 Trailing" checked={trailingEnabled} onCheckedChange={(checked) => void toggleTrailing(checked)} disabled={savingTrailing} />
+                </span>
+              )}
+              errorCount={sectionErrorCount('take-profit')}
+              open={sections.isOpen('take-profit')}
+              onOpenChange={(next) => sections.setOpen('take-profit', next)}
+            >
+              <FormGrid>
+                <div className="flex items-start gap-2">
+                  <Field label="价格轨止盈（%）" hint={`价格轨：个股腿浮动盈亏达到该幅度即清仓（独立判定）；当前 ${number(priceTpCurrent * 100, 2)}%，保存后下一根 K 线起生效`} className="flex-1">
+                    <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(priceTpCurrent * 100, 2)} value={priceTpInput} onChange={setPriceTpInput} disabled={savingPriceTp} />
+                  </Field>
+                  <Button size="sm" className="mt-[24px] h-8" onClick={() => void savePriceTakeProfit()} disabled={savingPriceTp || priceTpInput === ''}>{savingPriceTp ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingPriceTp ? '正在保存' : '保存价格轨'}</Button>
+                </div>
+                <div className="flex items-start gap-2">
+                  <Field label="账户轨止盈（%）" hint={`账户轨：账户收益（个股腿浮动盈亏 + 本轮做T/逆T净贡献）达到该幅度即清仓（独立判定）；当前 ${number(accountTpCurrent * 100, 2)}%，保存后下一根 K 线起生效`} className="flex-1">
+                    <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(accountTpCurrent * 100, 2)} value={accountTpInput} onChange={setAccountTpInput} disabled={savingAccountTp} />
+                  </Field>
+                  <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveAccountTakeProfit()} disabled={savingAccountTp || accountTpInput === ''}>{savingAccountTp ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingAccountTp ? '正在保存' : '保存账户轨'}</Button>
+                </div>
+              </FormGrid>
+              <fieldset disabled={!trailingEnabled} className="m-0 mt-2 min-w-0 border-0 p-0">
+                <div className="rounded-lg border bg-card p-3">
+                  <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    <Field label="回撤清仓（%）" hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} /></Field>
+                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingDd()} disabled={savingTrailing || trailingDdInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存回撤'}</Button>
+                    <Field
+                      label="回撤上限（%）"
+                      hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}
+                      action={<InlineSwitch checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" disabled={savingTrailing} />}
+                    >
+                      <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} />
+                    </Field>
+                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingAtrCap()} disabled={savingTrailing || trailingAtrCapInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存上限'}</Button>
+                  </div>
+                </div>
+                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">开启后：浮盈达到价格轨止盈（默认 15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭 = 到点即一次性清仓（旧行为）。激活点复用价格轨止盈，不额外设阈值。回撤比例越大越「拿得住」，越小越「锁利快」。改动保存后下一根 K 线起生效。</p>
+              </fieldset>
+            </ParamSection>
+
+            {/* 5. 超期与最大持仓（原「超期未 arm 处理」+「最大持仓天数」合并） */}
+            <ParamSection
+              id="holding"
+              title={SECTION_META.holding.title}
+              icon={<SectionIcon id="holding" />}
+              description="超期未 arm 处理与最大持仓天数强平兜底；两个子块各自保存、语义互不影响，保存后下一根 K 线起生效。"
+              summary={sectionSummaries.holding}
+              action={<Badge tone={holdingDays != null || forceExitDays > 0 ? 'indigo' : 'neutral'}>{holdingDays != null ? (holdingMode === 'unarmed_clear' ? '未arm即清' : '降阈止盈') : '超期关闭'}{forceExitDays > 0 ? ` · 强平 ${forceExitDays} 日` : ''}</Badge>}
+              errorCount={sectionErrorCount('holding')}
+              open={sections.isOpen('holding')}
+              onOpenChange={(next) => sections.setOpen('holding', next)}
+            >
+              <div className="rounded-lg border bg-card p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-[12px]">超期未 arm 处理</strong>
+                  <span className="text-[10px] text-muted-foreground">当前：{holdingDays != null ? (holdingMode === 'unarmed_clear' ? `持有 ≥${holdingDays} 日未arm即清` : `持有 ≥${holdingDays} 日降阈止盈${holdingTp != null ? ` → ${number(holdingTp * 100, 2)}%` : ''}`) : '关闭'}</span>
+                </div>
+                <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  <Field label="模式" hint="unarmed_clear=持有N日未arm即清（默认）；tp_override=超期降阈止盈">
+                    <SelectField value={holdingModeInput || holdingMode} onValueChange={setHoldingModeInput} disabled={savingHolding} options={[
+                      { value: 'unarmed_clear', label: '持有 N 日未 arm 即清' },
+                      { value: 'tp_override', label: '超期降阈止盈（降阈后止盈）' },
+                    ]} ariaLabel="超期未 arm 处理模式" />
+                  </Field>
+                  <Field label="超期天数（交易日）" hint="持有 ≥N 个交易日后触发上方规则；留空=关闭"><NumberInput unit="日" min={1} max={250} step={1} allowEmpty placeholder={holdingDays != null ? String(holdingDays) : '22'} value={holdingDaysInput} onChange={setHoldingDaysInput} disabled={savingHolding} /></Field>
+                  {(holdingModeInput || holdingMode) === 'tp_override' && (
+                    <Field label="降阈后止盈（%）" hint="价格轨/账户轨同时降为该值"><NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={holdingTp != null ? number(holdingTp * 100, 2) : '3'} value={holdingTpInput} onChange={setHoldingTpInput} disabled={savingHolding} /></Field>
+                  )}
+                  <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveHoldingOverride()} disabled={savingHolding || holdingDaysInput === '' || ((holdingModeInput || holdingMode) === 'tp_override' && holdingTpInput === '')}>{savingHolding ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingHolding ? '正在保存' : '保存超期规则'}</Button>
+                </div>
+                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">unarmed_clear：持有 ≥N 日且 trailing 未 arm（未到 15% 激活点）立即清仓（+8% 也清）；tp_override：持有 ≥N 日后止盈阈值降为设定百分比（两项需同时填写）。建议 22 个交易日 / 3%。</p>
               </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">unarmed_clear：持有 ≥N 日且 trailing 未 arm（未到 15% 激活点）立即清仓（+8% 也清）；tp_override：持有 ≥N 日后止盈阈值降为设定百分比（两项需同时填写）。建议 22 个交易日 / 3%。</p>
-            </Panel>
-          )}
-
-          {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="最大持仓天数（强制清仓）" description={`持有 ≥N 个交易日后无条件强平，给长期套牢资金一个硬性兜底（0 = 不限）。当前：${forceExitDays > 0 ? `持有 ≥${forceExitDays} 日 → 强平` : '不限'}`} action={<Badge tone={forceExitDays > 0 ? 'indigo' : 'neutral'}>{forceExitDays > 0 ? '已开启' : '关闭'}</Badge>}>
-              <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                <Field label="最大持仓天数（交易日）" hint="0 = 不限；超期无条件强平"><NumberInput unit="日" min={0} max={250} step={1} allowEmpty placeholder={String(forceExitDays)} value={forceExitInput} onChange={setForceExitInput} disabled={savingForceExit} /></Field>
-                <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveForceExit()} disabled={savingForceExit || forceExitInput === ''}>{savingForceExit ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingForceExit ? '正在保存' : '保存强平'}</Button>
+              <div className="mt-2 rounded-lg border bg-card p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-[12px]">最大持仓天数（强制清仓）</strong>
+                  <span className="text-[10px] text-muted-foreground">当前：{forceExitDays > 0 ? `持有 ≥${forceExitDays} 日 → 强平` : '不限'}</span>
+                </div>
+                <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  <Field label="最大持仓天数（交易日）" hint="0 = 不限；超期无条件强平"><NumberInput unit="日" min={0} max={250} step={1} allowEmpty placeholder={String(forceExitDays)} value={forceExitInput} onChange={setForceExitInput} disabled={savingForceExit} /></Field>
+                  <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveForceExit()} disabled={savingForceExit || forceExitInput === ''}>{savingForceExit ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingForceExit ? '正在保存' : '保存强平'}</Button>
+                </div>
+                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">独立于超期降阈止盈：那个只把止盈阈值从 15% 降下来，这个到期直接强制清仓。0 = 不限（默认）。</p>
               </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">独立于超期降阈止盈：那个只把止盈阈值从 15% 降下来，这个到期直接强制清仓。0 = 不限（默认）。</p>
-            </Panel>
-          )}
+            </ParamSection>
 
-          {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="硬止损（强制平仓）" description={`浮亏到线即平仓，不等最大持仓天数强平；ATR 模式按倍数×ATR/价格 clamp 上下限。当前：${stopLossMode === 'atr' ? `ATR ${number(slAtrMult, 1)}×（${number(slAtrFloor * 100, 0)}%~${number(slAtrCap * 100, 0)}%）` : stopLossPct < 0 ? `浮亏 ≤ ${Math.abs(stopLossPct * 100).toFixed(0)}% → 平仓` : '关闭'}`} action={<Badge tone={stopLossMode === 'atr' || stopLossPct < 0 ? 'indigo' : 'neutral'}>{stopLossMode === 'atr' ? 'ATR 自适应' : stopLossPct < 0 ? '已开启' : '关闭'}</Badge>}>
+            {/* 6. 止损 */}
+            <ParamSection
+              id="stop-loss"
+              title={SECTION_META['stop-loss'].title}
+              icon={<SectionIcon id="stop-loss" />}
+              description={`硬止损：浮亏到线即平仓，不等最大持仓天数强平；ATR 模式按倍数×ATR/价格 clamp 上下限。当前：${stopLossMode === 'atr' ? `ATR ${number(slAtrMult, 1)}×（${number(slAtrFloor * 100, 0)}%~${number(slAtrCap * 100, 0)}%）` : stopLossPct < 0 ? `浮亏 ≤ ${Math.abs(stopLossPct * 100).toFixed(0)}% → 平仓` : '关闭'}`}
+              summary={sectionSummaries['stop-loss']}
+              action={<Badge tone={stopLossMode === 'atr' || stopLossPct < 0 ? 'indigo' : 'neutral'}>{stopLossMode === 'atr' ? 'ATR 自适应' : stopLossPct < 0 ? '已开启' : '关闭'}</Badge>}
+              errorCount={sectionErrorCount('stop-loss')}
+              open={sections.isOpen('stop-loss')}
+              onOpenChange={(next) => sections.setOpen('stop-loss', next)}
+            >
               <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                 <Field label="止损模式" hint="fixed=固定；atr=ATR 自适应">
                   <SelectField value={slModeInput || stopLossMode} onValueChange={(v) => void saveStopLossMode(v as StrategyConfig['stop_loss_mode'])} disabled={savingSlMode} options={[
@@ -2047,61 +2314,186 @@ export default function PaperPage() {
                 )}
               </div>
               <p className="mt-2 text-[10px] leading-4 text-muted-foreground">与超期强平互补：止损「亏到线就走」，超期「持有太久就走」。ATR 三参数各自填新值点保存、留空沿用；下一根 K 线起生效。</p>
-            </Panel>
-          )}
+            </ParamSection>
 
-          {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="达标转 Trailing（两段式止盈）" description={`浮盈达到价格轨止盈（默认15%）后：开启则转跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭则到点一次性清仓。当前：${trailingEnabled ? `已开启 · 回撤 ${number(trailingDd * 100, 1)}% 清仓` : '关闭（到点即清仓）'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{trailingEnabled ? '两段式止盈' : '到点即清仓'}</span><Switch checked={trailingEnabled} onCheckedChange={(checked) => void toggleTrailing(checked)} disabled={savingTrailing} /></div>}>
-              {trailingEnabled && (
-                <div className="mb-2 rounded-lg border bg-card p-3">
-                  <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">开关与配套参数</strong>
-                  <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                    <Field label="回撤清仓（%）" hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} /></Field>
-                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingDd()} disabled={savingTrailing || trailingDdInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存回撤'}</Button>
-                    <Field
-                      label="回撤上限（%）"
-                      hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}
-                      action={<InlineSwitch checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" disabled={savingTrailing} />}
-                    >
-                      <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} />
-                    </Field>
-                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingAtrCap()} disabled={savingTrailing || trailingAtrCapInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存上限'}</Button>
-                  </div>
-                </div>
+            {/* 7. 量价背离（缩量口径）：从原「做 T 止盈与截止」面板拆出 */}
+            <ParamSection
+              id="risk-volume"
+              title={SECTION_META['risk-volume'].title}
+              icon={<SectionIcon id="risk-volume" />}
+              description="Armed 区间量价背离辅助清仓的缩量口径与阈值；保存后下一根 K 线起生效。"
+              summary={sectionSummaries['risk-volume']}
+              errorCount={sectionErrorCount('risk-volume')}
+              open={sections.isOpen('risk-volume')}
+              onOpenChange={(next) => sections.setOpen('risk-volume', next)}
+            >
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label="缩量口径" hint="annualized=线性年化（默认）/debiased=实测去偏/cumulative=旧口径（回滚）" className="w-44">
+                  <SelectField value={riskCaliber || riskCaliberCurrent} onValueChange={setRiskCaliber} disabled={savingRisk} options={[
+                    { value: 'annualized', label: 'annualized · 线性年化（默认）' },
+                    { value: 'debiased', label: 'debiased · 实测分布去偏' },
+                    { value: 'cumulative', label: 'cumulative · 旧口径（回滚）' },
+                  ]} ariaLabel="Armed 量价背离缩量口径" />
+                </Field>
+                <Field label="缩量阈值（%）" hint="折算后当日量能 < 前5日均量 × 该比例即缩量" className="w-36">
+                  <NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(riskRatioCurrent * 100, 0)} value={riskRatio} onChange={setRiskRatio} disabled={savingRisk} />
+                </Field>
+                <Button size="sm" className="h-8" onClick={() => void saveRiskCaliber()} disabled={savingRisk}>{savingRisk ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingRisk ? '正在保存' : '保存口径'}</Button>
+              </div>
+            </ParamSection>
+
+            {/* 8. ETF beta 腿 */}
+            <ParamSection
+              id="etf-beta"
+              title={SECTION_META['etf-beta'].title}
+              icon={<SectionIcon id="etf-beta" />}
+              description={`个股空仓期间用 ${etfSymbol} 承接 beta：指数收盘站上 ${etfEntryMa} 日线买入，跌破 ${etfExitMa} 日线或 ETF 较成本回撤 ${number(etfStop * 100, 1)}% 卖出；${etfCoexist ? '与个股并存：选到个股不清仓，共用现金。' : '一旦选出个股并建仓，ETF 卖出换股。'}`}
+              summary={sectionSummaries['etf-beta']}
+              action={(
+                <span className="inline-flex items-center gap-1.5 text-[11px]">
+                  <span>启用</span>
+                  <Switch aria-label="启用 ETF beta 腿" checked={etfEnabled} onCheckedChange={(checked) => void toggleEtfBeta(checked)} disabled={savingEtf} />
+                </span>
               )}
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">激活点复用价格轨止盈（默认15%），不额外设阈值。回撤比例越大越「拿得住」，越小越「锁利快」。改动保存后下一根 K 线起生效。</p>
-            </Panel>
-          )}
+              errorCount={sectionErrorCount('etf-beta')}
+              open={sections.isOpen('etf-beta')}
+              onOpenChange={(next) => sections.setOpen('etf-beta', next)}
+            >
+              <fieldset disabled={!etfEnabled} className="m-0 min-w-0 border-0 p-0">
+                <FormGrid>
+                  <Field label="ETF 代码" hint={`当前 ${etfSymbol}`}><SelectField value={etfSymbolInput || etfSymbol} onValueChange={setEtfSymbolInput} disabled={savingEtf || !etfEnabled} options={[{ value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' }, { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' }, { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' }]} ariaLabel="ETF 代码" /></Field>
+                  <Field
+                    label="仓位（%权益）"
+                    hint={`当前 ${number(etfPct * 100, 0)}%`}
+                    action={<InlineSwitch checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" disabled={savingEtf || !etfEnabled} />}
+                  >
+                    <NumberInput unit="%" min={1} max={70} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} />
+                  </Field>
+                  <Field
+                    label="入场均线（日）"
+                    hint={`当前 ${etfEntryMa} 日；「双均线」开启时还须站上出场均线`}
+                    action={<InlineSwitch checked={account?.config?.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => void toggleEtfRequireExitMa(checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" disabled={savingEtf || !etfEnabled} />}
+                  >
+                    <NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfEntryMa)} value={etfEntryMaInput} onChange={setEtfEntryMaInput} disabled={savingEtf || !etfEnabled} />
+                  </Field>
+                  <Field label="出场均线（日）" hint={`当前 ${etfExitMa} 日`}><NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfExitMa)} value={etfExitMaInput} onChange={setEtfExitMaInput} disabled={savingEtf || !etfEnabled} /></Field>
+                  <Field label="硬止损（%）" hint={`当前 ${number(etfStop * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={99} step={0.1} allowEmpty placeholder={number(etfStop * 100, 1)} value={etfStopInput} onChange={setEtfStopInput} disabled={savingEtf || !etfEnabled} /></Field>
+                  <Field label="不追高上限（偏离均线 %）" hint={`当前 ${etfDev > 0 ? `${number(etfDev * 100, 1)}%（关闭=0）` : '关闭'}`}><NumberInput unit="%" min={0} max={50} step={0.5} allowEmpty placeholder={number(etfDev * 100, 1)} value={etfDevInput} onChange={setEtfDevInput} disabled={savingEtf || !etfEnabled} /></Field>
+                  <Field label="清仓后冷却（交易日）" hint={`当前 ${etfCooldown > 0 ? `${etfCooldown} 个交易日（关闭=0）` : '关闭'}`}><NumberInput unit="日" min={0} max={60} step={1} allowEmpty placeholder={String(etfCooldown)} value={etfCooldownInput} onChange={setEtfCooldownInput} disabled={savingEtf || !etfEnabled} /></Field>
+                </FormGrid>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button size="sm" className="h-8" onClick={() => void saveEtfConfig()} disabled={savingEtf || !etfEnabled}>{savingEtf ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingEtf ? '正在保存' : '保存 ETF'}</Button>
+                  <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；ETF 不占 16 笔加仓序列{etfCoexist ? '，与个股并存、共用现金（建仓额度按可用现金封顶）' : '，与个股互斥：个股建仓后 ETF 自动卖出'}。首版仅支持创业板 ETF（结算规则 100 份/手、T+1、±20%）。</p>
+                </div>
+              </fieldset>
+            </ParamSection>
 
-          {account.auto_strategy && (
-            <Panel className="mb-3" collapsible title="指数 beta 腿（创业板 ETF）" description={`个股空仓期间用 ${etfSymbol} 承接 beta：指数收盘站上 ${etfEntryMa} 日线买入，跌破 ${etfExitMa} 日线或 ETF 较成本回撤 ${number(etfStop * 100, 1)}% 卖出；${etfCoexist ? '与个股并存：选到个股不清仓，共用现金。' : '一旦选出个股并建仓，ETF 卖出换股。'}`} action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{etfEnabled ? '空仓期持有 ETF' : '空仓期纯现金'}</span><Switch checked={etfEnabled} onCheckedChange={(checked) => void toggleEtfBeta(checked)} disabled={savingEtf} /></div>}>
+            {/* 9. 闲置资金逆回购：从原「做 T 止盈与截止」面板拆出 */}
+            <ParamSection
+              id="repo"
+              title={SECTION_META.repo.title}
+              icon={<SectionIcon id="repo" />}
+              description="空仓 / 未占用现金每日盘后结算，模拟国债逆回购收益（回测与模拟盘同一套算法）；开关与年化区间随「保存逆回购」一起提交。"
+              summary={sectionSummaries.repo}
+              action={(
+                <span className="inline-flex items-center gap-1.5 text-[11px]">
+                  <span>启用</span>
+                  <Switch aria-label="启用闲置资金逆回购" checked={repoEnabledDraft ?? repoEnabledCurrent} onCheckedChange={setRepoEnabledDraft} disabled={savingRepo} />
+                </span>
+              )}
+              errorCount={sectionErrorCount('repo')}
+              open={sections.isOpen('repo')}
+              onOpenChange={(next) => sections.setOpen('repo', next)}
+            >
+              <fieldset disabled={!(repoEnabledDraft ?? repoEnabledCurrent)} className="m-0 min-w-0 border-0 p-0">
+                <div className="flex flex-wrap items-end gap-2">
+                  <Field label="年化下限（%）" hint="每日收益率在 [下限, 上限] 区间按日期确定性取值" className="w-32">
+                    <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMinCurrent * 100, 2)} value={repoMinInput} onChange={setRepoMinInput} disabled={savingRepo} />
+                  </Field>
+                  <Field label="年化上限（%）" hint="上限最多 10%（防误填成 100%）；须 ≥ 下限" className="w-32">
+                    <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMaxCurrent * 100, 2)} value={repoMaxInput} onChange={setRepoMaxInput} disabled={savingRepo} />
+                  </Field>
+                </div>
+              </fieldset>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <Button size="sm" className="h-8" onClick={() => void saveRepo()} disabled={savingRepo}>{savingRepo ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingRepo ? '正在保存' : '保存逆回购'}</Button>
+                <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；逆回购收益每日盘后结算，与回测同一套算法。</p>
+              </div>
+            </ParamSection>
+              </>
+            )}
+
+            {/* 10. 盈利提现 */}
+            <ParamSection
+              id="withdraw"
+              title={SECTION_META.withdraw.title}
+              icon={<SectionIcon id="withdraw" />}
+              description="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）；仅按已实现盈亏计算，持仓浮盈不计。两种模式：每月提现（跨月按上一自然月已实现盈亏提取一次）/ 每笔提现（每笔盈利卖出后立即提取）。"
+              summary={sectionSummaries.withdraw}
+              action={<span className="text-[10px] text-muted-foreground">{wdMode === 'none' ? '提现关闭' : wdMode === 'monthly' ? '每月提现' : '每笔提现'}</span>}
+              errorCount={sectionErrorCount('withdraw')}
+              open={sections.isOpen('withdraw')}
+              onOpenChange={(next) => sections.setOpen('withdraw', next)}
+            >
+              <div className="mb-2 flex items-center gap-2 text-[11px]">
+                <span className="text-muted-foreground">提现模式</span>
+                <Segmented value={wdModeInput || wdMode} onChange={setWdModeInput} options={[{ value: 'none', label: '关闭' }, { value: 'monthly', label: '每月提现' }, { value: 'per_trade', label: '每笔提现' }]} />
+              </div>
               <FormGrid>
-                <Field label="ETF 代码" hint={`当前 ${etfSymbol}`}><SelectField value={etfSymbolInput || etfSymbol} onValueChange={setEtfSymbolInput} disabled={savingEtf || !etfEnabled} options={[{ value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' }, { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' }, { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' }]} ariaLabel="ETF 代码" /></Field>
-                <Field
-                  label="仓位（%权益）"
-                  hint={`当前 ${number(etfPct * 100, 0)}%`}
-                  action={<InlineSwitch checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" disabled={savingEtf || !etfEnabled} />}
-                >
-                  <NumberInput unit="%" min={1} max={70} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} />
+                <Field label="提取方式" hint={wdMethod === 'ratio' ? `当前 ${number(wdRatio * 100, 1)}%` : `当前 ${money(wdFixed)}`}>
+                  <SelectField value={wdMethodInput || wdMethod} onValueChange={setWdMethodInput} options={[{ value: 'ratio', label: '按盈利比例' }, { value: 'fixed', label: '按固定金额' }]} ariaLabel="提现提取方式" />
                 </Field>
-                <Field
-                  label="入场均线（日）"
-                  hint={`当前 ${etfEntryMa} 日；「双均线」开启时还须站上出场均线`}
-                  action={<InlineSwitch checked={account?.config?.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => void toggleEtfRequireExitMa(checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" disabled={savingEtf || !etfEnabled} />}
-                >
-                  <NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfEntryMa)} value={etfEntryMaInput} onChange={setEtfEntryMaInput} disabled={savingEtf || !etfEnabled} />
-                </Field>
-                <Field label="出场均线（日）" hint={`当前 ${etfExitMa} 日`}><NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfExitMa)} value={etfExitMaInput} onChange={setEtfExitMaInput} disabled={savingEtf || !etfEnabled} /></Field>
-                <Field label="硬止损（%）" hint={`当前 ${number(etfStop * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={99} step={0.1} allowEmpty placeholder={number(etfStop * 100, 1)} value={etfStopInput} onChange={setEtfStopInput} disabled={savingEtf || !etfEnabled} /></Field>
-                <Field label="不追高上限（偏离均线 %）" hint={`当前 ${etfDev > 0 ? `${number(etfDev * 100, 1)}%（关闭=0）` : '关闭'}`}><NumberInput unit="%" min={0} max={50} step={0.5} allowEmpty placeholder={number(etfDev * 100, 1)} value={etfDevInput} onChange={setEtfDevInput} disabled={savingEtf || !etfEnabled} /></Field>
-                <Field label="清仓后冷却（交易日）" hint={`当前 ${etfCooldown > 0 ? `${etfCooldown} 个交易日（关闭=0）` : '关闭'}`}><NumberInput unit="日" min={0} max={60} step={1} allowEmpty placeholder={String(etfCooldown)} value={etfCooldownInput} onChange={setEtfCooldownInput} disabled={savingEtf || !etfEnabled} /></Field>
+                {(wdMethodInput || wdMethod) === 'ratio' ? (
+                  <Field label="提取比例（%）" hint="提取当期已实现盈亏的该比例"><NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(wdRatio * 100, 1)} value={wdRatioInput} onChange={setWdRatioInput} disabled={savingWithdraw} /></Field>
+                ) : (
+                  <Field label="固定金额（元）" hint="当期盈利不足该金额时仍提取该金额，仅以现金余额封顶"><NumberInput unit="CNY" min={0} step={1000} precision={2} allowEmpty placeholder={money(wdFixed)} value={wdFixedInput} onChange={setWdFixedInput} disabled={savingWithdraw} /></Field>
+                )}
+                {wdModeInput === 'monthly' || wdMode === 'monthly' ? (
+                  <Field
+                    label="当月不盈利则不提取"
+                    hint={wdSkipNoProfit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'}
+                    action={<InlineSwitch checked={wdSkipNoProfit} onCheckedChange={(checked) => void toggleWithdrawSkip(checked)} label={wdSkipNoProfit ? '开启' : '关闭'} title="当月不盈利则不提取：开启时已实现盈亏 <= 0 的月份不触发提现；关闭则无盈利月份仍按固定金额提取（仅以现金余额封顶）" disabled={savingWithdraw} />}
+                  />
+                ) : null}
               </FormGrid>
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                <Button size="sm" className="h-8" onClick={() => void saveEtfConfig()} disabled={savingEtf || !etfEnabled}>{savingEtf ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingEtf ? '正在保存' : '保存 ETF'}</Button>
-                <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；ETF 不占 16 笔加仓序列{etfCoexist ? '，与个股并存、共用现金（建仓额度按可用现金封顶）' : '，与个股互斥：个股建仓后 ETF 自动卖出'}。首版仅支持创业板 ETF（结算规则 100 份/手、T+1、±20%）。</p>
+                <Button size="sm" className="h-8" onClick={() => void saveWithdrawConfig()} disabled={savingWithdraw}>{savingWithdraw ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingWithdraw ? '正在保存' : '保存提现配置'}</Button>
+                <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；提现会真实扣减账户现金，累计提现额见下方「累计提现」指标与「提现记录」。</p>
               </div>
-            </Panel>
-          )}
+            </ParamSection>
+
+            {/* 11. 交易摩擦与撮合：原「交易费用配置」面板 + 从做 T 面板拆出的滑点模型/冲击系数 */}
+            <ParamSection
+              id="friction"
+              title={SECTION_META.friction.title}
+              icon={<SectionIcon id="friction" />}
+              description="按万分之自定义五项费率与最低佣金，可保存为全局默认或应用到当前模拟账户；另含滑点模型与冲击系数。"
+              summary={sectionSummaries.friction}
+              errorCount={sectionErrorCount('friction')}
+              open={sections.isOpen('friction')}
+              onOpenChange={(next) => sections.setOpen('friction', next)}
+            >
+              <FeeConfigPanel value={fees} onChange={setFees} accountId={account?.id} onAccountUpdated={(state) => { setAccount(state); toast.success('当前账户的费用配置已更新。'); }} bare />
+              {/* 滑点模型 / 冲击系数旧属做 T 面板：随 auto_strategy 同一门控（费用字段始终渲染）。 */}
+              {account.auto_strategy && (
+                <div className="mt-2 flex flex-wrap items-end gap-2">
+                  {/* 滑点模型：fixed=固定 bps（旧行为）/ impact=平方根冲击成本（随成交量变化） */}
+                  <Field label="滑点模型" hint="fixed=固定 slippage（bps，旧行为）；impact=冲击成本模型，滑点随成交量变化（大单更贵）" className="w-56">
+                    <SelectField value={slipModelInput || slipModelCurrent} onValueChange={setSlipModelInput} disabled={savingSlip} options={[
+                      { value: 'fixed', label: '固定 slippage（bps）' },
+                      { value: 'impact', label: '冲击成本模型（随量变化）' },
+                    ]} ariaLabel="滑点模型" />
+                  </Field>
+                  {(slipModelInput || slipModelCurrent) === 'impact' && (
+                    <Field label="冲击系数" hint="rate = 系数 × √(本笔量/当日成交量)；默认 1.0 时满额单≈√(参与度)" className="w-36">
+                      <NumberInput unit="k" min={0} step={0.001} allowEmpty placeholder={number(impactKCurrent, 3)} value={impactKInput} onChange={setImpactKInput} disabled={savingSlip} />
+                    </Field>
+                  )}
+                  <Button size="sm" className="h-8" onClick={() => void saveSlippageModel()} disabled={savingSlip}>{savingSlip ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingSlip ? '正在保存' : '保存滑点'}</Button>
+                </div>
+              )}
+            </ParamSection>
+          </div>
 
           <Panel
             className="mb-3"
@@ -2139,34 +2531,6 @@ export default function PaperPage() {
               <Button size="sm" className="h-8" onClick={() => void submitFeishuConfig()} disabled={savingFeishu}>{savingFeishu ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingFeishu ? '正在保存' : '保存'}</Button>
               <Button size="sm" className="h-8" variant="outline" onClick={() => void sendFeishuTestMessage()} disabled={testingFeishu}>{testingFeishu ? <Loader2 className="animate-spin" /> : <Send />}{testingFeishu ? '正在发送' : '发送测试消息'}</Button>
               <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；签名密钥填空串表示清空。「发送测试消息」无视开关，直接发一条卡片验证连通性与签名。</p>
-            </div>
-          </Panel>
-
-          <Panel className="mb-3" collapsible title="盈利提现" description="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）；仅按已实现盈亏计算，持仓浮盈不计。两种模式：每月提现（跨月按上一自然月已实现盈亏提取一次）/ 每笔提现（每笔盈利卖出后立即提取）。" action={<span className="text-[10px] text-muted-foreground">{wdMode === 'none' ? '提现关闭' : wdMode === 'monthly' ? '每月提现' : '每笔提现'}</span>}>
-            <div className="mb-2 flex items-center gap-2 text-[11px]">
-              <span className="text-muted-foreground">提现模式</span>
-              <Segmented value={wdModeInput || wdMode} onChange={setWdModeInput} options={[{ value: 'none', label: '关闭' }, { value: 'monthly', label: '每月提现' }, { value: 'per_trade', label: '每笔提现' }]} />
-            </div>
-            <FormGrid>
-              <Field label="提取方式" hint={wdMethod === 'ratio' ? `当前 ${number(wdRatio * 100, 1)}%` : `当前 ${money(wdFixed)}`}>
-                <SelectField value={wdMethodInput || wdMethod} onValueChange={setWdMethodInput} options={[{ value: 'ratio', label: '按盈利比例' }, { value: 'fixed', label: '按固定金额' }]} ariaLabel="提现提取方式" />
-              </Field>
-              {(wdMethodInput || wdMethod) === 'ratio' ? (
-                <Field label="提取比例（%）" hint="提取当期已实现盈亏的该比例"><NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(wdRatio * 100, 1)} value={wdRatioInput} onChange={setWdRatioInput} disabled={savingWithdraw} /></Field>
-              ) : (
-                <Field label="固定金额（元）" hint="当期盈利不足该金额时仍提取该金额，仅以现金余额封顶"><NumberInput unit="CNY" min={0} step={1000} precision={2} allowEmpty placeholder={money(wdFixed)} value={wdFixedInput} onChange={setWdFixedInput} disabled={savingWithdraw} /></Field>
-              )}
-              {wdModeInput === 'monthly' || wdMode === 'monthly' ? (
-                <Field
-                  label="当月不盈利则不提取"
-                  hint={wdSkipNoProfit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'}
-                  action={<InlineSwitch checked={wdSkipNoProfit} onCheckedChange={(checked) => void toggleWithdrawSkip(checked)} label={wdSkipNoProfit ? '开启' : '关闭'} title="当月不盈利则不提取：开启时已实现盈亏 <= 0 的月份不触发提现；关闭则无盈利月份仍按固定金额提取（仅以现金余额封顶）" disabled={savingWithdraw} />}
-                />
-              ) : null}
-            </FormGrid>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <Button size="sm" className="h-8" onClick={() => void saveWithdrawConfig()} disabled={savingWithdraw}>{savingWithdraw ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingWithdraw ? '正在保存' : '保存提现配置'}</Button>
-              <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；提现会真实扣减账户现金，累计提现额见下方「累计提现」指标与「提现记录」。</p>
             </div>
           </Panel>
 
@@ -2422,25 +2786,59 @@ export default function PaperPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5">
               <Tabs value={recordTab} onValueChange={(value) => setRecordTab(value as 'orders' | 'trades')}>
                 <TabsList>
-                  <TabsTrigger value="orders">订单<span className="ml-1 font-mono text-[10px] text-muted-foreground">{account.orders.length}</span></TabsTrigger>
-                  <TabsTrigger value="trades">成交<span className="ml-1 font-mono text-[10px] text-muted-foreground">{account.trades.length}</span></TabsTrigger>
+                  <TabsTrigger value="orders">订单<span className="ml-1 font-mono text-[10px] text-muted-foreground">{ordersTotal}</span></TabsTrigger>
+                  <TabsTrigger value="trades">成交<span className="ml-1 font-mono text-[10px] text-muted-foreground">{tradesTotal}</span></TabsTrigger>
                 </TabsList>
               </Tabs>
               <Button variant="ghost" size="sm" className="text-destructive hover:bg-destructive/10" onClick={() => setPendingReset(true)} disabled={resetting}><RotateCcw className={resetting ? 'animate-spin' : ''} />{resetting ? '正在重置' : '重置虚拟账户'}</Button>
             </div>
-            {recordTab === 'orders' ? <Table><TableHeader><TableRow><TableHead>委托时间</TableHead><TableHead>标的</TableHead><TableHead>方向</TableHead><TableHead>类型</TableHead><TableHead className="text-right">限价</TableHead><TableHead className="text-right">委托数量</TableHead><TableHead className="text-right">已成交</TableHead><TableHead>状态</TableHead><TableHead>操作</TableHead></TableRow></TableHeader><TableBody>
-              {account.orders.length === 0 ? <TableEmpty colSpan={9} message="暂无订单记录" /> : account.orders.map((order) => <TableRow key={order.id}><TableCell>{dateTime(order.created_at || order.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={order.symbol}>{displaySymbol(order.symbol)}</strong></TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(order.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(order.side)}</span></TableCell><TableCell>{orderTypeLabel(order.order_type || order.type)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(order.limit_price ?? order.price, priceDigits(order.symbol, order.purpose))}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(order.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(order.filled_quantity ?? order.filled_qty)}</TableCell><TableCell><Badge tone={lower(order.status) === 'filled' ? 'green' : lower(order.status) === 'rejected' ? 'red' : 'neutral'}>{statusLabel(order.status)}</Badge></TableCell><TableCell>{canCancel(order.status) ? <button className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10" disabled={cancelling === order.id} onClick={() => void cancelOrder(order.id)}>{cancelling === order.id ? <RefreshCw className="size-3 animate-spin" /> : <XCircle className="size-3" />}撤单</button> : <span className="text-muted-foreground">—</span>}</TableCell></TableRow>)}
-            </TableBody></Table> : <Table><TableHeader><TableRow><TableHead>成交时间</TableHead><TableHead>标的</TableHead><TableHead>方向</TableHead><TableHead>用途</TableHead><TableHead className="text-right">价格</TableHead><TableHead className="text-right">数量</TableHead><TableHead className="text-right">成交额</TableHead><TableHead className="text-right">费用</TableHead><TableHead className="text-right">已实现盈亏</TableHead></TableRow></TableHeader><TableBody>
-              {account.trades.length === 0 ? <TableEmpty colSpan={9} message="暂无成交记录" /> : account.trades.map((trade, index) => <TableRow key={String(trade.id ?? index)}><TableCell>{dateTime(trade.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={trade.symbol}>{displaySymbol(trade.symbol)}</strong></TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(trade.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(trade.side)}</span></TableCell><TableCell>{purposeLabel(trade.purpose)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.price, priceDigits(trade.symbol, trade.purpose))}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(trade.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.amount ?? trade.notional)}</TableCell><TableCell className="text-right font-mono text-[12px]" title={feeBreakdownTitle(trade)}>{money(trade.total_fee ?? trade.fee)}</TableCell><TableCell className={cn('text-right font-mono text-[12px]', (trade.realized_pnl || 0) >= 0 ? 'text-destructive' : 'text-success')}>{trade.realized_pnl === undefined ? '—' : signedMoney(trade.realized_pnl)}</TableCell></TableRow>)}
-            </TableBody></Table>}
+            {recordTab === 'orders' ? (
+              <>
+                <Table><TableHeader><TableRow><TableHead>委托时间</TableHead><TableHead>标的</TableHead><TableHead>方向</TableHead><TableHead>类型</TableHead><TableHead className="text-right">限价</TableHead><TableHead className="text-right">委托数量</TableHead><TableHead className="text-right">已成交</TableHead><TableHead>状态</TableHead><TableHead>操作</TableHead></TableRow></TableHeader><TableBody>
+                  {orderRows.length === 0 ? <TableEmpty colSpan={9} message={ordersLoading ? '正在读取订单记录' : '暂无订单记录'} /> : orderRows.map((order) => <TableRow key={order.id}><TableCell>{dateTime(order.created_at || order.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={order.symbol}>{displaySymbol(order.symbol)}</strong></TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(order.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(order.side)}</span></TableCell><TableCell>{orderTypeLabel(order.order_type || order.type)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(order.limit_price ?? order.price, priceDigits(order.symbol, order.purpose))}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(order.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(order.filled_quantity ?? order.filled_qty)}</TableCell><TableCell><Badge tone={lower(order.status) === 'filled' ? 'green' : lower(order.status) === 'rejected' ? 'red' : 'neutral'}>{statusLabel(order.status)}</Badge></TableCell><TableCell>{canCancel(order.status) ? <button className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-destructive hover:bg-destructive/10" disabled={cancelling === order.id} onClick={() => void cancelOrder(order.id)}>{cancelling === order.id ? <RefreshCw className="size-3 animate-spin" /> : <XCircle className="size-3" />}撤单</button> : <span className="text-muted-foreground">—</span>}</TableCell></TableRow>)}
+                </TableBody></Table>
+                {ordersTotal > 0 && (
+                  <div className="px-4 pb-3">
+                    <PaginationBar
+                      page={ordersData?.page ?? ordersPage}
+                      pageSize={ordersData?.page_size ?? ordersPageSize}
+                      total={ordersData?.total ?? ordersTotal}
+                      totalPages={ordersData?.total_pages ?? 0}
+                      onPageChange={setOrdersPage}
+                      onPageSizeChange={(size) => { setOrdersPageSize(size); setOrdersPage(1); }}
+                      disabled={ordersLoading}
+                    />
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <Table><TableHeader><TableRow><TableHead>成交时间</TableHead><TableHead>标的</TableHead><TableHead>方向</TableHead><TableHead>用途</TableHead><TableHead className="text-right">价格</TableHead><TableHead className="text-right">数量</TableHead><TableHead className="text-right">成交额</TableHead><TableHead className="text-right">费用</TableHead><TableHead className="text-right">已实现盈亏</TableHead></TableRow></TableHeader><TableBody>
+                  {tradeRows.length === 0 ? <TableEmpty colSpan={9} message={tradesLoading ? '正在读取成交记录' : '暂无成交记录'} /> : tradeRows.map((trade, index) => <TableRow key={String(trade.id ?? index)}><TableCell>{dateTime(trade.timestamp)}</TableCell><TableCell><strong className="font-mono text-[12px]" title={trade.symbol}>{displaySymbol(trade.symbol)}</strong></TableCell><TableCell><span className={cn('rounded px-1.5 py-0.5 text-[10px]', lower(trade.side) === 'buy' ? 'bg-destructive/10 text-destructive' : 'bg-success/10 text-success')}>{sideLabel(trade.side)}</span></TableCell><TableCell>{purposeLabel(trade.purpose)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.price, priceDigits(trade.symbol, trade.purpose))}</TableCell><TableCell className="text-right font-mono text-[12px]">{integer(trade.quantity)}</TableCell><TableCell className="text-right font-mono text-[12px]">{money(trade.amount ?? trade.notional)}</TableCell><TableCell className="text-right font-mono text-[12px]" title={feeBreakdownTitle(trade)}>{money(trade.total_fee ?? trade.fee)}</TableCell><TableCell className={cn('text-right font-mono text-[12px]', (trade.realized_pnl || 0) >= 0 ? 'text-destructive' : 'text-success')}>{trade.realized_pnl === undefined ? '—' : signedMoney(trade.realized_pnl)}</TableCell></TableRow>)}
+                </TableBody></Table>
+                {tradesTotal > 0 && (
+                  <div className="px-4 pb-3">
+                    <PaginationBar
+                      page={tradesData?.page ?? tradesPage}
+                      pageSize={tradesData?.page_size ?? tradesPageSize}
+                      total={tradesData?.total ?? tradesTotal}
+                      totalPages={tradesData?.total_pages ?? 0}
+                      onPageChange={setTradesPage}
+                      onPageSizeChange={(size) => { setTradesPageSize(size); setTradesPage(1); }}
+                      disabled={tradesLoading}
+                    />
+                  </div>
+                )}
+              </>
+            )}
           </Panel>
 
-          {(account.withdrawals?.length ?? 0) > 0 && (
-            <Panel className="mb-3" flush title="提现记录" description={`累计提现 ${money(account.total_withdrawn)} · ${account.withdrawals.length} 笔，均为从账户现金中真实取出（降低可买资金与权益）`} action={<CircleDollarSign className="size-4" />}>
+          {withdrawalsTotal > 0 && (
+            <Panel className="mb-3" flush title="提现记录" description={`累计提现 ${money(account.total_withdrawn)} · ${withdrawalsTotal} 笔，均为从账户现金中真实取出（降低可买资金与权益）`} action={<CircleDollarSign className="size-4" />}>
               <Table>
                 <TableHeader><TableRow><TableHead>日期</TableHead><TableHead className="text-right">提取金额</TableHead><TableHead>模式</TableHead><TableHead>方式</TableHead><TableHead className="text-right">当期盈利基准</TableHead><TableHead>触发来源</TableHead><TableHead className="text-right">提现后现金</TableHead></TableRow></TableHeader>
                 <TableBody>
-                  {account.withdrawals.map((withdrawal) => (
+                  {withdrawalRows.length === 0 ? <TableEmpty colSpan={7} message={withdrawalsLoading ? '正在读取提现记录' : '暂无提现记录'} /> : withdrawalRows.map((withdrawal) => (
                     <TableRow key={withdrawal.id}>
                       <TableCell>{shortDate(withdrawal.date)}</TableCell>
                       <TableCell className="text-right font-mono text-[12px] text-destructive">{money(withdrawal.amount)}</TableCell>
@@ -2453,12 +2851,23 @@ export default function PaperPage() {
                   ))}
                 </TableBody>
               </Table>
+              <div className="px-4 pb-3">
+                <PaginationBar
+                  page={withdrawalsData?.page ?? withdrawalsPage}
+                  pageSize={withdrawalsData?.page_size ?? withdrawalsPageSize}
+                  total={withdrawalsData?.total ?? withdrawalsTotal}
+                  totalPages={withdrawalsData?.total_pages ?? 0}
+                  onPageChange={setWithdrawalsPage}
+                  onPageSizeChange={(size) => { setWithdrawalsPageSize(size); setWithdrawalsPage(1); }}
+                  disabled={withdrawalsLoading}
+                />
+              </div>
             </Panel>
           )}
 
           <div className="mb-3 flex items-start gap-1.5 text-[10px] leading-4 text-muted-foreground"><CircleDollarSign className="mt-0.5 size-3.5 shrink-0" /><span>账户权益与盈亏均由本地后端仿真状态计算。模拟结果不代表实盘表现，也不构成收益承诺。</span></div>
 
-          <Panel className="mb-3" collapsible title={`交易规则 · ${rulesView === 'all' ? '全部板块对比' : (tradingRules?.board || '按标的加载')}`} description={rulesView === 'all' ? '创业板/科创板/沪深主板/ETF 口径并列对比；B股不在模拟交易范围；下单校验仍以当前标的所属板块为准' : (tradingRules ? (tradingRules.is_modeled_board ? tradingRules.rules.rule_basis : '合成标的无板块，回退「100股整数手 + ±20%」旧口径') : '输入 6 位标的代码后加载其板块交易规则')} action={<div className="flex items-center gap-2"><Segmented value={rulesView} onChange={(value) => setRulesView(value as 'current' | 'all')} options={[{ value: 'current', label: '当前标的' }, { value: 'all', label: '全部板块' }]} /><Button variant="outline" size="sm" onClick={() => setRulesOpen(!rulesOpen)}>{rulesOpen ? '收起' : '展开'}</Button></div>}>
+          <Panel className="mb-3" collapsible title={`交易规则 · ${rulesView === 'all' ? '全部板块对比' : (tradingRules?.board || '按标的加载')}`} description={rulesView === 'all' ? '创业板/科创板/沪深主板/ETF 口径并列对比；B股不在模拟交易范围；下单校验仍以当前标的所属板块为准' : (tradingRules ? (tradingRules.is_modeled_board ? tradingRules.rules.rule_basis : '合成标的无板块，回退「100股整数手 + ±20%」旧口径') : '输入 6 位标的代码后加载其板块交易规则')} action={<div className="flex items-center gap-2"><Segmented value={rulesView} onChange={(value) => setRulesView(value as 'current' | 'all')} options={[{ value: 'current', label: '当前标的' }, { value: 'all', label: '全部板块' }]} /></div>}>
             {rulesView === 'all' ? (
               allBoards.length === 0 ? <Loading label="正在加载板块规则全表" /> : (
                 <div className="grid gap-2">
@@ -2471,7 +2880,7 @@ export default function PaperPage() {
                       })}
                     </TableBody>
                   </Table>
-                  {rulesOpen && <div className="rounded-lg border border-warning/20 bg-warning/5 p-2.5 text-[11px]"><strong className="block text-warning">未建模项（如实标注，不伪称覆盖）</strong><ul className="mt-1 list-disc space-y-0.5 pl-4 text-muted-foreground">{(tradingRules?.not_modeled ?? []).map((item) => <li key={item}>{item}</li>)}</ul><small className="mt-1 block text-muted-foreground">规则依据：沪深交易所《交易规则》（2026年修订，2026-07-06 施行）分板块口径</small></div>}
+                  <div className="rounded-lg border border-warning/20 bg-warning/5 p-2.5 text-[11px]"><strong className="block text-warning">未建模项（如实标注，不伪称覆盖）</strong><ul className="mt-1 list-disc space-y-0.5 pl-4 text-muted-foreground">{(tradingRules?.not_modeled ?? []).map((item) => <li key={item}>{item}</li>)}</ul><small className="mt-1 block text-muted-foreground">规则依据：沪深交易所《交易规则》（2026年修订，2026-07-06 施行）分板块口径</small></div>
                 </div>
               )
             ) : !tradingRules ? (
@@ -2489,16 +2898,13 @@ export default function PaperPage() {
                     ['价格笼子', tradingRules.rules.cage_label],
                   ].map(([label, value]) => <div key={label} className="rounded-lg border bg-muted/30 px-2.5 py-2"><span className="block text-[10px] text-muted-foreground">{label}</span><strong className="block font-mono text-[12px]">{value}</strong>{label === '价格笼子' && tradingRules.price_cage && <small className="block text-[10px] text-muted-foreground">当前 {money(tradingRules.price_cage.lower)} ~ {money(tradingRules.price_cage.upper)} 元</small>}</div>)}
                 </div>
-                {rulesOpen && <div className="rounded-lg border border-warning/20 bg-warning/5 p-2.5 text-[11px]"><strong className="block text-warning">未建模项（如实标注，不伪称覆盖）</strong><ul className="mt-1 list-disc space-y-0.5 pl-4 text-muted-foreground">{tradingRules.not_modeled.map((item) => <li key={item}>{item}</li>)}</ul><small className="mt-1 block text-muted-foreground">规则依据：{tradingRules.rules.rule_basis}</small></div>}
+                <div className="rounded-lg border border-warning/20 bg-warning/5 p-2.5 text-[11px]"><strong className="block text-warning">未建模项（如实标注，不伪称覆盖）</strong><ul className="mt-1 list-disc space-y-0.5 pl-4 text-muted-foreground">{tradingRules.not_modeled.map((item) => <li key={item}>{item}</li>)}</ul><small className="mt-1 block text-muted-foreground">规则依据：{tradingRules.rules.rule_basis}</small></div>
               </div>
             )}
           </Panel>
         </>
       )}
 
-      <Panel className="mb-3" collapsible title="交易费用配置" description="按万分之自定义五项费率与最低佣金，可保存为全局默认或应用到当前模拟账户">
-        <FeeConfigPanel value={fees} onChange={setFees} accountId={account?.id} onAccountUpdated={(state) => { setAccount(state); toast.success('当前账户的费用配置已更新。'); }} />
-      </Panel>
 
       <ConfirmDialog
         open={pendingReset}

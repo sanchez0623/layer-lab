@@ -58,7 +58,11 @@ def test_full_api_workflow(tmp_path, monkeypatch):
     assert state["cursor"] == 1
     assert state["positions"][0]["total_qty"] == 100
     assert state["positions"][0]["sellable_qty"] == 0
-    assert state["trades"][0]["order_id"] == order_id
+    # 主状态只留计数，成交明细走分页端点。
+    assert "trades" not in state and state["trades_total"] == 1
+    trades = client.get(f"/api/paper/accounts/{account['id']}/trades").json()
+    assert trades["total"] == 1
+    assert trades["items"][0]["order_id"] == order_id
     current = client.get("/api/paper/accounts/current").json()
     assert current["id"] == account["id"]
     reset = client.post(f"/api/paper/accounts/{account['id']}/reset")
@@ -157,16 +161,23 @@ def test_cancel_order_only_affects_its_own_account(tmp_path, monkeypatch):
 
     cancelled = client.post(f"/api/paper/accounts/{target_id}/orders/{order_id}/cancel")
     assert cancelled.status_code == 200, cancelled.text
-    assert cancelled.json()["id"] == target_id
-    assert cancelled.json()["orders"][0]["status"] == "CANCELLED"
-    assert cancelled.json()["available_cash"] == cancelled.json()["cash"]
+    cancelled_body = cancelled.json()
+    assert cancelled_body["id"] == target_id
+    assert "orders" not in cancelled_body and cancelled_body["orders_total"] == 1
+    cancelled_orders = client.get(f"/api/paper/accounts/{target_id}/orders").json()["items"]
+    assert cancelled_orders[0]["status"] == "CANCELLED"
+    assert cancelled_body["available_cash"] == cancelled_body["cash"]
 
     unaffected = client.get(f"/api/paper/accounts/{other_id}").json()
-    assert unaffected["orders"][0]["status"] == "PENDING"
+    assert unaffected["orders_total"] == 1
+    unaffected_orders = client.get(f"/api/paper/accounts/{other_id}/orders").json()["items"]
+    assert unaffected_orders[0]["status"] == "PENDING"
 
     other_cancelled = client.post(f"/api/paper/accounts/{other_id}/orders/{other_order_id}/cancel")
     assert other_cancelled.status_code == 200
-    assert other_cancelled.json()["orders"][0]["status"] == "CANCELLED"
+    assert other_cancelled.json()["orders_total"] == 1
+    other_orders = client.get(f"/api/paper/accounts/{other_id}/orders").json()["items"]
+    assert other_orders[0]["status"] == "CANCELLED"
 
     repeat = client.post(f"/api/paper/accounts/{target_id}/orders/{order_id}/cancel")
     assert repeat.status_code == 400
@@ -311,9 +322,13 @@ def test_live_tick_fills_market_order_at_current_price(tmp_path, monkeypatch):
     tick = client.post(f"/api/paper/accounts/{account['id']}/live-tick", json={"symbol": "688200"})
     assert tick.status_code == 200, tick.text
     state = tick.json()
-    assert state["orders"][0]["status"] == "FILLED"
+    assert "orders" not in state and state["orders_total"] == 1
+    assert "trades" not in state and state["trades_total"] == 1
+    orders = client.get(f"/api/paper/accounts/{account['id']}/orders").json()["items"]
+    trades = client.get(f"/api/paper/accounts/{account['id']}/trades").json()["items"]
+    assert orders[0]["status"] == "FILLED"
     assert state["positions"][0]["last_price"] == 245.58
-    assert abs(state["trades"][0]["price"] - 245.58 * 1.0001) < 0.0001
+    assert abs(trades[0]["price"] - 245.58 * 1.0001) < 0.0001
 
 
 def test_live_tick_without_orders_reports_quote_not_holding(tmp_path, monkeypatch):
@@ -332,8 +347,11 @@ def test_live_tick_without_orders_reports_quote_not_holding(tmp_path, monkeypatc
     tick = client.post(f"/api/paper/accounts/{account['id']}/live-tick", json={"symbol": "688200"})
     assert tick.status_code == 200, tick.text
     state = tick.json()
-    assert state["orders"] == []
-    assert state["trades"] == []
+    assert "orders" not in state and state["orders_total"] == 0
+    assert "trades" not in state and state["trades_total"] == 0
+    assert "withdrawals" not in state and state["withdrawals_total"] == 0
+    assert client.get(f"/api/paper/accounts/{account['id']}/orders").json()["items"] == []
+    assert client.get(f"/api/paper/accounts/{account['id']}/trades").json()["items"] == []
     assert state["positions"] == []
     assert state["quotes"] == [{"symbol": "sh.688200", "last_price": 245.58}]
     assert state["market_value"] == 0.0

@@ -15,6 +15,8 @@ interface Props {
   onChange: (next: ScreenerConfig) => void;
   /** 漏斗轮动回测强制关闭财务深筛（避免联网 baostock + 未来数据），置灰开关。 */
   fundamentalLockedOff?: boolean;
+  /** 嵌入统一外壳（ParamSection）时置 true：不渲染自带 rounded-xl border bg-muted/25 p-3 外壳与内层标题。 */
+  bare?: boolean;
 }
 
 function Param({ label, hint, children }: { label: string; hint: string; children: ReactNode }) {
@@ -27,8 +29,45 @@ function Param({ label, hint, children }: { label: string; hint: string; childre
   );
 }
 
+/**
+ * 板块 chips 片段：父级可放进 `ParamSection.action`（规范 §3.4），
+ * 这样 `bare` 模式下默认位置不再重复渲染。至少保留一个板块。
+ */
+export function ScreenerBoardChips({
+  boards, onBoardsChange, className,
+}: {
+  boards: string[];
+  onBoardsChange: (boards: string[]) => void;
+  className?: string;
+}) {
+  const toggleBoard = (board: string) => {
+    const next = boards.includes(board) ? boards.filter((item) => item !== board) : [...boards, board];
+    if (next.length === 0) return;
+    onBoardsChange(next);
+  };
+  return (
+    <div className={cn('flex items-center gap-1.5', className)} title="板块决定每轮选股用哪个指数做 L0 大盘门，至少保留一个">
+      <span className="text-[11px] text-muted-foreground">板块</span>
+      {BOARD_OPTIONS.map((board) => {
+        const active = boards.includes(board);
+        return (
+          <button
+            key={board}
+            type="button"
+            className={cn('rounded-md border px-2 py-1 text-[11px] transition-colors', active ? 'border-primary/30 bg-accent text-accent-foreground' : 'bg-card text-muted-foreground hover:bg-muted')}
+            onClick={() => toggleBoard(board)}
+            aria-pressed={active}
+          >
+            {board}<small className="ml-1 font-mono text-[9px] opacity-70">{board === '创业板' ? 'sz.399006' : 'sh.000688'}</small>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** 选股漏斗参数面板；漏斗轮动回测与选股页共用同一套阈值语义（比率用小数，界面显示百分比）。 */
-export default function ScreenerConfigPanel({ value, onChange, fundamentalLockedOff = true }: Props) {
+export default function ScreenerConfigPanel({ value, onChange, fundamentalLockedOff = true, bare = false }: Props) {
   const patch = (patchValue: Partial<ScreenerConfig>) => onChange({ ...value, ...patchValue });
 
   const setRatio = (key: 'chg20_max' | 'week52_drawdown' | 'day_change_max', raw: string) => {
@@ -43,14 +82,6 @@ export default function ScreenerConfigPanel({ value, onChange, fundamentalLocked
     const parsed = Number(raw);
     if (!Number.isFinite(parsed)) return;
     patch({ [key]: parsed * 1e8 } as Partial<ScreenerConfig>);
-  };
-
-  const toggleBoard = (board: string) => {
-    const boards = value.boards.includes(board)
-      ? value.boards.filter((item) => item !== board)
-      : [...value.boards, board];
-    if (boards.length === 0) return;
-    patch({ boards });
   };
 
   const stages = [
@@ -122,30 +153,18 @@ export default function ScreenerConfigPanel({ value, onChange, fundamentalLocked
   ];
 
   return (
-    <div className="rounded-xl border bg-muted/25 p-3">
-      <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-2">
-          <span className="grid size-7 place-items-center rounded-md bg-accent text-accent-foreground"><SlidersHorizontal className="size-3.5" /></span>
-          <div><strong className="block text-[13px]">选股漏斗阈值</strong><small className="block text-[11px] text-muted-foreground">清仓后按 L0→L4 重新筛选，取当时第一名换票</small></div>
+    <div className={cn(!bare && 'rounded-xl border bg-muted/25 p-3')}>
+      {/* 内层标题只在自带外壳时渲染：bare 模式由外层 ParamSection 提供标题，
+          板块 chips 由父级放进 ParamSection.action（默认位置不重复渲染）。 */}
+      {!bare && (
+        <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2">
+            <span className="grid size-7 place-items-center rounded-md bg-accent text-accent-foreground"><SlidersHorizontal className="size-3.5" /></span>
+            <div><strong className="block text-[13px]">选股漏斗阈值</strong><small className="block text-[11px] text-muted-foreground">清仓后按 L0→L4 重新筛选，取当时第一名换票</small></div>
+          </div>
+          <ScreenerBoardChips boards={value.boards} onBoardsChange={(boards) => patch({ boards })} />
         </div>
-        <div className="flex items-center gap-1.5" title="板块决定每轮选股用哪个指数做 L0 大盘门，至少保留一个">
-          <span className="text-[11px] text-muted-foreground">板块</span>
-          {BOARD_OPTIONS.map((board) => {
-            const active = value.boards.includes(board);
-            return (
-              <button
-                key={board}
-                type="button"
-                className={cn('rounded-md border px-2 py-1 text-[11px] transition-colors', active ? 'border-primary/30 bg-accent text-accent-foreground' : 'bg-card text-muted-foreground hover:bg-muted')}
-                onClick={() => toggleBoard(board)}
-                aria-pressed={active}
-              >
-                {board}<small className="ml-1 font-mono text-[9px] opacity-70">{board === '创业板' ? 'sz.399006' : 'sh.000688'}</small>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      )}
 
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
         {stages.map((stage) => (
@@ -166,5 +185,4 @@ export default function ScreenerConfigPanel({ value, onChange, fundamentalLocked
     </div>
   );
 }
-
 

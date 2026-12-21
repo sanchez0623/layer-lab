@@ -719,7 +719,9 @@ def test_live_tick_tail_entry_fills_first_position(api, tmp_path, monkeypatch):
     first = client.post(f"/api/paper/accounts/{account['id']}/live-tick", json={"symbol": "688200"})
     assert first.status_code == 200, first.text
     state = first.json()
-    entries = [order for order in state["orders"] if order["reason"] == "尾盘首笔"]
+    assert "orders" not in state and state["orders_total"] == 1
+    orders = client.get(f"/api/paper/accounts/{account['id']}/orders").json()["items"]
+    entries = [order for order in orders if order["reason"] == "尾盘首笔"]
     assert len(entries) == 1
     assert entries[0]["execution_mode"] == "NEXT_BAR"
     assert entries[0]["status"] == "PENDING"
@@ -728,8 +730,10 @@ def test_live_tick_tail_entry_fills_first_position(api, tmp_path, monkeypatch):
     second = client.post(f"/api/paper/accounts/{account['id']}/live-tick", json={"symbol": "688200"})
     assert second.status_code == 200, second.text
     filled = second.json()
-    assert len(filled["trades"]) == 1
-    assert filled["trades"][0]["side"] == "BUY"
+    assert "trades" not in filled and filled["trades_total"] == 1
+    trades = client.get(f"/api/paper/accounts/{account['id']}/trades").json()["items"]
+    assert len(trades) == 1
+    assert trades[0]["side"] == "BUY"
     position = next(item for item in filled["positions"] if item["total_qty"] > 0)
     # 科创板 step=1：10万 / 245.58 = 407 股（板块感知取整，非旧版 100 股整手）
     assert position["permanent_qty"] == 407

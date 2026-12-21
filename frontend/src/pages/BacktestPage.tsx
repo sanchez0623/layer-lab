@@ -14,10 +14,10 @@ import {
 } from '../lib/format';
 import { toast } from 'sonner';
 import FeeConfigPanel from '../components/FeeConfigPanel';
-import ScreenerConfigPanel from '../components/ScreenerConfigPanel';
+import ScreenerConfigPanel, { ScreenerBoardChips } from '../components/ScreenerConfigPanel';
 import PaginationBar from '../components/PaginationBar';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty, TruncatedText } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FilterSelect, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, ParamSection, SectionToolbar, Segmented, SelectField, SwitchRow, SyntheticNotice, TableEmpty, TruncatedText } from '../components/Ui';
 import SearchInput from '../components/SearchInput';
 import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import BatchResultsPanel from '../components/BatchResultsPanel';
@@ -41,6 +41,9 @@ import { applyPresetToForm, buildPresetPayload, isPresetDirty, presetSignature }
 import { EMPTY_TRADE_FILTERS, PURPOSE_FILTER_OPTIONS, SIDE_FILTER_OPTIONS, matchesTradeFilters, tradeFilterActive } from '../lib/recordFilters';
 import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
+import { BACKTEST_SECTIONS, SECTION_META, sectionOfField } from '../lib/paramSections';
+import type { SectionId } from '../lib/paramSections';
+import { useSectionState } from '../lib/sectionState';
 import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Rolling3yPoint, Rolling3yResponse, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
 /** 弱势补位 ETF 候选（可多选）；首次回测若本地无缓存会自动联网补采日线。 */
@@ -435,8 +438,24 @@ const readBatchHashId = (): string | undefined => {
     ? decodeURIComponent(segments[2]) : undefined;
 };
 
+/** 加仓模式 → 收起态摘要短标签（与 InstallmentPatternPicker 四选一一致）。 */
+const installmentPatternLabel: Record<string, string> = {
+  tier_increasing: '少到多',
+  tier_decreasing: '多到少',
+  tier_flat: '平均加仓',
+  uniform: '全档统一',
+};
+
+/** 分组图标：从注册表取对应 Lucide 图标（id 含连字符，不能直接写成 JSX 成员表达式）。 */
+function SectionIcon({ id }: { id: SectionId }) {
+  const Icon = SECTION_META[id].icon;
+  return <Icon className="size-4" />;
+}
+
 export default function BacktestPage({ initialReportId, initialBatchJobId }: { initialReportId?: string; initialBatchJobId?: string } = {}) {
   const [config, setConfig] = useState<StrategyConfig>(fallbackConfig);
+  // 参数分组折叠态：按规范 §4 由 useSectionState 托管（localStorage 持久化，scope=backtest）。
+  const sections = useSectionState('backtest', BACKTEST_SECTIONS);
   const [fees, setFees] = useState<FeeConfig>(defaultFeeConfig);
   const [name, setName] = useState(DEFAULT_EXPERIMENT_NAME);
   const [initialCash, setInitialCash] = useState(4000000);
@@ -446,7 +465,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [batchLoading, setBatchLoading] = useState(false);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
-  const [advanced, setAdvanced] = useState(false);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -543,14 +561,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   const [randomBoards, setRandomBoards] = useState<string[]>(DEFAULT_RANDOM_BOARDS);
   const [randomSeed, setRandomSeed] = useState<number | ''>('');
   const [indexGate, setIndexGate] = useState<BacktestIndexGate>('auto');
-  // 手工族（固定标的 / 随机选股）共用日期、资金、配置、大盘门与策略参数折叠等行为。
+  // 手工族（固定标的 / 随机选股）共用日期、资金、配置与大盘门等行为。
   const isManualFamily = backtestMode !== 'funnel';
   const pickMode: 'symbol' | 'random' = backtestMode === 'random' ? 'random' : 'symbol';
   // 日期是否由个股数据区间自动填入（用户手改后置 false，仅用于灰字提示）。
   const [datesAutoFilled, setDatesAutoFilled] = useState(false);
-  // 策略参数折叠：自动选股默认展开、手工选股默认收起（用户手动点过之后不再被模式切换改回去）。
-  const [strategyOpen, setStrategyOpen] = useState(true);
-  const strategyTouchedRef = useRef(false);
   // ---------- 回测配置预设（config + fees + screener 三件套） ----------
   const [presets, setPresets] = useState<BacktestConfigPreset[]>([]);
   const [presetsLoading, setPresetsLoading] = useState(false);
@@ -587,6 +602,37 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     lastIssueToastRef.current = key;
     toast.error(firstConfigIssueText, { duration: 5000 });
   }, [firstConfigIssueField, firstConfigIssue, firstConfigIssueText]);
+
+  /** 分组错误计数：SECTION_META[id].fields 中命中 configIssues 的字段数（规范 §3.3 第 3 条）。 */
+  const sectionErrorCount = (id: SectionId): number =>
+    SECTION_META[id].fields.filter((field) => field in configIssues).length;
+
+  /** 提交校验失败：展开所有出错分组，并滚动到首个错误字段（规范 §3.3 第 5 条）。 */
+  const expandIssuesAndScroll = () => {
+    const fields = Object.keys(configIssues) as (keyof StrategyConfig)[];
+    const errorSections = Array.from(new Set(
+      fields.map((field) => sectionOfField[field]).filter((id): id is SectionId => Boolean(id)),
+    ));
+    if (errorSections.length > 0) sections.expand(errorSections);
+    const field = firstConfigIssueField;
+    if (!field) return;
+    const message = configIssues[field] ?? '';
+    const sectionId = sectionOfField[field];
+    const scrollToIssue = (attempt: number) => {
+      const scope = sectionId ? document.getElementById(`param-section-${sectionId}`) : null;
+      if (!scope) return;
+      const errorEls = Array.from(scope.querySelectorAll<HTMLElement>('small.text-destructive'));
+      // Field 的错误 red 字带 title=原始错误文案：优先命中首个出错字段所在的红字，否则取该组第一条红字。
+      const target = errorEls.find((el) => el.getAttribute('title') === message) ?? errorEls[0];
+      if (!target && attempt < 4) {
+        window.setTimeout(() => scrollToIssue(attempt + 1), 60);
+        return;
+      }
+      (target ?? scope).scrollIntoView({ block: 'center' });
+    };
+    // 展开是异步渲染：等一帧让收起的内容挂载后再定位错误字段。
+    window.requestAnimationFrame(() => scrollToIssue(0));
+  };
 
   // ---------- 手工选股：代码 → 个股资料（名称 / 板块 / 区间 / 可回测性） ----------
   // 只在手工模式下请求；输入过程不发请求，失焦 / Enter 提交的 6 位代码才拉。
@@ -646,7 +692,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setError('');
     // 日期保留不动，只清掉「自动填入」提示（不同取票方式的自动填来源不同，避免提示文案误导）。
     setDatesAutoFilled(false);
-    if (!strategyTouchedRef.current) setStrategyOpen(false);
   };
 
   /** 切换自动选股 / 手工选股（作业在途时禁用，避免中途改变回测语义）。 */
@@ -658,13 +703,10 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       if (isManualFamily) return;
       const next = manualPickModeRef.current;
       setBacktestMode(next);
-      if (!strategyTouchedRef.current) setStrategyOpen(false);
       return;
     }
     if (backtestMode === 'funnel') return;
     setBacktestMode('funnel');
-    // 用户没手动折叠过时才跟随模式给默认（手工收起策略参数，自动展开）。
-    if (!strategyTouchedRef.current) setStrategyOpen(true);
   };
 
   // ---------- 回测配置预设：加载 / 应用 / 保存 / 改名 / 删除 / 从报告生成 ----------
@@ -706,7 +748,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     setConfig({ ...applied.config, ...feeConfigToStrategyPatch(applied.fees) });
     setFees(applied.fees);
     setScreener(applied.screener);
-    setAdvanced(false);
   };
 
   /** 打开「保存当前为配置 / 另存为新配置」命名弹窗。 */
@@ -914,14 +955,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         const draftPresetId = draft.preset_id;
         const presetExists = Boolean(draftPresetId && presetResponse?.items?.some((item) => item.id === draftPresetId));
         setSelectedPresetId(presetExists && draftPresetId ? draftPresetId : '');
-        // 策略参数折叠默认值：自动选股展开 / 手工族收起。
-        if (!strategyTouchedRef.current) setStrategyOpen(restoredMode === 'funnel');
       } else if (resetForm) {
         // 「恢复默认」：表单字段一并回到出厂状态（删草稿不删预设，预设列表保留）。
         setName(DEFAULT_EXPERIMENT_NAME);
         setStartDate('');
         setEndDate('');
-        setAdvanced(false);
         setAccounts(normalizeAccounts(DEFAULT_ACCOUNTS));
         setBacktestMode('funnel');
         manualPickModeRef.current = 'manual';
@@ -931,7 +969,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         setIndexGate('auto');
         setDatesAutoFilled(false);
         setSelectedPresetId('');
-        if (!strategyTouchedRef.current) setStrategyOpen(true);
       }
       // 漏斗轮动回测：用后端选股默认阈值打底（失败不阻塞，沿用本地 fallbackScreener）。
       // 有草稿时草稿字段优先级最高，避免异步默认值把用户改过的阈值覆盖掉。
@@ -1126,7 +1163,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
   };
 
   const run = async () => {
-    if (configInvalid) { setError(`配置有误：${firstConfigIssueText}`); return; }
+    if (configInvalid) { setError(`配置有误：${firstConfigIssueText}`); expandIssuesAndScroll(); return; }
     if (startDate && endDate && startDate > endDate) { setError('开始日期不能晚于结束日期，请调整回测区间。'); return; }
     if (!Number.isFinite(initialCash) || initialCash <= 0) { setError('初始资金必须大于 0。'); return; }
     let nextAccounts: BacktestAccountConfig[] = [];
@@ -1187,7 +1224,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
   // 把当前回测配置（策略字段 + 费率）整套应用到模拟盘「当前账户」，下一根 K 起生效。
   const applyToPaper = async () => {
-    if (configInvalid) { setError(`配置有误：${firstConfigIssueText}`); return; }
+    if (configInvalid) { setError(`配置有误：${firstConfigIssueText}`); expandIssuesAndScroll(); return; }
     setApplying(true);
     setError('');
     try {
@@ -1608,7 +1645,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       setRandomSeed(typeof seed === 'number' && Number.isFinite(seed) ? seed : '');
       setIndexGate(indexGateFromReport(info.index_gate));
       setDatesAutoFilled(false);
-      if (!strategyTouchedRef.current) setStrategyOpen(false);
     } else if (targetIsManual) {
       const info = target.data_info as ManualReportDataInfo;
       const restoredSymbol = Array.isArray(info.symbols) && info.symbols[0] ? displaySymbol(info.symbols[0]) : '';
@@ -1617,14 +1653,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       setManualSymbol(restoredSymbol);
       setIndexGate(indexGateFromReport(info.index_gate));
       setDatesAutoFilled(false);
-      if (!strategyTouchedRef.current) setStrategyOpen(false);
     } else {
       setBacktestMode('funnel');
-      if (!strategyTouchedRef.current) setStrategyOpen(true);
     }
     // 带入的是一份新参数组合，不再对应任何已保存预设（选预设只覆盖三件套，模式/标的由报告决定）。
     setSelectedPresetId('');
-    setAdvanced(false);
     setWorkspaceTab('run');
     toast.success(`已把报告「${target.name}」的参数带入回测配置，可直接运行或微调。`);
   };
@@ -2054,6 +2087,28 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     />
   );
 
+  // 各分组收起态摘要（规范 §3.3 第 4 条）：展示当前值（默认值只在摘要里体现），展开态不显示避免重复。
+  const withdrawMode = config.withdraw_mode ?? 'none';
+  const sectionSummaries: Record<SectionId, string> = {
+    t: `净利 ${percent(config.t_target_net_spread ?? 0.03, 1)} · ${config.t_exit_cutoff_day ?? 'T+1'} ${config.t_exit_cutoff ?? '14:50'} · 振幅 ≥ ${percent(config.t_min_amplitude ?? 0.04, 1)}`,
+    'reverse-t': `逆 T ${config.enable_reverse_t ? '开' : '关'} · 回补 ${percent(config.reverse_t_target_net_spread ?? 0.012, 1)} · ${config.reverse_t_exit_cutoff ?? '14:50'}`,
+    installment: `模式 ${installmentPatternLabel[effectivePattern(config)] ?? effectivePattern(config)} · 口径 ${(config.installment_scale_mode ?? 'fixed') === 'equity' ? '按权益等比' : '绝对金额'}`,
+    'take-profit': `价格轨 ${percent(config.price_take_profit ?? 0.15, 1)} / 账户轨 ${percent(config.account_take_profit ?? 0.15, 1)} · Trailing ${config.trailing_take_profit_enabled ? '开' : '关'}`,
+    holding: `${config.max_holding_mode === 'tp_override' ? `超期降阈 ${percent(config.holding_tp_override ?? 0.03, 1)}` : '未 arm 即清'} · ${config.max_holding_days != null ? `${config.max_holding_days} 日` : '超期不限'} · ${config.force_exit_holding_days ? `强平 ${config.force_exit_holding_days} 日` : '强平不限'}`,
+    'stop-loss': config.stop_loss_mode === 'atr'
+      ? `ATR ${config.stop_loss_atr_mult ?? 2}× · 幅度 ${percent(config.stop_loss_atr_floor ?? 0.10, 1)}~${percent(config.stop_loss_atr_cap ?? 0.25, 1)}`
+      : `固定止损 ${(config.stop_loss_pct ?? 0) === 0 ? '关闭' : percent(config.stop_loss_pct ?? 0, 1)}`,
+    'risk-volume': `口径 ${config.risk_volume_caliber ?? 'annualized'} · 阈值 ${percent(config.risk_volume_ratio ?? 0.8, 0)}`,
+    'etf-beta': `${config.etf_symbol ?? 'sz.159915'} · ${percent(config.etf_position_pct ?? 0.2, 0)} · ${config.etf_entry_ma_days ?? 60}/${config.etf_exit_ma_days ?? 20} 日线${config.etf_beta_enabled ? '' : ' · 关'}`,
+    repo: `${config.idle_cash_repo_enabled ? '开' : '关'} · 年化 ${percent(config.repo_yield_min ?? 0.01, 2)}~${percent(config.repo_yield_max ?? 0.015, 2)}`,
+    withdraw: withdrawMode === 'none'
+      ? '提现关闭'
+      : `${withdrawMode === 'monthly' ? '每月提现' : '每笔提现'} · ${config.withdraw_method === 'fixed' ? `固定 ${config.withdraw_fixed_amount ?? 5000} 元` : percent(config.withdraw_ratio ?? 0.2, 0)}`,
+    friction: `佣金万${Number(fees.commission_rate.toFixed(3))} · 滑点 ${config.slippage_bps}bps${config.slippage_model === 'impact' ? '（冲击模型）' : ''}`,
+    screener: `板块 ${screener.boards.join(' / ') || '未选'} · 排除 ST ${screener.exclude_st ? '是' : '否'}`,
+    accounts: `${accounts.length}/${MAX_ACCOUNTS} 个账户 · ${accounts.map((account) => account.name || '未命名').join(' / ')}`,
+  };
+
   return (
     <div className="animate-[page-in_.22s_ease-out]">
       <PageHeader
@@ -2072,34 +2127,29 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
         </TabsList>
 
         {workspaceTab === 'run' && (
-          <Panel className="mb-3" flush>
+          <Panel
+            className="mb-3"
+            flush
+            title="实验配置"
+            description={backtestMode === 'manual'
+              ? '手工选股 · 固定标的：输入双创代码自动带出名称 / 板块 / 数据区间，起始日即建首仓。'
+              : backtestMode === 'random'
+                ? '手工选股 · 随机选股：每一轮平仓后从所选双创板块随机选一只标的，起始日即建首仓。'
+                : '漏斗轮动回测：清仓后重跑选股漏斗换票；定义数据边界与交易摩擦，再启动本地回测。'}
+            action={(
+              <Segmented
+                ariaLabel="选股方式"
+                value={isManualFamily ? 'manual' : 'funnel'}
+                disabled={jobActive}
+                onChange={switchBacktestMode}
+                options={[
+                  { value: 'funnel', label: '自动选股', icon: <Layers3 className="size-3" /> },
+                  { value: 'manual', label: '手工选股', icon: <Sparkles className="size-3" /> },
+                ]}
+              />
+            )}
+          >
             <form onSubmit={(event) => { event.preventDefault(); void run(); }} noValidate className="p-4">
-              <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-center gap-2.5">
-                  <span className="grid size-7 place-items-center rounded-md bg-accent font-mono text-[11px] text-accent-foreground">01</span>
-                  <div>
-                    <h2 className="text-[15px] font-semibold">实验配置</h2>
-                    <p className="text-[12px] text-muted-foreground">
-                      {backtestMode === 'manual'
-                        ? '手工选股 · 固定标的：输入双创代码自动带出名称 / 板块 / 数据区间，起始日即建首仓。'
-                        : backtestMode === 'random'
-                          ? '手工选股 · 随机选股：每一轮平仓后从所选双创板块随机选一只标的，起始日即建首仓。'
-                          : '漏斗轮动回测：清仓后重跑选股漏斗换票；定义数据边界与交易摩擦，再启动本地回测。'}
-                    </p>
-                  </div>
-                </div>
-                <Segmented
-                  ariaLabel="选股方式"
-                  value={isManualFamily ? 'manual' : 'funnel'}
-                  disabled={jobActive}
-                  onChange={switchBacktestMode}
-                  options={[
-                    { value: 'funnel', label: '自动选股', icon: <Layers3 className="size-3" /> },
-                    { value: 'manual', label: '手工选股', icon: <Sparkles className="size-3" /> },
-                  ]}
-                />
-              </div>
-
               {backtestMode === 'funnel' ? (
                 <div className="grid gap-2">
                   <FormGrid>
@@ -2121,8 +2171,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <NumberInput unit="CNY" min={1} step={10000} precision={0} value={initialCash} onChange={(value) => { const parsed = Number(value); setInitialCash(Number.isFinite(parsed) ? parsed : 0); }} />
                     </Field>
                   </FormGrid>
-                  <div className="rounded-xl border bg-muted/25 p-3">
-                    <span className="mb-1 block text-[12px] font-semibold text-foreground/80">回测配置</span>
+                  {/* 与手工选股卡内的回测配置块同款纯布局：不再套旧卡片外壳（旧壳统一由 ParamSection 提供）。 */}
+                  <div className="mt-1 w-full">
+                    <span className="mb-1 block text-[13px] font-medium leading-5 text-foreground/80">回测配置</span>
                     {configPickerNode}
                   </div>
                 </div>
@@ -2160,21 +2211,33 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
               )}
 
               <div className="mt-2 grid gap-2">
-                <button type="button" className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-left text-[12px] font-medium text-foreground/80 hover:bg-muted/40" onClick={() => { strategyTouchedRef.current = true; setStrategyOpen(!strategyOpen); }} aria-expanded={strategyOpen}>
-                  <span className="inline-flex items-center gap-2"><Gauge className="size-3.5" />策略参数（做 T / 加仓 / 止盈 / 止损 / ETF / 逆回购 / 提现 / 交易摩擦）</span>
-                  <span className="inline-flex items-center gap-2 text-[10px] font-normal text-muted-foreground">
-                    {isManualFamily && !strategyOpen ? '手工模式默认收起' : null}
-                    {strategyOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-                  </span>
-                </button>
-                {strategyOpen && (
-                <div className="grid gap-2">
-                {/* 做 T 分组：启停 + 七个准入门槛/退出参数 */}
-                <div className="rounded-xl border bg-muted/25 p-3">
-                  <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">做 T（日内做差价）</strong>
-                  <SwitchRow label="启用做 T" description="可选，不占用 16 笔序列" checked={config.enable_t} onCheckedChange={(checked) => updateConfig('enable_t', checked)} />
-                  {config.enable_t && (
-                    <FormGrid className="mt-2">
+                <SectionToolbar
+                  allOpen={sections.allOpen}
+                  allCollapsed={sections.allCollapsed}
+                  onExpandAll={sections.expandAll}
+                  onCollapseAll={sections.collapseAll}
+                  hint={`${BACKTEST_SECTIONS.length} 组 · 已展开 ${BACKTEST_SECTIONS.filter((id) => sections.isOpen(id)).length} 组`}
+                />
+
+                {/* 1. 做 T（日内做差价） */}
+                <ParamSection
+                  id="t"
+                  title={SECTION_META.t.title}
+                  icon={<SectionIcon id="t" />}
+                  description="日内做差价：净利达到阈值即平 T，可选不占用 16 笔序列。"
+                  summary={sectionSummaries.t}
+                  action={(
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      <span>启用</span>
+                      <Switch aria-label="启用做 T" checked={config.enable_t} onCheckedChange={(checked) => updateConfig('enable_t', checked)} />
+                    </span>
+                  )}
+                  errorCount={sectionErrorCount('t')}
+                  open={sections.isOpen('t')}
+                  onOpenChange={(next) => sections.setOpen('t', next)}
+                >
+                  <fieldset disabled={!config.enable_t} className="m-0 min-w-0 border-0 p-0">
+                    <FormGrid>
                       <Field label="做 T 净利止盈（%）" hint="扣完成本后净赚该幅度即平 T" error={configIssues.t_target_net_spread}>
                         <NumberInput unit="%" min={0} max={100} step={0.1} value={Number(((config.t_target_net_spread ?? 0.03) * 100).toFixed(2))} onChange={(value) => updateConfig('t_target_net_spread', Number(value) / 100)} />
                       </Field>
@@ -2209,44 +2272,67 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <NumberInput unit="次" min={1} max={20} step={1} value={config.t_daily_count ?? 1} onChange={(value) => updateConfig('t_daily_count', Number(value))} />
                       </Field>
                     </FormGrid>
-                  )}
-                  {/* 逆 T 子块：先卖后买（高位高抛一笔可卖底仓、价格回补到位再买回），与正 T 相互独立 */}
-                  <div className="mt-3 border-t pt-3">
-                    <SwitchRow label="启用逆 T（先卖后买）" description="开启后高位高抛一笔可卖底仓、价格回落到回补阈值再买回；与正 T 相互独立" checked={config.enable_reverse_t ?? false} onCheckedChange={(checked) => updateConfig('enable_reverse_t', checked)} />
-                    {config.enable_reverse_t && (
-                      <FormGrid className="mt-2">
-                        <Field label="逆 T 净利回补阈值（%）" hint="高抛后价格回落该幅度即买回（0~100%，不含两端）" error={configIssues.reverse_t_target_net_spread}>
-                          <NumberInput unit="%" min={0.1} max={99.9} step={0.1} value={Number(((config.reverse_t_target_net_spread ?? 0.012) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_target_net_spread', Number(value) / 100)} />
-                        </Field>
-                        <Field label="逆 T 缺口腿止损（%）" hint="缺口腿较高抛价回撤到该幅度即止损买回（-100~0，0 = 关闭，负值 = 止损比例）" error={configIssues.reverse_t_stop_loss_pct}>
-                          <NumberInput unit="%" min={-100} max={0} step={0.1} value={Number(((config.reverse_t_stop_loss_pct ?? -0.015) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_stop_loss_pct', Number(value) / 100)} />
-                        </Field>
-                        <Field label="逆 T 尾盘截止时间" hint="到点仍未买回则尾盘无条件买回" error={configIssues.reverse_t_exit_cutoff}>
-                          <Input type="time" step={300} value={config.reverse_t_exit_cutoff ?? '14:50'} onChange={(event) => updateConfig('reverse_t_exit_cutoff', event.target.value)} />
-                        </Field>
-                        <Field label="逆 T 入场窗口下限" hint="高抛入场窗口下限（HH:MM），上界固定 14:00；清空 = 不限制" error={configIssues.reverse_t_entry_start}>
-                          <Input type="time" step={300} value={config.reverse_t_entry_start ?? ''} onChange={(event) => updateConfig('reverse_t_entry_start', event.target.value === '' ? null : event.target.value)} />
-                        </Field>
-                        <Field label="逆 T 高位触发涨幅（%）" hint="当日涨幅达到该幅度才触发高抛（0~100%，0 = 关闭该项）" error={configIssues.reverse_t_rally_pct}>
-                          <NumberInput unit="%" min={0} max={100} step={0.1} value={Number(((config.reverse_t_rally_pct ?? 0.02) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_rally_pct', Number(value) / 100)} />
-                        </Field>
-                        <Field label="逆 T 每日次数" hint="一个交易日内最多逆 T 回合数（1~20，默认 1）" error={configIssues.reverse_t_daily_count}>
-                          <NumberInput unit="次" min={1} max={20} step={1} value={config.reverse_t_daily_count ?? 1} onChange={(value) => updateConfig('reverse_t_daily_count', Number(value))} />
-                        </Field>
-                        <Field label="逆 T 缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" error={configIssues.reverse_t_max_gap_ratio}>
-                          <NumberInput unit="%" min={1} max={100} step={5} value={Number(((config.reverse_t_max_gap_ratio ?? 0.5) * 100).toFixed(0))} onChange={(value) => updateConfig('reverse_t_max_gap_ratio', Number(value) / 100)} />
-                        </Field>
-                        <Field label="逆 T 当日亏损熔断（%）" hint="当日逆 T 亏损达到该幅度即暂停逆 T（-100~0 且不为 0，负值）；留空 = 关闭熔断" error={configIssues.reverse_t_daily_loss_cap}>
-                          <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder="留空=关闭" value={config.reverse_t_daily_loss_cap == null ? '' : Number((config.reverse_t_daily_loss_cap * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_daily_loss_cap', value === '' ? null : Number(value) / 100)} />
-                        </Field>
-                      </FormGrid>
-                    )}
-                  </div>
-                </div>
+                  </fieldset>
+                </ParamSection>
 
-                {/* 加仓分组 */}
-                <div className="rounded-xl border bg-muted/25 p-3">
-                  <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">加仓</strong>
+                {/* 2. 逆 T（先卖后买） */}
+                <ParamSection
+                  id="reverse-t"
+                  title={SECTION_META['reverse-t'].title}
+                  icon={<SectionIcon id="reverse-t" />}
+                  description="先卖后买：高位高抛一笔可卖底仓，价格回落到回补阈值再买回；与正 T 相互独立。"
+                  summary={sectionSummaries['reverse-t']}
+                  action={(
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      <span>启用</span>
+                      <Switch aria-label="启用逆 T" checked={config.enable_reverse_t ?? false} onCheckedChange={(checked) => updateConfig('enable_reverse_t', checked)} />
+                    </span>
+                  )}
+                  errorCount={sectionErrorCount('reverse-t')}
+                  open={sections.isOpen('reverse-t')}
+                  onOpenChange={(next) => sections.setOpen('reverse-t', next)}
+                >
+                  <fieldset disabled={!(config.enable_reverse_t ?? false)} className="m-0 min-w-0 border-0 p-0">
+                    <FormGrid>
+                      <Field label="逆 T 净利回补阈值（%）" hint="高抛后价格回落该幅度即买回（0~100%，不含两端）" error={configIssues.reverse_t_target_net_spread}>
+                        <NumberInput unit="%" min={0.1} max={99.9} step={0.1} value={Number(((config.reverse_t_target_net_spread ?? 0.012) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_target_net_spread', Number(value) / 100)} />
+                      </Field>
+                      <Field label="逆 T 缺口腿止损（%）" hint="缺口腿较高抛价回撤到该幅度即止损买回（-100~0，0 = 关闭，负值 = 止损比例）" error={configIssues.reverse_t_stop_loss_pct}>
+                        <NumberInput unit="%" min={-100} max={0} step={0.1} value={Number(((config.reverse_t_stop_loss_pct ?? -0.015) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_stop_loss_pct', Number(value) / 100)} />
+                      </Field>
+                      <Field label="逆 T 尾盘截止时间" hint="到点仍未买回则尾盘无条件买回" error={configIssues.reverse_t_exit_cutoff}>
+                        <Input type="time" step={300} value={config.reverse_t_exit_cutoff ?? '14:50'} onChange={(event) => updateConfig('reverse_t_exit_cutoff', event.target.value)} />
+                      </Field>
+                      <Field label="逆 T 入场窗口下限" hint="高抛入场窗口下限（HH:MM），上界固定 14:00；清空 = 不限制" error={configIssues.reverse_t_entry_start}>
+                        <Input type="time" step={300} value={config.reverse_t_entry_start ?? ''} onChange={(event) => updateConfig('reverse_t_entry_start', event.target.value === '' ? null : event.target.value)} />
+                      </Field>
+                      <Field label="逆 T 高位触发涨幅（%）" hint="当日涨幅达到该幅度才触发高抛（0~100%，0 = 关闭该项）" error={configIssues.reverse_t_rally_pct}>
+                        <NumberInput unit="%" min={0} max={100} step={0.1} value={Number(((config.reverse_t_rally_pct ?? 0.02) * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_rally_pct', Number(value) / 100)} />
+                      </Field>
+                      <Field label="逆 T 每日次数" hint="一个交易日内最多逆 T 回合数（1~20，默认 1）" error={configIssues.reverse_t_daily_count}>
+                        <NumberInput unit="次" min={1} max={20} step={1} value={config.reverse_t_daily_count ?? 1} onChange={(value) => updateConfig('reverse_t_daily_count', Number(value))} />
+                      </Field>
+                      <Field label="逆 T 缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" error={configIssues.reverse_t_max_gap_ratio}>
+                        <NumberInput unit="%" min={1} max={100} step={5} value={Number(((config.reverse_t_max_gap_ratio ?? 0.5) * 100).toFixed(0))} onChange={(value) => updateConfig('reverse_t_max_gap_ratio', Number(value) / 100)} />
+                      </Field>
+                      <Field label="逆 T 当日亏损熔断（%）" hint="当日逆 T 亏损达到该幅度即暂停逆 T（-100~0 且不为 0，负值）；留空 = 关闭熔断" error={configIssues.reverse_t_daily_loss_cap}>
+                        <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder="留空=关闭" value={config.reverse_t_daily_loss_cap == null ? '' : Number((config.reverse_t_daily_loss_cap * 100).toFixed(2))} onChange={(value) => updateConfig('reverse_t_daily_loss_cap', value === '' ? null : Number(value) / 100)} />
+                      </Field>
+                    </FormGrid>
+                  </fieldset>
+                </ParamSection>
+
+                {/* 3. 加仓（16 笔） */}
+                <ParamSection
+                  id="installment"
+                  title={SECTION_META.installment.title}
+                  icon={<SectionIcon id="installment" />}
+                  description="16 笔加仓曲线与 A3 严格度、金额规模口径与浮盈回撤加仓节流。"
+                  summary={sectionSummaries.installment}
+                  errorCount={sectionErrorCount('installment')}
+                  open={sections.isOpen('installment')}
+                  onOpenChange={(next) => sections.setOpen('installment', next)}
+                >
                   {/* v3.19：金额曲线与 A3 严格度合并为四选一（替代旧开关） */}
                   <InstallmentPatternPicker
                     value={effectivePattern(config)}
@@ -2279,42 +2365,65 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <NumberInput unit="交易日" min={1} max={20} step={1} value={config.right_drawdown_gap_days ?? 2} onChange={(value) => updateConfig('right_drawdown_gap_days', Number(value))} />
                     </Field>
                   </FormGrid>
-                </div>
+                </ParamSection>
 
-                {/* 止盈分组 */}
-                <div className="rounded-xl border bg-muted/25 p-3">
-                  <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">止盈</strong>
-                  {/* 方案A 两段式止盈：浮盈到价格轨止盈（默认15%）后转 trailing；关闭 = 旧的到点即清仓 */}
-                  <div className="mt-2 rounded-lg border bg-card p-3">
-                    <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">开关与配套参数</strong>
-                    <SwitchRow label="达标转 Trailing（两段式止盈）" description="开启后：浮盈达到价格轨止盈（默认15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓。关闭 = 到点即一次性清仓（旧行为）" checked={Boolean(config.trailing_take_profit_enabled)} onCheckedChange={(checked) => updateConfig('trailing_take_profit_enabled', checked)} />
-                  {config.trailing_take_profit_enabled && (
-                    <>
-                      <FormGrid className="mt-2">
-                        <Field label="Trailing 回撤清仓（%）" hint="转 trailing 后，从浮盈峰值回撤该比例即清仓（0~100，不含 0）。默认 6%；ATR 自适应时作为下限" error={configIssues.trailing_drawdown_pct}>
-                          <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_drawdown_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_drawdown_pct', Number(value) / 100)} />
-                        </Field>
-                        <Field
-                          label="回撤上限（%）"
-                          hint="ATR 自适应时阈值最高到此（默认 15%），须大于回撤清仓（下限）"
-                          error={configIssues.trailing_atr_cap}
-                          action={<InlineSwitch checked={Boolean(config.trailing_atr_adaptive)} onCheckedChange={(checked) => updateConfig('trailing_atr_adaptive', checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" />}
-                        >
-                          <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_atr_cap ?? 0.15) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_atr_cap', Number(value) / 100)} />
-                        </Field>
-                      </FormGrid>
-                    </>
+                {/* 4. 止盈（价格轨 / 账户轨 / Trailing） */}
+                <ParamSection
+                  id="take-profit"
+                  title={SECTION_META['take-profit'].title}
+                  icon={<SectionIcon id="take-profit" />}
+                  description="浮盈达价格轨或账户轨阈值即清仓；可选达标转 Trailing，跟踪峰值回撤。"
+                  summary={sectionSummaries['take-profit']}
+                  action={(
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      <span>启用</span>
+                      <Switch aria-label="达标转 Trailing" checked={Boolean(config.trailing_take_profit_enabled)} onCheckedChange={(checked) => updateConfig('trailing_take_profit_enabled', checked)} />
+                    </span>
                   )}
-                  </div>
-                  <div className="mt-2 rounded-lg border bg-card p-3">
-                    <strong className="mb-2 block text-[11px] font-semibold text-foreground/70">其他参数</strong>
-                    <FormGrid>
+                  errorCount={sectionErrorCount('take-profit')}
+                  open={sections.isOpen('take-profit')}
+                  onOpenChange={(next) => sections.setOpen('take-profit', next)}
+                >
+                  <FormGrid>
                     <Field label="价格轨止盈（%）" hint="持仓浮盈达到该幅度即清仓（默认 15%）；超期降阈也以该值为基准" error={configIssues.price_take_profit}>
                       <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.price_take_profit ?? 0.15) * 100).toFixed(2))} onChange={(value) => updateConfig('price_take_profit', Number(value) / 100)} />
                     </Field>
-                    <Field label="账户轨止盈（%）" hint="账户口径浮盈达到该幅度即清仓（默认 15%）；当前清仓判定沿用价格轨阈值" error={configIssues.account_take_profit}>
+                    <Field label="账户轨止盈（%）" hint="账户轨独立按本阈值判定（默认 15%）" error={configIssues.account_take_profit}>
                       <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.account_take_profit ?? 0.15) * 100).toFixed(2))} onChange={(value) => updateConfig('account_take_profit', Number(value) / 100)} />
                     </Field>
+                  </FormGrid>
+                  <fieldset disabled={!config.trailing_take_profit_enabled} className="m-0 mt-2 min-w-0 border-0 p-0">
+                    <p className="mb-2 text-[11px] leading-5 text-muted-foreground">
+                      开启后：浮盈达到价格轨止盈（默认 15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭 = 到点即一次性清仓（旧行为）。
+                    </p>
+                    <FormGrid>
+                      <Field label="Trailing 回撤清仓（%）" hint="转 trailing 后，从浮盈峰值回撤该比例即清仓（0~100，不含 0）。默认 6%；ATR 自适应时作为下限" error={configIssues.trailing_drawdown_pct}>
+                        <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_drawdown_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_drawdown_pct', Number(value) / 100)} />
+                      </Field>
+                      <Field
+                        label="回撤上限（%）"
+                        hint="ATR 自适应时阈值最高到此（默认 15%），须大于回撤清仓（下限）"
+                        error={configIssues.trailing_atr_cap}
+                        action={<InlineSwitch checked={Boolean(config.trailing_atr_adaptive)} onCheckedChange={(checked) => updateConfig('trailing_atr_adaptive', checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" />}
+                      >
+                        <NumberInput unit="%" min={0.1} max={100} step={0.5} value={Number(((config.trailing_atr_cap ?? 0.15) * 100).toFixed(1))} onChange={(value) => updateConfig('trailing_atr_cap', Number(value) / 100)} />
+                      </Field>
+                    </FormGrid>
+                  </fieldset>
+                </ParamSection>
+
+                {/* 5. 超期与最大持仓 */}
+                <ParamSection
+                  id="holding"
+                  title={SECTION_META.holding.title}
+                  icon={<SectionIcon id="holding" />}
+                  description="超期未 arm 的处理规则与最大持仓天数强平兜底。"
+                  summary={sectionSummaries.holding}
+                  errorCount={sectionErrorCount('holding')}
+                  open={sections.isOpen('holding')}
+                  onOpenChange={(next) => sections.setOpen('holding', next)}
+                >
+                  <FormGrid>
                     <Field label="超期未 arm 模式" hint="持有 ≥N 个交易日后如何处理未激活 trailing 的弱家：unarmed_clear = 持有 N 日未 arm 即清（默认，硬二元，+8% 也清）；tp_override = 超期后止盈阈值降为下方百分比（旧「超期降阈止盈」）" error={configIssues.max_holding_mode}>
                       <SelectField value={config.max_holding_mode ?? 'unarmed_clear'} onValueChange={(value) => updateConfig('max_holding_mode', value as StrategyConfig['max_holding_mode'])} options={[
                         { value: 'unarmed_clear', label: '持有 N 日未 arm 即清' },
@@ -2332,6 +2441,21 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                     <Field label="最大持仓天数" hint="持有 ≥N 个交易日后无条件强平（兜底）；0 = 不限" error={configIssues.force_exit_holding_days}>
                       <NumberInput unit="交易日" min={0} max={250} step={1} value={config.force_exit_holding_days ?? 0} onChange={(value) => updateConfig('force_exit_holding_days', Number(value))} />
                     </Field>
+                  </FormGrid>
+                </ParamSection>
+
+                {/* 6. 止损 */}
+                <ParamSection
+                  id="stop-loss"
+                  title={SECTION_META['stop-loss'].title}
+                  icon={<SectionIcon id="stop-loss" />}
+                  description="硬止损：固定比例或 ATR 自适应（高波动股给更宽止损、低波动收紧）。"
+                  summary={sectionSummaries['stop-loss']}
+                  errorCount={sectionErrorCount('stop-loss')}
+                  open={sections.isOpen('stop-loss')}
+                  onOpenChange={(next) => sections.setOpen('stop-loss', next)}
+                >
+                  <FormGrid>
                     <Field label="止损模式" hint="fixed=固定止损（下方百分比）；atr=ATR 自适应（高波动股给更宽止损、低波动收紧，按 clamp(下限, 倍数×ATR/价格, 上限)）" error={configIssues.stop_loss_mode}>
                       <SelectField value={config.stop_loss_mode ?? 'fixed'} onValueChange={(value) => updateConfig('stop_loss_mode', value as StrategyConfig['stop_loss_mode'])} options={[
                         { value: 'fixed', label: '固定止损' },
@@ -2356,12 +2480,19 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       </Field>
                     )}
                   </FormGrid>
-                  </div>
-                </div>
+                </ParamSection>
 
-                {/* Armed 量价背离（辅助清仓）缩量项口径 */}
-                <div className="rounded-xl border bg-muted/25 p-3">
-                  <strong className="mb-2 block text-[12px] font-semibold text-foreground/80">Armed 量价背离（辅助清仓）</strong>
+                {/* 7. 量价背离（缩量口径） */}
+                <ParamSection
+                  id="risk-volume"
+                  title={SECTION_META['risk-volume'].title}
+                  icon={<SectionIcon id="risk-volume" />}
+                  description="Armed 区间量价背离辅助清仓的缩量口径与阈值。"
+                  summary={sectionSummaries['risk-volume']}
+                  errorCount={sectionErrorCount('risk-volume')}
+                  open={sections.isOpen('risk-volume')}
+                  onOpenChange={(next) => sections.setOpen('risk-volume', next)}
+                >
                   <FormGrid>
                     <Field label="缩量口径" hint="盘中把当日累计量折算成日量当量再与前5日均量比：annualized=线性年化（默认，只会高估早盘量→缩量项偏保守）；debiased=用实测累计分布去偏；cumulative=旧口径（累计量直比，偏松，仅回滚）" error={configIssues.risk_volume_caliber}>
                       <SelectField value={config.risk_volume_caliber ?? 'annualized'} onValueChange={(value) => updateConfig('risk_volume_caliber', value as StrategyConfig['risk_volume_caliber'])} options={[
@@ -2374,121 +2505,148 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <NumberInput unit="%" min={0.1} max={100} step={1} value={Number(((config.risk_volume_ratio ?? 0.8) * 100).toFixed(0))} onChange={(value) => updateConfig('risk_volume_ratio', Number(value) / 100)} />
                     </Field>
                   </FormGrid>
-                </div>
+                </ParamSection>
 
-                <div className="rounded-xl border bg-muted/25 p-3">
-                    <SwitchRow label="指数 beta 腿（创业板 ETF）" description="个股空仓时持有 ETF；选到个股后卖出换股，不占 16 笔加仓序列" checked={Boolean(config.etf_beta_enabled)} onCheckedChange={(checked) => updateConfig('etf_beta_enabled', checked)} />
-                    {config.etf_beta_enabled && (
-                      <FormGrid className="mt-2">
-                        <Field label="ETF 代码" hint="默认创业板 ETF 159915" error={configIssues.etf_symbol}>
-                          <SelectField value={config.etf_symbol ?? 'sz.159915'} onValueChange={(value) => updateConfig('etf_symbol', value)} options={[
-                            { value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' },
-                            { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' },
-                            { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' },
-                          ]} />
-                        </Field>
-                        <Field
-                          label="仓位（%权益）"
-                          hint="空仓时买入的 ETF 市值占账户权益比例（上限 70%，个股腿可满仓）"
-                          error={configIssues.etf_position_pct}
-                          action={<InlineSwitch checked={Boolean(config.etf_beta_coexist)} onCheckedChange={(checked) => updateConfig('etf_beta_coexist', checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" />}
-                        >
-                          <NumberInput unit="%" min={1} max={70} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
-                        </Field>
-                        <Field
-                          label="入场均线（日）"
-                          hint="创业板指收盘站上该均线才持 ETF；「双均线」开启时还须站上出场均线"
-                          error={configIssues.etf_entry_ma_days}
-                          action={<InlineSwitch checked={config.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => updateConfig('etf_entry_require_exit_ma', checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" />}
-                        >
-                          <NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_entry_ma_days ?? 60} onChange={(value) => updateConfig('etf_entry_ma_days', Number(value))} />
-                        </Field>
-                        <Field label="出场均线（日）" hint="创业板指收盘跌破该均线清 ETF" error={configIssues.etf_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_exit_ma_days', Number(value))} /></Field>
-                        <Field label="ETF 硬止损（%）" hint="ETF 价格较建仓成本回撤达到该幅度立即清仓" error={configIssues.etf_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.1} value={Number(((config.etf_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_hard_stop_pct', Number(value) / 100)} /></Field>
-                        <Field label="不追高上限（偏离均线 %）" hint="指数收盘高于入场均线超过该幅度时不建仓，等回踩再买；0 关闭" error={configIssues.etf_entry_max_deviation}><NumberInput unit="%" min={0} max={50} step={0.5} value={Number(((config.etf_entry_max_deviation ?? 0) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_entry_max_deviation', Number(value) / 100)} /></Field>
-                        <Field label="清仓后冷却（交易日）" hint="ETF 清仓后至少 N 个交易日内不再建仓，抑制均线附近反复打脸；0 关闭" error={configIssues.etf_reentry_cooldown_days}><NumberInput unit="日" min={0} max={60} step={1} precision={0} value={config.etf_reentry_cooldown_days ?? 0} onChange={(value) => updateConfig('etf_reentry_cooldown_days', Number(value))} /></Field>
-                      </FormGrid>
-                    )}
-                    {config.etf_beta_enabled && (
-                      <SwitchRow className="mt-1" label="补位 ETF · 双空仓停车场（cash_parking）" description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} />
-                    )}
-                    {config.etf_beta_enabled && config.etf_defensive_enabled && (
-                      <FormGrid className="mt-2">
-                        <Field
-                          label="补位出场均线（日）"
-                          hint={config.etf_defensive_exit_ma_enabled === false ? '已关闭：不按均线出场，只保留硬止损与让位卖出' : '补位 ETF 自身收盘跌破该均线即卖出'}
-                          error={configIssues.etf_defensive_exit_ma_days}
-                          action={<InlineSwitch checked={config.etf_defensive_exit_ma_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_exit_ma_enabled', checked)} label="启用" title="补位出场均线：开启（默认）时补位 ETF 自身收盘跌破该均线即卖出；关闭则不按均线出场，只保留独立硬止损与让位卖出" />}
-                        >
-                          <NumberInput unit="日" min={2} max={250} step={1} precision={0} disabled={config.etf_defensive_exit_ma_enabled === false} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} />
-                        </Field>
-                        <Field
-                          label="补位独立硬止损（%）"
-                          hint={config.etf_defensive_hard_stop_enabled === false ? '已关闭：不按硬止损出场，只保留均线出场与让位卖出' : '补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损'}
-                          error={configIssues.etf_defensive_hard_stop_pct}
-                          action={<InlineSwitch checked={config.etf_defensive_hard_stop_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_hard_stop_enabled', checked)} label="启用" title="补位独立硬止损：开启（默认）时补位 ETF 较其建仓成本回撤达该幅度即卖出；关闭则不按硬止损出场，只保留均线出场与让位卖出" />}
-                        >
-                          <NumberInput unit="%" min={0.1} max={99} step={0.5} disabled={config.etf_defensive_hard_stop_enabled === false} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} />
-                        </Field>
-                      </FormGrid>
-                    )}
-                    {config.etf_beta_enabled && config.etf_defensive_enabled && (
-                      <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
-                        <div className="mb-1.5 text-xs font-medium">勾选补位 ETF（可多选，未持仓者等权分摊预算；首次回测缺缓存会联网补采）</div>
-                        <div className="flex flex-wrap gap-2">
-                          {DEFENSIVE_ETF_OPTIONS.map((option) => {
-                            const checked = (config.etf_defensive_symbols ?? []).includes(option.value);
-                            return (
-                              <label key={option.value} className={cn('inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs', checked ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground')}>
-                                <input
-                                  type="checkbox"
-                                  className="size-3 accent-primary"
-                                  checked={checked}
-                                  onChange={(event) => {
-                                    const current = config.etf_defensive_symbols ?? [];
-                                    const next = event.target.checked
-                                      ? [...current, option.value]
-                                      : current.filter((item) => item !== option.value);
-                                    updateConfig('etf_defensive_symbols', next);
-                                    if (next.length > 0 && !config.etf_defensive_budget_pct) {
-                                      updateConfig('etf_defensive_budget_pct', 0.4);
-                                    }
-                                  }}
-                                />
-                                {option.label}
-                              </label>
-                            );
-                          })}
-                          {/* 历史配置/带入回测的快照里可能带着已下线的代码（如 512890）：必须显示出来
-                              让用户能取消勾选，否则既看不到也去不掉，回测会静默沿用。 */}
-                          {(config.etf_defensive_symbols ?? [])
-                            .filter((symbol) => !DEFENSIVE_ETF_OPTIONS.some((option) => option.value === symbol))
-                            .map((symbol) => (
-                              <label key={symbol} title="该代码已从候选中移除；点击取消勾选" className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-dashed px-2 py-1 text-xs text-muted-foreground">
-                                <input
-                                  type="checkbox"
-                                  className="size-3 accent-primary"
-                                  checked
-                                  onChange={() => updateConfig('etf_defensive_symbols', (config.etf_defensive_symbols ?? []).filter((item) => item !== symbol))}
-                                />
-                                {symbol} · 已下线（点击取消）
-                              </label>
-                            ))}
-                        </div>
-                        <div className="mt-2">
-                          <Field label="补位总预算（占可用现金 %）" hint="双空仓时，勾选的 ETF 中未持仓者平分这笔预算（1~70%）" error={configIssues.etf_defensive_budget_pct}>
-                            <NumberInput unit="%" min={1} max={70} step={5} value={Number(((config.etf_defensive_budget_pct ?? 0.4) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_defensive_budget_pct', Number(value) / 100)} />
+                {/* 8. ETF beta 腿 */}
+                <ParamSection
+                  id="etf-beta"
+                  title={SECTION_META['etf-beta'].title}
+                  icon={<SectionIcon id="etf-beta" />}
+                  description="个股空仓时持有创业板 ETF；选到个股后卖出换股，不占 16 笔加仓序列。"
+                  summary={sectionSummaries['etf-beta']}
+                  action={(
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      <span>启用</span>
+                      <Switch aria-label="启用 ETF beta 腿" checked={Boolean(config.etf_beta_enabled)} onCheckedChange={(checked) => updateConfig('etf_beta_enabled', checked)} />
+                    </span>
+                  )}
+                  errorCount={sectionErrorCount('etf-beta')}
+                  open={sections.isOpen('etf-beta')}
+                  onOpenChange={(next) => sections.setOpen('etf-beta', next)}
+                >
+                  <fieldset disabled={!config.etf_beta_enabled} className="m-0 min-w-0 border-0 p-0">
+                    <FormGrid>
+                      <Field label="ETF 代码" hint="默认创业板 ETF 159915" error={configIssues.etf_symbol}>
+                        <SelectField value={config.etf_symbol ?? 'sz.159915'} onValueChange={(value) => updateConfig('etf_symbol', value)} options={[
+                          { value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' },
+                          { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' },
+                          { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' },
+                        ]} />
+                      </Field>
+                      <Field
+                        label="仓位（%权益）"
+                        hint="空仓时买入的 ETF 市值占账户权益比例（上限 70%，个股腿可满仓）"
+                        error={configIssues.etf_position_pct}
+                        action={<InlineSwitch checked={Boolean(config.etf_beta_coexist)} onCheckedChange={(checked) => updateConfig('etf_beta_coexist', checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" />}
+                      >
+                        <NumberInput unit="%" min={1} max={70} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
+                      </Field>
+                      <Field
+                        label="入场均线（日）"
+                        hint="创业板指收盘站上该均线才持 ETF；「双均线」开启时还须站上出场均线"
+                        error={configIssues.etf_entry_ma_days}
+                        action={<InlineSwitch checked={config.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => updateConfig('etf_entry_require_exit_ma', checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" />}
+                      >
+                        <NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_entry_ma_days ?? 60} onChange={(value) => updateConfig('etf_entry_ma_days', Number(value))} />
+                      </Field>
+                      <Field label="出场均线（日）" hint="创业板指收盘跌破该均线清 ETF" error={configIssues.etf_exit_ma_days}><NumberInput unit="日" min={2} max={250} step={1} precision={0} value={config.etf_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_exit_ma_days', Number(value))} /></Field>
+                      <Field label="ETF 硬止损（%）" hint="ETF 价格较建仓成本回撤达到该幅度立即清仓" error={configIssues.etf_hard_stop_pct}><NumberInput unit="%" min={0.1} max={99} step={0.1} value={Number(((config.etf_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_hard_stop_pct', Number(value) / 100)} /></Field>
+                      <Field label="不追高上限（偏离均线 %）" hint="指数收盘高于入场均线超过该幅度时不建仓，等回踩再买；0 关闭" error={configIssues.etf_entry_max_deviation}><NumberInput unit="%" min={0} max={50} step={0.5} value={Number(((config.etf_entry_max_deviation ?? 0) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_entry_max_deviation', Number(value) / 100)} /></Field>
+                      <Field label="清仓后冷却（交易日）" hint="ETF 清仓后至少 N 个交易日内不再建仓，抑制均线附近反复打脸；0 关闭" error={configIssues.etf_reentry_cooldown_days}><NumberInput unit="日" min={0} max={60} step={1} precision={0} value={config.etf_reentry_cooldown_days ?? 0} onChange={(value) => updateConfig('etf_reentry_cooldown_days', Number(value))} /></Field>
+                    </FormGrid>
+                    <div className="mt-3 border-t pt-3">
+                      <SwitchRow className="mt-1" label="补位 ETF · 双空仓停车场（cash_parking）" description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} disabled={!config.etf_beta_enabled} />
+                      <fieldset disabled={!config.etf_defensive_enabled} className="m-0 mt-2 min-w-0 border-0 p-0">
+                        <FormGrid>
+                          <Field
+                            label="补位出场均线（日）"
+                            hint={config.etf_defensive_exit_ma_enabled === false ? '已关闭：不按均线出场，只保留硬止损与让位卖出' : '补位 ETF 自身收盘跌破该均线即卖出'}
+                            error={configIssues.etf_defensive_exit_ma_days}
+                            action={<InlineSwitch checked={config.etf_defensive_exit_ma_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_exit_ma_enabled', checked)} label="启用" title="补位出场均线：开启（默认）时补位 ETF 自身收盘跌破该均线即卖出；关闭则不按均线出场，只保留独立硬止损与让位卖出" />}
+                          >
+                            <NumberInput unit="日" min={2} max={250} step={1} precision={0} disabled={config.etf_defensive_exit_ma_enabled === false} value={config.etf_defensive_exit_ma_days ?? 20} onChange={(value) => updateConfig('etf_defensive_exit_ma_days', Number(value))} />
                           </Field>
+                          <Field
+                            label="补位独立硬止损（%）"
+                            hint={config.etf_defensive_hard_stop_enabled === false ? '已关闭：不按硬止损出场，只保留均线出场与让位卖出' : '补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损'}
+                            error={configIssues.etf_defensive_hard_stop_pct}
+                            action={<InlineSwitch checked={config.etf_defensive_hard_stop_enabled !== false} onCheckedChange={(checked) => updateConfig('etf_defensive_hard_stop_enabled', checked)} label="启用" title="补位独立硬止损：开启（默认）时补位 ETF 较其建仓成本回撤达该幅度即卖出；关闭则不按硬止损出场，只保留均线出场与让位卖出" />}
+                          >
+                            <NumberInput unit="%" min={0.1} max={99} step={0.5} disabled={config.etf_defensive_hard_stop_enabled === false} value={Number(((config.etf_defensive_hard_stop_pct ?? 0.06) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_defensive_hard_stop_pct', Number(value) / 100)} />
+                          </Field>
+                        </FormGrid>
+                        <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
+                          <div className="mb-1.5 text-xs font-medium">勾选补位 ETF（可多选，未持仓者等权分摊预算；首次回测缺缓存会联网补采）</div>
+                          <div className="flex flex-wrap gap-2">
+                            {DEFENSIVE_ETF_OPTIONS.map((option) => {
+                              const checked = (config.etf_defensive_symbols ?? []).includes(option.value);
+                              return (
+                                <label key={option.value} className={cn('inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs', checked ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground')}>
+                                  <input
+                                    type="checkbox"
+                                    className="size-3 accent-primary"
+                                    checked={checked}
+                                    onChange={(event) => {
+                                      const current = config.etf_defensive_symbols ?? [];
+                                      const next = event.target.checked
+                                        ? [...current, option.value]
+                                        : current.filter((item) => item !== option.value);
+                                      updateConfig('etf_defensive_symbols', next);
+                                      if (next.length > 0 && !config.etf_defensive_budget_pct) {
+                                        updateConfig('etf_defensive_budget_pct', 0.4);
+                                      }
+                                    }}
+                                  />
+                                  {option.label}
+                                </label>
+                              );
+                            })}
+                            {/* 历史配置/带入回测的快照里可能带着已下线的代码（如 512890）：必须显示出来
+                                让用户能取消勾选，否则既看不到也去不掉，回测会静默沿用。 */}
+                            {(config.etf_defensive_symbols ?? [])
+                              .filter((symbol) => !DEFENSIVE_ETF_OPTIONS.some((option) => option.value === symbol))
+                              .map((symbol) => (
+                                <label key={symbol} title="该代码已从候选中移除；点击取消勾选" className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-dashed px-2 py-1 text-xs text-muted-foreground">
+                                  <input
+                                    type="checkbox"
+                                    className="size-3 accent-primary"
+                                    checked
+                                    onChange={() => updateConfig('etf_defensive_symbols', (config.etf_defensive_symbols ?? []).filter((item) => item !== symbol))}
+                                  />
+                                  {symbol} · 已下线（点击取消）
+                                </label>
+                              ))}
+                          </div>
+                          <div className="mt-2">
+                            <Field label="补位总预算（占可用现金 %）" hint="双空仓时，勾选的 ETF 中未持仓者平分这笔预算（1~70%）" error={configIssues.etf_defensive_budget_pct}>
+                              <NumberInput unit="%" min={1} max={70} step={5} value={Number(((config.etf_defensive_budget_pct ?? 0.4) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_defensive_budget_pct', Number(value) / 100)} />
+                            </Field>
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
+                      </fieldset>
+                    </div>
+                  </fieldset>
+                </ParamSection>
 
-                {/* 闲置资金逆回购（每日盘后结算）：空仓/未占用现金每日模拟国债逆回购收益 */}
-                <div className="rounded-xl border bg-muted/25 p-3">
-                  <SwitchRow label="闲置资金逆回购" description="空仓/未占用现金每日盘后结算，模拟国债逆回购收益（收益进现金，体现在每月盈亏与总收益）；回测与模拟盘同一套算法" checked={Boolean(config.idle_cash_repo_enabled)} onCheckedChange={(checked) => updateConfig('idle_cash_repo_enabled', checked)} />
-                  {config.idle_cash_repo_enabled && (
-                    <FormGrid className="mt-2">
+                {/* 9. 闲置资金逆回购 */}
+                <ParamSection
+                  id="repo"
+                  title={SECTION_META.repo.title}
+                  icon={<SectionIcon id="repo" />}
+                  description="空仓 / 未占用现金每日盘后结算，模拟国债逆回购收益（回测与模拟盘同一套算法）。"
+                  summary={sectionSummaries.repo}
+                  action={(
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      <span>启用</span>
+                      <Switch aria-label="启用闲置资金逆回购" checked={Boolean(config.idle_cash_repo_enabled)} onCheckedChange={(checked) => updateConfig('idle_cash_repo_enabled', checked)} />
+                    </span>
+                  )}
+                  errorCount={sectionErrorCount('repo')}
+                  open={sections.isOpen('repo')}
+                  onOpenChange={(next) => sections.setOpen('repo', next)}
+                >
+                  <fieldset disabled={!config.idle_cash_repo_enabled} className="m-0 min-w-0 border-0 p-0">
+                    <FormGrid>
                       <Field label="年化下限（%）" hint="每日收益率在 [下限, 上限] 区间按日期确定性取值（同一天同 rate，可复现）" error={configIssues.repo_yield_min}>
                         <NumberInput unit="%" min={0} max={10} step={0.1} value={Number(((config.repo_yield_min ?? 0.010) * 100).toFixed(2))} onChange={(value) => updateConfig('repo_yield_min', Number(value) / 100)} />
                       </Field>
@@ -2496,10 +2654,20 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         <NumberInput unit="%" min={0} max={10} step={0.1} value={Number(((config.repo_yield_max ?? 0.015) * 100).toFixed(2))} onChange={(value) => updateConfig('repo_yield_max', Number(value) / 100)} />
                       </Field>
                     </FormGrid>
-                  )}
-                </div>
+                  </fieldset>
+                </ParamSection>
 
-                <div className="rounded-xl border bg-muted/25 p-3">
+                {/* 10. 盈利提现 */}
+                <ParamSection
+                  id="withdraw"
+                  title={SECTION_META.withdraw.title}
+                  icon={<SectionIcon id="withdraw" />}
+                  description="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）。"
+                  summary={sectionSummaries.withdraw}
+                  errorCount={sectionErrorCount('withdraw')}
+                  open={sections.isOpen('withdraw')}
+                  onOpenChange={(next) => sections.setOpen('withdraw', next)}
+                >
                   <FormGrid>
                     <Field label="盈利提现模式" hint="把已落袋盈利从账户现金中取出（真实资金离场，降低可买资金与权益）；仅按已实现盈亏计算">
                       <SelectField value={config.withdraw_mode ?? 'none'} onValueChange={(value) => updateConfig('withdraw_mode', value as StrategyConfig['withdraw_mode'])} options={[
@@ -2535,93 +2703,116 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       </>
                     )}
                   </FormGrid>
-                </div>
+                </ParamSection>
 
-                {backtestMode === 'funnel' && (
-                  <div className="flex items-start gap-2 rounded-lg border border-primary/15 bg-accent/40 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
-                    <Layers3 className="mt-0.5 size-3.5 shrink-0 text-primary" />
-                    <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、按各账户设定的名次换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
-                  </div>
-                )}
-
-                {/* 多账户并行：仅自动选股（漏斗轮动）模式渲染；手工选股 accounts 恒为空数组。 */}
-                {backtestMode === 'funnel' && (
-                <div className="rounded-xl border border-primary/15 bg-accent/20 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 text-[12px] font-semibold">
-                      <WalletCards className="size-3.5 text-primary" />
-                      多账户并行（{accounts.length}/{MAX_ACCOUNTS}）
-                    </span>
-                    <Button variant="outline" size="sm" className="h-7" type="button"
-                      disabled={accounts.length >= MAX_ACCOUNTS}
-                      onClick={() => setAccounts([...accounts, { name: nextAccountName(accounts), initial_cash: initialCash > 0 ? initialCash : 4_000_000, pick_index: 1 }])}>
-                      <Plus className="size-3.5" />添加账户
-                    </Button>
-                  </div>
-                  <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
-                    一个作业同时跑 1–5 个账户，各自独立初始资金与选股名次；名次指重筛后候选按 Chg20D 升序排的第几个，1 = 取第一名（现行为）。
-                  </p>
-                  <div className="mt-2 grid gap-2">
-                    <div className="grid grid-cols-2 gap-2 text-[10px] text-muted-foreground sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
-                      <span>账户名称</span><span>初始资金</span><span>选股名次</span><span aria-hidden="true" />
-                    </div>
-                    {accounts.map((account, index) => (
-                      <div key={index} className="grid grid-cols-2 items-center gap-2 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
-                        <Input value={account.name} placeholder={`账户${index + 1}`} aria-label={`账户${index + 1} 名称`}
-                          onChange={(event) => {
-                            const v = event.target.value;
-                            setAccounts((prev) => prev.map((item, itemIndex) => (itemIndex === index ? { ...item, name: v } : item)));
-                            if (index === 0) setName(v);
-                          }} />
-                        <NumberInput unit="CNY" min={1} step={100000} precision={0} value={account.initial_cash} aria-label={`账户${index + 1} 初始资金`}
-                          onChange={(value) => {
-                            const parsed = Number(value);
-                            setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, initial_cash: Number.isFinite(parsed) ? parsed : 0 } : item)));
-                          }} />
-                        <NumberInput unit="名" min={1} step={1} precision={0} value={account.pick_index} aria-label={`账户${index + 1} 选股名次`}
-                          onChange={(value) => {
-                            const parsed = Number(value);
-                            setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, pick_index: Number.isInteger(parsed) && parsed >= 1 ? parsed : 1 } : item)));
-                          }} />
-                        <Button variant="ghost" size="sm" className="h-8 px-2" type="button" disabled={accounts.length <= 1}
-                          aria-label={`删除账户${index + 1}`}
-                          onClick={() => setAccounts(accounts.filter((_, itemIndex) => itemIndex !== index))}>
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                )}
-
-                {/* 选股漏斗参数：仅自动选股模式渲染（手工选股不换票，不展示 L0→L4 阈值）。 */}
-                {backtestMode === 'funnel' && <ScreenerConfigPanel value={screener} onChange={setScreener} fundamentalLockedOff />}
-
-                <button type="button" className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-left text-[12px] font-medium text-foreground/80 hover:bg-muted/40" onClick={() => setAdvanced(!advanced)} aria-expanded={advanced}>
-                  <span className="inline-flex items-center gap-2"><Gauge className="size-3.5" />交易摩擦与撮合参数</span>{advanced ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-                </button>
-                {advanced && (
-                  <div className="grid gap-2">
-                    <FeeConfigPanel value={fees} onChange={setFees} />
-                    <FormGrid>
-                      <Field label="滑点模型" hint="fixed=固定 slippage（bps，旧行为，与历史回测一致）；impact=冲击成本模型，滑点随成交量变化（大单更贵）" error={configIssues.slippage_model}>
-                        <SelectField value={config.slippage_model ?? 'fixed'} onValueChange={(value) => updateConfig('slippage_model', value as StrategyConfig['slippage_model'])} options={[{ value: 'fixed', label: '固定 slippage（bps）' }, { value: 'impact', label: '冲击成本模型（随量变化）' }]} ariaLabel="滑点模型" />
+                {/* 11. 交易摩擦与撮合 */}
+                <ParamSection
+                  id="friction"
+                  title={SECTION_META.friction.title}
+                  icon={<SectionIcon id="friction" />}
+                  description="交易佣金、印花税等费率与滑点模型；当前编辑值直接用于本次回测。"
+                  summary={sectionSummaries.friction}
+                  errorCount={sectionErrorCount('friction')}
+                  open={sections.isOpen('friction')}
+                  onOpenChange={(next) => sections.setOpen('friction', next)}
+                >
+                  <FeeConfigPanel value={fees} onChange={setFees} bare />
+                  <FormGrid className="mt-2">
+                    <Field label="滑点模型" hint="fixed=固定 slippage（bps，旧行为，与历史回测一致）；impact=冲击成本模型，滑点随成交量变化（大单更贵）" error={configIssues.slippage_model}>
+                      <SelectField value={config.slippage_model ?? 'fixed'} onValueChange={(value) => updateConfig('slippage_model', value as StrategyConfig['slippage_model'])} options={[{ value: 'fixed', label: '固定 slippage（bps）' }, { value: 'impact', label: '冲击成本模型（随量变化）' }]} ariaLabel="滑点模型" />
+                    </Field>
+                    {config.slippage_model === 'impact' ? (
+                      <Field label="冲击系数" hint="rate = 系数 × √(本笔量/当日成交量)；默认 1.0 时满额单≈√(参与度)" error={configIssues.impact_coefficient}>
+                        <NumberInput unit="k" min={0} step={0.001} value={config.impact_coefficient ?? 1.0} onChange={(value) => updateConfig('impact_coefficient', Number(value))} />
                       </Field>
-                      {config.slippage_model === 'impact' ? (
-                        <Field label="冲击系数" hint="rate = 系数 × √(本笔量/当日成交量)；默认 1.0 时满额单≈√(参与度)" error={configIssues.impact_coefficient}>
-                          <NumberInput unit="k" min={0} step={0.001} value={config.impact_coefficient ?? 1.0} onChange={(value) => updateConfig('impact_coefficient', Number(value))} />
-                        </Field>
-                      ) : (
-                        <Field label="滑点" error={configIssues.slippage_bps}><NumberInput unit="bps" min={0} step={1} precision={0} value={config.slippage_bps} onChange={(value) => updateConfig('slippage_bps', Number(value))} /></Field>
-                      )}
-                      <Field label="成交量参与上限" error={configIssues.volume_participation}><NumberInput unit="%" min={0} max={100} step={1} value={Number((config.volume_participation * 100).toFixed(0))} onChange={(value) => updateConfig('volume_participation', Number(value) / 100)} /></Field>
-                    </FormGrid>
-                  </div>
+                    ) : (
+                      <Field label="滑点" error={configIssues.slippage_bps}><NumberInput unit="bps" min={0} step={1} precision={0} value={config.slippage_bps} onChange={(value) => updateConfig('slippage_bps', Number(value))} /></Field>
+                    )}
+                    <Field label="成交量参与上限" error={configIssues.volume_participation}><NumberInput unit="%" min={0} max={100} step={1} value={Number((config.volume_participation * 100).toFixed(0))} onChange={(value) => updateConfig('volume_participation', Number(value) / 100)} /></Field>
+                  </FormGrid>
+                </ParamSection>
+
+                {/* 12. 选股漏斗：仅自动选股（漏斗轮动）模式渲染；手工选股不换票，不展示 L0→L4 阈值。 */}
+                {backtestMode === 'funnel' && (
+                  <ParamSection
+                    id="screener"
+                    title={SECTION_META.screener.title}
+                  icon={<SectionIcon id="screener" />}
+                    description="清仓后按 L0→L4 重新筛选，取当时第一名换票；仅自动选股模式生效。"
+                    summary={sectionSummaries.screener}
+                    action={(
+                      <ScreenerBoardChips
+                        boards={screener.boards}
+                        onBoardsChange={(boards) => setScreener((current) => ({ ...current, boards }))}
+                      />
+                    )}
+                    errorCount={sectionErrorCount('screener')}
+                    open={sections.isOpen('screener')}
+                    onOpenChange={(next) => sections.setOpen('screener', next)}
+                  >
+                    <div className="mb-2 flex items-start gap-2 rounded-lg border border-primary/15 bg-accent/40 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
+                      <Layers3 className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                      <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、按各账户设定的名次换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
+                    </div>
+                    <ScreenerConfigPanel value={screener} onChange={setScreener} fundamentalLockedOff bare />
+                  </ParamSection>
                 )}
-                </div>
+
+                {/* 13. 多账户并行：仅自动选股（漏斗轮动）模式渲染；手工选股 accounts 恒为空数组。 */}
+                {backtestMode === 'funnel' && (
+                  <ParamSection
+                    id="accounts"
+                    title={SECTION_META.accounts.title}
+                  icon={<SectionIcon id="accounts" />}
+                    description="多账户并行横评：一个作业同时跑 1–5 个账户，各自独立初始资金与选股名次。"
+                    summary={sectionSummaries.accounts}
+                    action={(
+                      <Button variant="outline" size="sm" className="h-7" type="button"
+                        disabled={accounts.length >= MAX_ACCOUNTS}
+                        onClick={() => setAccounts([...accounts, { name: nextAccountName(accounts), initial_cash: initialCash > 0 ? initialCash : 4_000_000, pick_index: 1 }])}>
+                        <Plus className="size-3.5" />添加账户
+                      </Button>
+                    )}
+                    errorCount={sectionErrorCount('accounts')}
+                    open={sections.isOpen('accounts')}
+                    onOpenChange={(next) => sections.setOpen('accounts', next)}
+                  >
+                    <p className="text-[11px] leading-5 text-muted-foreground">
+                      一个作业同时跑 1–5 个账户，各自独立初始资金与选股名次；名次指重筛后候选按 Chg20D 升序排的第几个，1 = 取第一名（现行为）。
+                    </p>
+                    <div className="mt-2 grid gap-2">
+                      <div className="grid grid-cols-2 gap-2 text-[10px] text-muted-foreground sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
+                        <span>账户名称</span><span>初始资金</span><span>选股名次</span><span aria-hidden="true" />
+                      </div>
+                      {accounts.map((account, index) => (
+                        <div key={index} className="grid grid-cols-2 items-center gap-2 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_2rem]">
+                          <Input value={account.name} placeholder={`账户${index + 1}`} aria-label={`账户${index + 1} 名称`}
+                            onChange={(event) => {
+                              const v = event.target.value;
+                              setAccounts((prev) => prev.map((item, itemIndex) => (itemIndex === index ? { ...item, name: v } : item)));
+                              if (index === 0) setName(v);
+                            }} />
+                          <NumberInput unit="CNY" min={1} step={100000} precision={0} value={account.initial_cash} aria-label={`账户${index + 1} 初始资金`}
+                            onChange={(value) => {
+                              const parsed = Number(value);
+                              setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, initial_cash: Number.isFinite(parsed) ? parsed : 0 } : item)));
+                            }} />
+                          <NumberInput unit="名" min={1} step={1} precision={0} value={account.pick_index} aria-label={`账户${index + 1} 选股名次`}
+                            onChange={(value) => {
+                              const parsed = Number(value);
+                              setAccounts(accounts.map((item, itemIndex) => (itemIndex === index ? { ...item, pick_index: Number.isInteger(parsed) && parsed >= 1 ? parsed : 1 } : item)));
+                            }} />
+                          <Button variant="ghost" size="sm" className="h-8 px-2" type="button" disabled={accounts.length <= 1}
+                            aria-label={`删除账户${index + 1}`}
+                            onClick={() => setAccounts(accounts.filter((_, itemIndex) => itemIndex !== index))}>
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </ParamSection>
                 )}
               </div>
-
               <div className="mt-3 flex flex-col gap-2 border-t pt-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
                   {backtestMode === 'random' ? (

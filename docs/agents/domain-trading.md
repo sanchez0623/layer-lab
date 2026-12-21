@@ -12,7 +12,38 @@
 
 ## 止盈
 
-- **止盈**：价格轨 / 账户轨各 **15%** 立即清；**10%~15%** 进 Armed 区间，内含**量价背离**、**VWAP 回撤 4%** 两个辅助清仓点。
+- **两轨各自独立阈值（v4.2.0 起）**：价格轨用 `price_take_profit`（默认 15%），账户轨用 `account_take_profit`（默认 15%），
+  各自比较、互不影响。此前账户轨比较也读 `price_take_profit`，`account_take_profit` 是**死旋钮**（后端白名单都不收）。
+  实现：`strategy._effective_take_profits(holding_days) -> (price_tp, account_tp, overridden)`，
+  `_effective_take_profit(holding_days)` 保留为兼容包装（返回价格轨），既有调用点零改动。
+- **两轨口径**：`price_return` = 个股腿浮动盈亏 / 成本锚（`stop_loss_anchor`，默认 `avg_cost`）；
+  `account_return` = `price_return` 再加本轮做T/逆T净贡献 `t_net_profit`（分母不变）。
+  账户轨（含做T净利）通常先于价格轨到点，这是两条轨都存在的意义。
+- **判定顺序不变（自上而下）**：事件熔断 → **价格轨** → **账户轨** → 硬止损 → 超期未 arm 即清
+  （`unarmed_clear`）→ 最大持仓天数强平（已 arm 豁免）→ trailing 峰值回撤 → Armed 量价背离 / VWAP 回撤辅助清仓。
+  第 2、3 步共用 `_take_profit_hit` 单一真相源（arm / 清仓 / 超期降阈三个分支不复制）。
+- **超期降阈对两轨同时生效**：`max_holding_mode="tp_override"` 且持有 ≥ `max_holding_days` 时，
+  两轨各自取 `min(自身基准, holding_tp_override)`；降阈命中且未 arm → **直接清仓**（不叠加移动止盈），
+  已 arm → 继续按 trailing 追踪（赢家不被强平打断）。`close_reason` 文案沿用
+  `超期持仓N日_止盈降至X%` / `超期持仓N日_账户轨止盈降至X%`。
+- **trailing 交互**：任一轨先到点、`trailing_take_profit_enabled` 开、未 arm、且未超期降阈 → 只 **arm** 不清仓；
+  arm 后按账户浮盈峰值回撤判清仓（`_effective_trailing_drawdown`）。
+- **迁移兜底**：`StrategyConfig.from_dict` / `from_snapshot` 在入参**缺 `account_take_profit` 且存在
+  `price_take_profit`** 时回填 `account_take_profit = price_take_profit`（显式传值不回填，方向单向）。
+  目的：老账户存储 / 旧报告快照 / 旧预设只带 `price_take_profit`，回落默认 15% 会把曾设 10% 的老账户悄悄放宽；
+  回填后与旧行为逐字等价。
+- **接口**：`AccountConfigRequest` 放行 `price_take_profit` / `account_take_profit`（`ge=0, le=1`）——
+  `1.5` 由 Pydantic 拦成 422，`0` 由 `__post_init__` 拦成 400（单一真相源），下一根 K 线起生效。
+  可视化：回测页与模拟盘「止盈」分组各两个独立可编辑字段（各自保存按钮，无一致性提示、无自动同步）；
+  `STRATEGY_RULES` 文案已改为「账户轨按 `account_take_profit` 独立判定」。
+- **Armed 区间**：价格轨浮盈 **10%~15%** 进 Armed 区间（`price_armed` / `price_disarm`），
+  内含**量价背离**、**VWAP 回撤 4%** 两个辅助清仓点。
+- ⚠️ **历史结论口径提示（2026-12-21 之前）**：该日期之前产出的任何「账户轨」结论 / 报告 / 调参复盘，
+  都建立在「账户轨复用 `price_take_profit`、`account_take_profit` 不生效」的旧实现上——等价于「价格轨结论」，
+  **不能**用来评价 `account_take_profit` 的独立效果；引用旧数据必须标注「旧口径（账户轨复用价格轨）」，
+  评价新语义需重跑。要复现旧结论：令 `price_take_profit == account_take_profit`（默认即如此，行为逐字等价）。
+- 单测：`backend/tests/test_account_take_profit_track.py`（两轨语义）、
+  `backend/tests/test_paper_config_take_profit.py`（`/config` 边界）。
 
 ## ETF beta / 补位（cash_parking）
 

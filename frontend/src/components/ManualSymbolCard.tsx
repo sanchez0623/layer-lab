@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { CalendarDays, Info, ShieldAlert, Shuffle, Sparkles } from 'lucide-react';
-import { Field, FormGrid, Segmented, SelectField } from './Ui';
+import { Field, FormGrid, ParamSection, Segmented, SelectField } from './Ui';
 import { ManualSymbolField, SymbolProfileEcho } from './ManualSymbolField';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -92,12 +92,14 @@ export default function ManualSymbolCard({
   };
 
   return (
-    <div className="rounded-xl border border-primary/20 bg-accent/20 p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-2 text-[12px] font-semibold text-foreground">
-          <Sparkles className="size-3.5 text-primary" />
-          手工选股 · 快速开始
-        </span>
+    <ParamSection
+      id="manual"
+      title="手工选股 · 快速开始"
+      icon={<Sparkles className="size-4 text-primary" />}
+      description="仅支持创业板 / 科创板 · 起始日按开盘价建首仓（该笔不过大盘门）"
+      tone="primary"
+      collapsible={false}
+      action={(
         <Segmented
           ariaLabel="手工选股取票方式"
           value={pickMode}
@@ -108,10 +110,10 @@ export default function ManualSymbolCard({
             { value: 'random', label: '随机选股', icon: <Shuffle className="size-3" /> },
           ]}
         />
-      </div>
-      <p className="mt-1 text-[10px] text-muted-foreground">仅支持创业板 / 科创板 · 起始日按开盘价建首仓（该笔不过大盘门）</p>
+      )}
+    >
 
-      <FormGrid className="mt-2">
+      <FormGrid>
         <Field label="实验名称" wide>
           <Input
             value={name}
@@ -278,6 +280,6 @@ export default function ManualSymbolCard({
         <Info className="mt-0.5 size-3 shrink-0" />
         <span>起始日按开盘价建首仓（该笔不过大盘门）：确保从所选区间第一天就持有标的，避免因门未开而空仓错过首段行情。</span>
       </div>
-    </div>
+    </ParamSection>
   );
 }
