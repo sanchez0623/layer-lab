@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, CircleDollarSign, FastForward, Landmark, Loader2, Pause, Play,
   Plus, Radio, RefreshCw, Repeat2, RotateCcw, Send, ShieldCheck, StepForward, Timer, Wallet, XCircle,
@@ -11,7 +12,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { InstallmentPatternPicker, effectivePattern } from '../components/InstallmentPatternPicker';
 import type { InstallmentPattern } from '../components/InstallmentPatternPicker';
-import { Badge, EmptyState, ErrorBanner, Field, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, ParamSection, SectionToolbar, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
+import { Badge, EmptyState, ErrorBanner, Field, FormGrid, InlineSwitch, Loading, Metric, MetricGrid, PageHeader, Panel, ParamGrid, ParamSection, SaveInline, SectionToolbar, SelectField, SwitchRow, SyntheticNotice, TableEmpty } from '../components/Ui';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/number-input';
@@ -110,6 +111,58 @@ function Segmented({ options, value, onChange }: { options: Array<{ value: strin
 function SectionIcon({ id }: { id: SectionId }) {
   const Icon = SECTION_META[id].icon;
   return <Icon className="size-4" />;
+}
+
+/** 方案 B：草稿与当前持久化值是否有差异（驱动 SaveInline 的 dirty 主色实底）。留空 = 沿用当前值，不算 dirty。 */
+const draftDirty = (draft: string, current: string | number | null): boolean => {
+  if (draft === '') return false;
+  if (typeof current === 'number') {
+    const value = Number(draft);
+    return !Number.isFinite(value) || Math.abs(value - current) > 1e-9;
+  }
+  return draft !== (current ?? '');
+};
+
+/**
+ * 方案 B 自适应栅格列模板：≥640px 起按最小列宽自动排满，<640px 仍单列。
+ * 旧 flex+窄字段能并排 5 个短字段，默认 sm2/xl3/2xl4 在 1520 只有 3 列，会把做 T / ETF 挤高。
+ * 1520 视口下参数区内容宽约 1186px、列距 20px：230px 最小列宽只排得下 4 列（4×230+3×20=980，
+ * 5 列需 5×230+4×20=1230>1186），因此取 220px 使每组排 5 列（5×220+4×20=1180≤1186），
+ * 同时统一列宽、不依赖 w-* 固定宽度。
+ */
+const PAPER_GRID_COLS = 'grid-cols-1 min-[640px]:grid-cols-[repeat(auto-fill,minmax(220px,1fr))]';
+
+/**
+ * 方案 B 参数项：18px 标签行 + 32px 控件行（输入框 + SaveInline，gap 6px）+ 10px 单行提示行。
+ * children 为输入控件；save 槽放行内保存按钮。fieldsetDisabled 仅把输入控件包进 fieldset（用于
+ * repo：开关关闭时输入置灰，但保存按钮仍需可点以提交关闭状态）。
+ */
+function ParamField({ label, hint, action, save, children, fieldsetDisabled }: {
+  label: string;
+  hint?: string;
+  action?: ReactNode;
+  save?: ReactNode;
+  children: ReactNode;
+  fieldsetDisabled?: boolean;
+}) {
+  const control = fieldsetDisabled === undefined
+    ? children
+    : <fieldset disabled={fieldsetDisabled} className="m-0 min-w-0 flex-1 border-0 p-0">{children}</fieldset>;
+  return (
+    <div className="flex min-w-0 flex-col">
+      <span className="flex h-[18px] min-w-0 items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-[12px] font-medium leading-[18px] text-foreground/80" title={label}>{label}</span>
+        {action}
+      </span>
+      <div className="flex items-center gap-1.5">
+        <div className="min-w-0 flex-1 [&_[data-slot=input]]:h-8 [&_select]:h-8">{control}</div>
+        {save}
+      </div>
+      {hint
+        ? <small className="block h-3 truncate text-[10px] leading-3 text-muted-foreground" title={hint}>{hint}</small>
+        : <small className="block h-3" aria-hidden="true" />}
+    </div>
+  );
 }
 
 export default function PaperPage() {
@@ -1849,6 +1902,44 @@ export default function PaperPage() {
   const tradeRows = tradesData?.items ?? [];
   const withdrawalRows = withdrawalsData?.items ?? [];
 
+  // 方案 B：多字段共同保存（金额口径 / 超期规则 / 滑点）在条件字段切换时，按钮仍只渲染 1 个且落在最后一行控件右侧。
+  const equityScale = (scaleModeInput || scaleMode) === 'equity';
+  const scaleSave = (
+    <SaveInline
+      label="保存金额口径"
+      onClick={() => void saveScale()}
+      saving={savingScale}
+      dirty={draftDirty(scaleModeInput, scaleMode) || draftDirty(scaleFloorInput, scaleFloor) || draftDirty(maxPosInput, maxPosAmount / 10000)}
+    />
+  );
+  const holdingTpMode = (holdingModeInput || holdingMode) === 'tp_override';
+  const holdingSave = (
+    <SaveInline
+      label="保存超期规则"
+      onClick={() => void saveHoldingOverride()}
+      disabled={holdingDaysInput === '' || (holdingTpMode && holdingTpInput === '')}
+      saving={savingHolding}
+      dirty={draftDirty(holdingDaysInput, holdingDays) || draftDirty(holdingModeInput, holdingMode) || draftDirty(holdingTpInput, holdingTp != null ? holdingTp * 100 : null)}
+    />
+  );
+  const slipImpact = (slipModelInput || slipModelCurrent) === 'impact';
+  const slipSave = (
+    <SaveInline
+      label="保存滑点"
+      onClick={() => void saveSlippageModel()}
+      saving={savingSlip}
+      dirty={draftDirty(slipModelInput, slipModelCurrent) || draftDirty(impactKInput, impactKCurrent)}
+    />
+  );
+  const withdrawSave = (
+    <SaveInline
+      label="保存提现配置"
+      onClick={() => void saveWithdrawConfig()}
+      saving={savingWithdraw}
+      dirty={draftDirty(wdModeInput, wdMode) || draftDirty(wdMethodInput, wdMethod) || draftDirty(wdRatioInput, wdRatio * 100) || draftDirty(wdFixedInput, wdFixed)}
+    />
+  );
+
   return (
     <div className="animate-[page-in_.22s_ease-out]">
       <PageHeader
@@ -1991,11 +2082,12 @@ export default function PaperPage() {
             </Panel>
           )}
 
-          <div className="mb-3 grid gap-2">
+          <div className="mb-3">
             {/* 9 个策略参数分组及其工具条仅自动策略开启时渲染（恢复旧行为）；withdraw / friction 常显。 */}
             {account.auto_strategy && (
               <>
               <SectionToolbar
+              className="mb-1.5"
               allOpen={sections.allOpen}
               allCollapsed={sections.allCollapsed}
               onExpandAll={sections.expandAll}
@@ -2004,6 +2096,7 @@ export default function PaperPage() {
               />
 
             {/* 1. 做 T（日内做差价） */}
+            <div className="mb-1.5">
             <ParamSection
               id="t"
               title={SECTION_META.t.title}
@@ -2021,65 +2114,94 @@ export default function PaperPage() {
               onOpenChange={(next) => sections.setOpen('t', next)}
             >
               <fieldset disabled={!enableT} className="m-0 min-w-0 border-0 p-0">
-                <div className="grid gap-2 lg:grid-cols-2">
-                  <div className="flex items-start gap-2">
-                    <Field label="净利止盈（%）" hint={`当前 ${number(tNetSpread * 100, 2)}%（扣成本后）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(tNetSpread * 100, 2)} value={tSpreadInput} onChange={setTSpreadInput} disabled={savingTSpread} /></Field>
-                    <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveTNetSpread()} disabled={savingTSpread || tSpreadInput === ''}>{savingTSpread ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTSpread ? '正在保存' : '保存止盈'}</Button>
-                  </div>
-                  <div className="flex items-start gap-2">
-                    <Field label="截止日" hint="T+1 = 次日尾盘截止（默认）；T+0 = 建仓当日到点即强平" className="w-44"><SelectField value={tCutoffDayInput || tCutoffDay} onValueChange={setTCutoffDayInput} disabled={savingTCutoff} options={[
+                <ParamGrid cols={PAPER_GRID_COLS}>
+                  <ParamField
+                    label="净利止盈（%）"
+                    hint={`当前 ${number(tNetSpread * 100, 2)}%（扣成本后）；留空沿用当前值，填入新值点保存。做 T 为正 T，卖出走可卖底仓份额、不裸卖。`}
+                    save={<SaveInline label="保存止盈" onClick={() => void saveTNetSpread()} disabled={tSpreadInput === ''} saving={savingTSpread} dirty={draftDirty(tSpreadInput, tNetSpread * 100)} />}
+                  >
+                    <NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(tNetSpread * 100, 2)} value={tSpreadInput} onChange={setTSpreadInput} disabled={savingTSpread} />
+                  </ParamField>
+                  <ParamField label="截止日" hint="T+1 = 次日尾盘截止（默认）；T+0 = 建仓当日到点即强平">
+                    <SelectField value={tCutoffDayInput || tCutoffDay} onValueChange={setTCutoffDayInput} disabled={savingTCutoff} options={[
                       { value: 'T+1', label: 'T+1 · 次日尾盘（默认）' },
                       { value: 'T+0', label: 'T+0 · 建仓当日' },
-                    ]} ariaLabel="做 T 截止日" /></Field>
-                    <Field label="截止时间" hint={`当前 ${tCutoff}（HH:MM，尾盘强平）`} className="flex-1"><Input type="time" step={300} value={tCutoffInput} onChange={(event) => setTCutoffInput(event.target.value)} disabled={savingTCutoff} /></Field>
-                    <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveTCutoff()} disabled={savingTCutoff || (tCutoffInput === '' && tCutoffDayInput === '')}>{savingTCutoff ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTCutoff ? '正在保存' : '保存截止'}</Button>
-                  </div>
-                </div>
-                <div className="mt-1 flex flex-wrap items-end gap-2 border-t pt-2">
-                  <div className="flex items-center gap-2 py-1.5">
-                    <Switch checked={deepDropPct != null} onCheckedChange={(checked) => (checked ? setDeepDropInput(String(Number(((deepDropPct ?? 0.1) * 100).toFixed(1)))) : void saveDeepDrop(false))} disabled={savingDeepDrop} />
-                    <div>
-                      <strong className="block text-[12px]">深跌幅当日做T</strong>
-                      <span className="text-[10px] text-muted-foreground">{deepDropPct != null ? `日内跌幅 ≥ ${number(deepDropPct * 100, 1)}% 时绕过底仓笔数门槛（极端恐慌日抢反弹）` : '关闭'}</span>
-                    </div>
+                    ]} ariaLabel="做 T 截止日" />
+                  </ParamField>
+                  <ParamField
+                    label="截止时间"
+                    hint={`当前 ${tCutoff}（HH:MM，尾盘强平）`}
+                    save={<SaveInline label="保存截止" onClick={() => void saveTCutoff()} disabled={tCutoffInput === '' && tCutoffDayInput === ''} saving={savingTCutoff} dirty={draftDirty(tCutoffInput, tCutoff) || draftDirty(tCutoffDayInput, tCutoffDay)} />}
+                  >
+                    <Input type="time" step={300} value={tCutoffInput} onChange={(event) => setTCutoffInput(event.target.value)} disabled={savingTCutoff} />
+                  </ParamField>
+                </ParamGrid>
+                <ParamGrid cols={PAPER_GRID_COLS} className="mt-1.5 border-t pt-1.5">
+                  <div className="flex min-w-0 flex-col">
+                    <span className="flex h-[18px] min-w-0 items-center gap-2">
+                      <Switch checked={deepDropPct != null} onCheckedChange={(checked) => (checked ? setDeepDropInput(String(Number(((deepDropPct ?? 0.1) * 100).toFixed(1)))) : void saveDeepDrop(false))} disabled={savingDeepDrop} />
+                      <strong className="min-w-0 truncate text-[12px] font-medium leading-[18px]">深跌幅当日做T</strong>
+                    </span>
+                    <small
+                      className="block h-3 truncate text-[10px] leading-3 text-muted-foreground"
+                      title={deepDropPct != null ? `日内跌幅 ≥ ${number(deepDropPct * 100, 1)}% 时绕过底仓笔数门槛（极端恐慌日抢反弹）` : '关闭'}
+                    >
+                      {deepDropPct != null ? `日内跌幅 ≥ ${number(deepDropPct * 100, 1)}% 时绕过底仓笔数门槛（极端恐慌日抢反弹）` : '关闭'}
+                    </small>
                   </div>
                   {deepDropPct != null && (
-                    <>
-                      <Field label="阈值（%）" hint="大于 0 且 ≤100，0 = 关闭" className="w-40"><NumberInput unit="%" min={0.5} max={100} step={0.5} allowEmpty placeholder={number(deepDropPct * 100, 1)} value={deepDropInput} onChange={setDeepDropInput} disabled={savingDeepDrop} /></Field>
-                      <Button size="sm" className="h-8" onClick={() => void saveDeepDrop(true)} disabled={savingDeepDrop || deepDropInput === ''}>{savingDeepDrop ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDeepDrop ? '正在保存' : '保存阈值'}</Button>
-                    </>
+                    <ParamField
+                      label="阈值（%）"
+                      hint="大于 0 且 ≤100，0 = 关闭"
+                      save={<SaveInline label="保存阈值" onClick={() => void saveDeepDrop(true)} disabled={deepDropInput === ''} saving={savingDeepDrop} dirty={draftDirty(deepDropInput, deepDropPct * 100)} />}
+                    >
+                      <NumberInput unit="%" min={0.5} max={100} step={0.5} allowEmpty placeholder={number(deepDropPct * 100, 1)} value={deepDropInput} onChange={setDeepDropInput} disabled={savingDeepDrop} />
+                    </ParamField>
                   )}
-                </div>
-                <div className="mt-2 border-t pt-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <strong className="text-[12px]">做 T 准入门槛</strong>
-                    <span className="text-[10px] text-muted-foreground">当前：振幅 ≥ {number(tMinAmplitude * 100, 2)}% · 换手 {number(tMinTurnover * 100, 2)}–{number(tMaxTurnover * 100, 2)}% · 期望净利 ≥ {number(tMinNetSpread * 100, 2)}%</span>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                    <Field label="最小振幅（%）" hint="近5根平均振幅下限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinAmplitude * 100, 2)} value={tGate.amplitude} onChange={(value) => setTGate((prev) => ({ ...prev, amplitude: value }))} disabled={savingTGate} /></Field>
-                    <Field label="换手下限（%）" hint="当日换手率下限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinTurnover * 100, 2)} value={tGate.minTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, minTurnover: value }))} disabled={savingTGate} /></Field>
-                    <Field label="换手上限（%）" hint="当日换手率上限" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMaxTurnover * 100, 2)} value={tGate.maxTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, maxTurnover: value }))} disabled={savingTGate} /></Field>
-                    <Field label="期望净利（%）" hint="振幅扣成本后仍需 ≥" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinNetSpread * 100, 2)} value={tGate.netSpread} onChange={(value) => setTGate((prev) => ({ ...prev, netSpread: value }))} disabled={savingTGate} /></Field>
-                    <Button size="sm" className="h-8" onClick={() => void saveTGate()} disabled={savingTGate || !tGate.amplitude || !tGate.minTurnover || !tGate.maxTurnover || !tGate.netSpread}>{savingTGate ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTGate ? '正在保存' : '保存门槛'}</Button>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                    <Field label="底仓笔数门槛（笔）" hint="累计底仓达该笔数才允许做T准入（1~16，默认 1 = 首笔建仓后即可）；深跌幅当日可绕过" className="w-44">
+                </ParamGrid>
+                <div className="mt-1.5 border-t pt-1.5">
+                  <strong className="block text-[12px] leading-[18px]">做 T 准入门槛</strong>
+                  <ParamGrid cols={PAPER_GRID_COLS} className="mt-1.5">
+                    <ParamField label="最小振幅（%）" hint="近5根平均振幅下限">
+                      <NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinAmplitude * 100, 2)} value={tGate.amplitude} onChange={(value) => setTGate((prev) => ({ ...prev, amplitude: value }))} disabled={savingTGate} />
+                    </ParamField>
+                    <ParamField label="换手下限（%）" hint="当日换手率下限">
+                      <NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinTurnover * 100, 2)} value={tGate.minTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, minTurnover: value }))} disabled={savingTGate} />
+                    </ParamField>
+                    <ParamField label="换手上限（%）" hint="当日换手率上限">
+                      <NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMaxTurnover * 100, 2)} value={tGate.maxTurnover} onChange={(value) => setTGate((prev) => ({ ...prev, maxTurnover: value }))} disabled={savingTGate} />
+                    </ParamField>
+                    <ParamField
+                      label="期望净利（%）"
+                      hint="振幅扣成本后仍需 ≥"
+                      save={<SaveInline label="保存门槛" onClick={() => void saveTGate()} disabled={!tGate.amplitude || !tGate.minTurnover || !tGate.maxTurnover || !tGate.netSpread} saving={savingTGate} dirty={draftDirty(tGate.amplitude, tMinAmplitude * 100) || draftDirty(tGate.minTurnover, tMinTurnover * 100) || draftDirty(tGate.maxTurnover, tMaxTurnover * 100) || draftDirty(tGate.netSpread, tMinNetSpread * 100)} />}
+                    >
+                      <NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinNetSpread * 100, 2)} value={tGate.netSpread} onChange={(value) => setTGate((prev) => ({ ...prev, netSpread: value }))} disabled={savingTGate} />
+                    </ParamField>
+                  </ParamGrid>
+                  <ParamGrid cols={PAPER_GRID_COLS} className="mt-2.5">
+                    <ParamField
+                      label="底仓笔数门槛（笔）"
+                      hint="累计底仓达该笔数才允许做T准入（1~16，默认 1 = 首笔建仓后即可）；深跌幅当日可绕过"
+                      save={<SaveInline label="保存门槛" onClick={() => void saveBaseEntries()} disabled={baseEntriesInput === ''} saving={savingBaseEntries} dirty={draftDirty(baseEntriesInput, baseEntries)} />}
+                    >
                       <NumberInput unit="笔" min={1} max={16} step={1} allowEmpty placeholder={String(baseEntries)} value={baseEntriesInput} onChange={setBaseEntriesInput} disabled={savingBaseEntries} />
-                    </Field>
-                    <Button size="sm" className="h-8" onClick={() => void saveBaseEntries()} disabled={savingBaseEntries || baseEntriesInput === ''}>{savingBaseEntries ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingBaseEntries ? '正在保存' : '保存门槛'}</Button>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-end gap-2">
-                    <Field label="每日次数上限（次）" hint="日内最多做T回合数（1~20，默认1）" className="w-44">
+                    </ParamField>
+                    <ParamField
+                      label="每日次数上限（次）"
+                      hint="日内最多做T回合数（1~20，默认1）"
+                      save={<SaveInline label="保存次数" onClick={() => void saveDailyCount()} disabled={dailyCountInput === ''} saving={savingDailyCount} dirty={draftDirty(dailyCountInput, tDailyCount)} />}
+                    >
                       <NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(tDailyCount)} value={dailyCountInput} onChange={setDailyCountInput} disabled={savingDailyCount} />
-                    </Field>
-                    <Button size="sm" className="h-8" onClick={() => void saveDailyCount()} disabled={savingDailyCount || dailyCountInput === ''}>{savingDailyCount ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDailyCount ? '正在保存' : '保存次数'}</Button>
-                  </div>
+                    </ParamField>
+                  </ParamGrid>
                 </div>
-                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值（止盈 {number(tNetSpread * 100, 2)}%、截止 {tCutoffDay} {tCutoff}）；填入新值后点保存。做 T 为正 T，卖出走可卖底仓份额、不裸卖。</p>
               </fieldset>
             </ParamSection>
+            </div>
 
             {/* 2. 逆 T（先卖后买） */}
+            <div className="mb-1.5">
             <ParamSection
               id="reverse-t"
               title={SECTION_META['reverse-t'].title}
@@ -2097,41 +2219,64 @@ export default function PaperPage() {
               onOpenChange={(next) => sections.setOpen('reverse-t', next)}
             >
               <fieldset disabled={!enableReverseT} className="m-0 min-w-0 border-0 p-0">
-                <div className="grid gap-2 lg:grid-cols-2">
-                  <div className="flex items-start gap-2">
-                    <Field label="净利回补阈值（%）" hint={`当前 ${number(rtNetSpread * 100, 2)}%（高抛后回落该幅度即买回）`} className="flex-1"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtNetSpread * 100, 2)} value={rtSpreadInput} onChange={setRtSpreadInput} disabled={savingReverseT} /></Field>
-                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTNetSpread} disabled={savingReverseT || rtSpreadInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存回补'}</Button>
-                  </div>
-                  <div className="flex items-start gap-2">
-                    <Field label="缺口腿止损（%）" hint={`当前 ${number(rtStopLoss * 100, 2)}%（0 = 关闭，负值 = 止损比例）`} className="flex-1"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={number(rtStopLoss * 100, 2)} value={rtStopInput} onChange={setRtStopInput} disabled={savingReverseT} /></Field>
-                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTStop} disabled={savingReverseT || rtStopInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存止损'}</Button>
-                  </div>
-                </div>
-                <div className="mt-2 grid gap-2 border-t pt-2 lg:grid-cols-2">
-                  <div className="flex items-start gap-2">
-                    <Field label="尾盘截止时间" hint={`当前 ${rtExitCutoff}（HH:MM，到点未买回则尾盘买回）`} className="flex-1"><Input type="time" step={300} value={rtCutoffInput} onChange={(event) => setRtCutoffInput(event.target.value)} disabled={savingReverseT} /></Field>
-                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTCutoff} disabled={savingReverseT || rtCutoffInput === ''}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存截止'}</Button>
-                  </div>
-                  <div className="flex items-start gap-2">
-                    <Field label="入场窗口下限" hint={`当前 ${rtEntryStart ?? '不限制'}（HH:MM，上界固定 14:00；留空 = 不限制）`} className="flex-1"><Input type="time" step={300} value={rtEntryInput} onChange={(event) => setRtEntryInput(event.target.value)} disabled={savingReverseT} /></Field>
-                    <Button size="sm" className="mt-[24px] h-8" onClick={saveReverseTEntryStart} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存窗口'}</Button>
-                  </div>
-                </div>
-                <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
-                  <Field label="高位触发涨幅（%）" hint="当日涨幅达到该幅度才高抛（0~100%，0 = 关闭该项）" className="w-36"><NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtRally * 100, 2)} value={rtRallyInput} onChange={setRtRallyInput} disabled={savingReverseT} /></Field>
-                  <Field label="每日次数上限（次）" hint="日内最多逆T回合数（1~20，默认1）" className="w-40"><NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(rtDailyCount)} value={rtCountInput} onChange={setRtCountInput} disabled={savingReverseT} /></Field>
-                  <Field label="缺口比例上限（%）" hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）" className="w-40"><NumberInput unit="%" min={0} max={100} step={5} allowEmpty placeholder={number(rtGapRatio * 100, 0)} value={rtGapInput} onChange={setRtGapInput} disabled={savingReverseT} /></Field>
-                  <Button size="sm" className="h-8" onClick={saveReverseTTriggers} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存触发与限额'}</Button>
-                </div>
-                <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
-                  <Field label="当日亏损熔断（%）" hint={`当前 ${rtLossCap != null ? `${number(rtLossCap * 100, 2)}%` : '关闭'}（-100~0 且不为 0 的负值；留空 = 关闭）`} className="w-44"><NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={rtLossCap != null ? number(rtLossCap * 100, 2) : '留空=关闭'} value={rtLossCapInput} onChange={setRtLossCapInput} disabled={savingReverseT} /></Field>
-                  <Button size="sm" className="h-8" onClick={saveReverseTLossCap} disabled={savingReverseT}>{savingReverseT ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingReverseT ? '正在保存' : '保存熔断'}</Button>
-                </div>
-                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；逆 T 为先卖后买，高抛走可卖底仓份额、不裸卖，回补阈值到位再买回。对应配置字段 enable_reverse_t / reverse_t_*（回测页同步可调，可先回测验证）。</p>
+                <ParamGrid cols={PAPER_GRID_COLS}>
+                  <ParamField
+                    label="净利回补阈值（%）"
+                    hint={`当前 ${number(rtNetSpread * 100, 2)}%（高抛后回落该幅度即买回）；留空沿用当前值，填入新值点保存。逆 T 为先卖后买，高抛走可卖底仓份额、不裸卖。`}
+                    save={<SaveInline label="保存回补" onClick={saveReverseTNetSpread} disabled={rtSpreadInput === ''} saving={savingReverseT} dirty={draftDirty(rtSpreadInput, rtNetSpread * 100)} />}
+                  >
+                    <NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtNetSpread * 100, 2)} value={rtSpreadInput} onChange={setRtSpreadInput} disabled={savingReverseT} />
+                  </ParamField>
+                  <ParamField
+                    label="缺口腿止损（%）"
+                    hint={`当前 ${number(rtStopLoss * 100, 2)}%（0 = 关闭，负值 = 止损比例）`}
+                    save={<SaveInline label="保存止损" onClick={saveReverseTStop} disabled={rtStopInput === ''} saving={savingReverseT} dirty={draftDirty(rtStopInput, rtStopLoss * 100)} />}
+                  >
+                    <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={number(rtStopLoss * 100, 2)} value={rtStopInput} onChange={setRtStopInput} disabled={savingReverseT} />
+                  </ParamField>
+                  <ParamField
+                    label="尾盘截止时间"
+                    hint={`当前 ${rtExitCutoff}（HH:MM，到点未买回则尾盘买回）`}
+                    save={<SaveInline label="保存截止" onClick={saveReverseTCutoff} disabled={rtCutoffInput === ''} saving={savingReverseT} dirty={draftDirty(rtCutoffInput, rtExitCutoff)} />}
+                  >
+                    <Input type="time" step={300} value={rtCutoffInput} onChange={(event) => setRtCutoffInput(event.target.value)} disabled={savingReverseT} />
+                  </ParamField>
+                  <ParamField
+                    label="入场窗口下限"
+                    hint={`当前 ${rtEntryStart ?? '不限制'}（HH:MM，上界固定 14:00；留空 = 不限制）`}
+                    save={<SaveInline label="保存窗口" onClick={saveReverseTEntryStart} saving={savingReverseT} dirty={draftDirty(rtEntryInput, rtEntryStart)} />}
+                  >
+                    <Input type="time" step={300} value={rtEntryInput} onChange={(event) => setRtEntryInput(event.target.value)} disabled={savingReverseT} />
+                  </ParamField>
+                </ParamGrid>
+                <ParamGrid cols={PAPER_GRID_COLS} className="mt-2 border-t pt-1.5">
+                  <ParamField label="高位触发涨幅（%）" hint="当日涨幅达到该幅度才高抛（0~100%，0 = 关闭该项）">
+                    <NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtRally * 100, 2)} value={rtRallyInput} onChange={setRtRallyInput} disabled={savingReverseT} />
+                  </ParamField>
+                  <ParamField label="每日次数上限（次）" hint="日内最多逆T回合数（1~20，默认1）">
+                    <NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(rtDailyCount)} value={rtCountInput} onChange={setRtCountInput} disabled={savingReverseT} />
+                  </ParamField>
+                  <ParamField
+                    label="缺口比例上限（%）"
+                    hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）"
+                    save={<SaveInline label="保存触发与限额" onClick={saveReverseTTriggers} saving={savingReverseT} dirty={draftDirty(rtRallyInput, rtRally * 100) || draftDirty(rtCountInput, rtDailyCount) || draftDirty(rtGapInput, rtGapRatio * 100)} />}
+                  >
+                    <NumberInput unit="%" min={0} max={100} step={5} allowEmpty placeholder={number(rtGapRatio * 100, 0)} value={rtGapInput} onChange={setRtGapInput} disabled={savingReverseT} />
+                  </ParamField>
+                  <ParamField
+                    label="当日亏损熔断（%）"
+                    hint={`当前 ${rtLossCap != null ? `${number(rtLossCap * 100, 2)}%` : '关闭'}（-100~0 且不为 0 的负值；留空 = 关闭）`}
+                    save={<SaveInline label="保存熔断" onClick={saveReverseTLossCap} saving={savingReverseT} dirty={draftDirty(rtLossCapInput, rtLossCap != null ? rtLossCap * 100 : null)} />}
+                  >
+                    <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={rtLossCap != null ? number(rtLossCap * 100, 2) : '留空=关闭'} value={rtLossCapInput} onChange={setRtLossCapInput} disabled={savingReverseT} />
+                  </ParamField>
+                </ParamGrid>
               </fieldset>
             </ParamSection>
+            </div>
 
             {/* 3. 加仓（16 笔） */}
+            <div className="mb-1.5">
             <ParamSection
               id="installment"
               title={SECTION_META.installment.title}
@@ -2144,48 +2289,52 @@ export default function PaperPage() {
               onOpenChange={(next) => sections.setOpen('installment', next)}
             >
               <InstallmentPatternPicker value={pattern} onChange={(value) => void savePattern(value)} disabled={savingTier} />
-              <div className="mt-2 grid gap-1.5 text-[10px] leading-4 text-muted-foreground sm:grid-cols-2">
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档1</strong> · 最松：浮亏 + 当日缩量（量 &lt; 5日均量）</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档2</strong> · + 收盘站回前3日低点</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档3</strong> · + 此前破过新低（关闭 a3_require_new_low 时与档2 相同）</div>
-                <div className="rounded-lg border bg-muted/20 px-2.5 py-1.5"><strong className="text-foreground">档4</strong> · 最严：+ 缩量 &lt; 5日均量 × {number(account.config.oversold_volume_ratio ?? 0.8, 2)}</div>
-              </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">{account.config.installment_pattern ? '下一轮建仓起生效（本轮已定格，架构原则 3）。对应配置字段 installment_pattern，回测页同步可调，可先回测验证。' : '当前为老配置（未显式设置模式），按金额序列与严格度自动识别；点选任一模式即迁移。'}</p>
-              <div className="mt-2 flex flex-wrap items-end gap-2 border-t pt-2">
-                <Field label="16 笔金额口径" hint="fixed=绝对金额（默认，向后兼容）；equity=按权益等比缩放" className="w-52">
+              <ParamGrid cols={PAPER_GRID_COLS} className="mt-1.5 border-t pt-1.5">
+                <ParamField
+                  label="16 笔金额口径"
+                  hint={`fixed=绝对金额（默认，向后兼容）；equity=按权益等比缩放；A3 逐档加严：档1 最松（浮亏 + 当日缩量）→ 档2 + 收盘站回前3日低点 → 档3 + 此前破过新低 → 档4 最严（+ 缩量 < 5日均量 × ${number(account.config.oversold_volume_ratio ?? 0.8, 2)}）。${account.config.installment_pattern ? '下一轮建仓起生效（本轮已定格，架构原则 3）。对应配置字段 installment_pattern，回测页同步可调，可先回测验证。' : '当前为老配置（未显式设置模式），按金额序列与严格度自动识别；点选任一模式即迁移。'}`}
+                  save={equityScale ? undefined : scaleSave}
+                >
                   <SelectField value={scaleModeInput || scaleMode} onValueChange={setScaleModeInput} disabled={savingScale} options={[
                     { value: 'fixed', label: 'fixed · 绝对金额（默认）' },
                     { value: 'equity', label: 'equity · 按权益等比缩放' },
                   ]} ariaLabel="16 笔金额口径" />
-                </Field>
-                <Field label="缩放下限（倍）" hint="equity 模式下的放大倍数下限：权益回撤时最少按该倍数下注（默认 0.5）；fixed 模式下不生效但可预填" className="w-40">
+                </ParamField>
+                <ParamField
+                  label="缩放下限（倍）"
+                  hint="equity 模式下的放大倍数下限：权益回撤时最少按该倍数下注（默认 0.5）；fixed 模式下不生效但可预填"
+                >
                   <NumberInput step={0.1} min={0.05} max={1} allowEmpty placeholder={number(scaleFloor, 2)} value={scaleFloorInput} onChange={setScaleFloorInput} disabled={savingScale} />
-                </Field>
-                {(scaleModeInput || scaleMode) === 'equity' && (
-                  <Field label="最大个股持仓金额" hint={`equity 口径下单只个股累计永久投入封顶（单位万元，0 = 不限；留空 = 沿用当前值）。达上限后不再加仓（先到先停），保存后下一笔加仓起生效；当前 ${maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}`} className="w-40">
+                </ParamField>
+                {equityScale && (
+                  <ParamField
+                    label="最大个股持仓金额"
+                    hint={`当前 ${maxPosAmount > 0 ? `${number(maxPosAmount / 10000, 2)} 万` : '不限'}（万元，0 = 不限；留空 = 沿用当前值）。equity 口径下单只个股累计永久投入封顶，达上限后不再加仓（先到先停），保存后下一笔加仓起生效`}
+                    save={scaleSave}
+                  >
                     <NumberInput unit="万" min={0} step={10} allowEmpty placeholder={maxPosAmount > 0 ? number(maxPosAmount / 10000, 2) : '0'} value={maxPosInput} onChange={setMaxPosInput} disabled={savingScale} />
-                  </Field>
+                  </ParamField>
                 )}
-                <Button size="sm" className="h-8" onClick={() => void saveScale()} disabled={savingScale}>{savingScale ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingScale ? '正在保存' : '保存金额口径'}</Button>
-              </div>
-              <div className="mt-2 border-t pt-2">
-                <FormGrid>
-                  <Field label="回撤加仓单轮上限（次）" hint={`当前 ${ddMaxAdds} 次（达上限即不再回撤加仓，默认 3）`}>
-                    <NumberInput unit="次" min={1} max={16} step={1} allowEmpty placeholder={String(ddMaxAdds)} value={ddMaxAddsInput} onChange={setDdMaxAddsInput} disabled={savingDdAdds} />
-                  </Field>
-                  <Field label="回撤加仓最小间隔（交易日）" hint={`当前 ${ddGapDays} 个交易日（默认 2 = 相邻交易日不连加）`}>
-                    <NumberInput unit="交易日" min={1} max={20} step={1} allowEmpty placeholder={String(ddGapDays)} value={ddGapDaysInput} onChange={setDdGapDaysInput} disabled={savingDdGap} />
-                  </Field>
-                </FormGrid>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <Button size="sm" className="h-8" onClick={() => void saveDdMaxAdds()} disabled={savingDdAdds || ddMaxAddsInput === ''}>{savingDdAdds ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDdAdds ? '正在保存' : '保存上限'}</Button>
-                  <Button size="sm" className="h-8" onClick={() => void saveDdGapDays()} disabled={savingDdGap || ddGapDaysInput === ''}>{savingDdGap ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingDdGap ? '正在保存' : '保存间隔'}</Button>
-                </div>
-                <p className="mt-1.5 text-[10px] leading-4 text-muted-foreground">仅约束浮盈右侧回撤加仓，A3 浮亏加仓不受限；下一根 K 线起生效。</p>
-              </div>
+                <ParamField
+                  label="回撤加仓单轮上限（次）"
+                  hint={`当前 ${ddMaxAdds} 次（达上限即不再回撤加仓，默认 3）；仅约束浮盈右侧回撤加仓，A3 浮亏加仓不受限；下一根 K 线起生效。`}
+                  save={<SaveInline label="保存上限" onClick={() => void saveDdMaxAdds()} disabled={ddMaxAddsInput === ''} saving={savingDdAdds} dirty={draftDirty(ddMaxAddsInput, ddMaxAdds)} />}
+                >
+                  <NumberInput unit="次" min={1} max={16} step={1} allowEmpty placeholder={String(ddMaxAdds)} value={ddMaxAddsInput} onChange={setDdMaxAddsInput} disabled={savingDdAdds} />
+                </ParamField>
+                <ParamField
+                  label="回撤加仓最小间隔（交易日）"
+                  hint={`当前 ${ddGapDays} 个交易日（默认 2 = 相邻交易日不连加）`}
+                  save={<SaveInline label="保存间隔" onClick={() => void saveDdGapDays()} disabled={ddGapDaysInput === ''} saving={savingDdGap} dirty={draftDirty(ddGapDaysInput, ddGapDays)} />}
+                >
+                  <NumberInput unit="交易日" min={1} max={20} step={1} allowEmpty placeholder={String(ddGapDays)} value={ddGapDaysInput} onChange={setDdGapDaysInput} disabled={savingDdGap} />
+                </ParamField>
+              </ParamGrid>
             </ParamSection>
+            </div>
 
             {/* 4. 止盈（价格轨 / 账户轨 / Trailing） */}
+            <div className="mb-1.5">
             <ParamSection
               id="take-profit"
               title={SECTION_META['take-profit'].title}
@@ -2202,40 +2351,45 @@ export default function PaperPage() {
               open={sections.isOpen('take-profit')}
               onOpenChange={(next) => sections.setOpen('take-profit', next)}
             >
-              <FormGrid>
-                <div className="flex items-start gap-2">
-                  <Field label="价格轨止盈（%）" hint={`价格轨：个股腿浮动盈亏达到该幅度即清仓（独立判定）；当前 ${number(priceTpCurrent * 100, 2)}%，保存后下一根 K 线起生效`} className="flex-1">
-                    <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(priceTpCurrent * 100, 2)} value={priceTpInput} onChange={setPriceTpInput} disabled={savingPriceTp} />
-                  </Field>
-                  <Button size="sm" className="mt-[24px] h-8" onClick={() => void savePriceTakeProfit()} disabled={savingPriceTp || priceTpInput === ''}>{savingPriceTp ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingPriceTp ? '正在保存' : '保存价格轨'}</Button>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Field label="账户轨止盈（%）" hint={`账户轨：账户收益（个股腿浮动盈亏 + 本轮做T/逆T净贡献）达到该幅度即清仓（独立判定）；当前 ${number(accountTpCurrent * 100, 2)}%，保存后下一根 K 线起生效`} className="flex-1">
-                    <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(accountTpCurrent * 100, 2)} value={accountTpInput} onChange={setAccountTpInput} disabled={savingAccountTp} />
-                  </Field>
-                  <Button size="sm" className="mt-[24px] h-8" onClick={() => void saveAccountTakeProfit()} disabled={savingAccountTp || accountTpInput === ''}>{savingAccountTp ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingAccountTp ? '正在保存' : '保存账户轨'}</Button>
-                </div>
-              </FormGrid>
-              <fieldset disabled={!trailingEnabled} className="m-0 mt-2 min-w-0 border-0 p-0">
-                <div className="rounded-lg border bg-card p-3">
-                  <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                    <Field label="回撤清仓（%）" hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} /></Field>
-                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingDd()} disabled={savingTrailing || trailingDdInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存回撤'}</Button>
-                    <Field
-                      label="回撤上限（%）"
-                      hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}
-                      action={<InlineSwitch checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" disabled={savingTrailing} />}
-                    >
-                      <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} />
-                    </Field>
-                    <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveTrailingAtrCap()} disabled={savingTrailing || trailingAtrCapInput === ''}>{savingTrailing ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingTrailing ? '正在保存' : '保存上限'}</Button>
-                  </div>
-                </div>
-                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">开启后：浮盈达到价格轨止盈（默认 15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭 = 到点即一次性清仓（旧行为）。激活点复用价格轨止盈，不额外设阈值。回撤比例越大越「拿得住」，越小越「锁利快」。改动保存后下一根 K 线起生效。</p>
-              </fieldset>
+              {/* 止盈 4 个字段合并为一个栅格：4 列等分正好填满整行（自动 220px 轨道会留 1 条空轨）。 */}
+              <ParamGrid cols="grid-cols-1 sm:grid-cols-2 xl:grid-cols-4">
+                <ParamField
+                  label="价格轨止盈（%）"
+                  hint={`当前 ${number(priceTpCurrent * 100, 2)}%（个股腿浮动盈亏达到即清仓，独立判定；保存后下一根 K 线起生效）`}
+                  save={<SaveInline label="保存价格轨" onClick={() => void savePriceTakeProfit()} disabled={priceTpInput === ''} saving={savingPriceTp} dirty={draftDirty(priceTpInput, priceTpCurrent * 100)} />}
+                >
+                  <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(priceTpCurrent * 100, 2)} value={priceTpInput} onChange={setPriceTpInput} disabled={savingPriceTp} />
+                </ParamField>
+                <ParamField
+                  label="账户轨止盈（%）"
+                  hint={`当前 ${number(accountTpCurrent * 100, 2)}%（账户收益 = 个股腿浮动盈亏 + 本轮做T/逆T净贡献，达到即清仓，独立判定；保存后下一根 K 线起生效）`}
+                  save={<SaveInline label="保存账户轨" onClick={() => void saveAccountTakeProfit()} disabled={accountTpInput === ''} saving={savingAccountTp} dirty={draftDirty(accountTpInput, accountTpCurrent * 100)} />}
+                >
+                  <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(accountTpCurrent * 100, 2)} value={accountTpInput} onChange={setAccountTpInput} disabled={savingAccountTp} />
+                </ParamField>
+                <ParamField
+                  label="回撤清仓（%）"
+                  hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）；开启后浮盈达到价格轨止盈（默认 15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭 = 到点即一次性清仓（旧行为）。激活点复用价格轨止盈，不额外设阈值。回撤比例越大越「拿得住」，越小越「锁利快」。改动保存后下一根 K 线起生效。`}
+                  fieldsetDisabled={!trailingEnabled}
+                  save={<SaveInline label="保存回撤" onClick={() => void saveTrailingDd()} disabled={!trailingEnabled || trailingDdInput === ''} saving={savingTrailing} dirty={draftDirty(trailingDdInput, trailingDd * 100)} />}
+                >
+                  <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} />
+                </ParamField>
+                <ParamField
+                  label="回撤上限（%）"
+                  hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}
+                  fieldsetDisabled={!trailingEnabled}
+                  action={<InlineSwitch checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" disabled={savingTrailing || !trailingEnabled} />}
+                  save={<SaveInline label="保存上限" onClick={() => void saveTrailingAtrCap()} disabled={!trailingEnabled || trailingAtrCapInput === ''} saving={savingTrailing} dirty={draftDirty(trailingAtrCapInput, trailingAtrCap * 100)} />}
+                >
+                  <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} />
+                </ParamField>
+              </ParamGrid>
             </ParamSection>
+            </div>
 
             {/* 5. 超期与最大持仓（原「超期未 arm 处理」+「最大持仓天数」合并） */}
+            <div className="mb-1.5">
             <ParamSection
               id="holding"
               title={SECTION_META.holding.title}
@@ -2247,76 +2401,91 @@ export default function PaperPage() {
               open={sections.isOpen('holding')}
               onOpenChange={(next) => sections.setOpen('holding', next)}
             >
-              <div className="rounded-lg border bg-card p-3">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <strong className="text-[12px]">超期未 arm 处理</strong>
-                  <span className="text-[10px] text-muted-foreground">当前：{holdingDays != null ? (holdingMode === 'unarmed_clear' ? `持有 ≥${holdingDays} 日未arm即清` : `持有 ≥${holdingDays} 日降阈止盈${holdingTp != null ? ` → ${number(holdingTp * 100, 2)}%` : ''}`) : '关闭'}</span>
-                </div>
-                <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                  <Field label="模式" hint="unarmed_clear=持有N日未arm即清（默认）；tp_override=超期降阈止盈">
+              <div>
+                <strong className="block text-[12px] leading-[18px]">超期未 arm 处理</strong>
+                <ParamGrid cols={PAPER_GRID_COLS} className="mt-1">
+                  <ParamField label="模式" hint="unarmed_clear=持有N日未arm即清（默认）；tp_override=超期降阈止盈。unarmed_clear：持有 ≥N 日且 trailing 未 arm（未到 15% 激活点）立即清仓（+8% 也清）；tp_override：持有 ≥N 日后止盈阈值降为设定百分比（两项需同时填写）。建议 22 个交易日 / 3%。">
                     <SelectField value={holdingModeInput || holdingMode} onValueChange={setHoldingModeInput} disabled={savingHolding} options={[
                       { value: 'unarmed_clear', label: '持有 N 日未 arm 即清' },
                       { value: 'tp_override', label: '超期降阈止盈（降阈后止盈）' },
                     ]} ariaLabel="超期未 arm 处理模式" />
-                  </Field>
-                  <Field label="超期天数（交易日）" hint="持有 ≥N 个交易日后触发上方规则；留空=关闭"><NumberInput unit="日" min={1} max={250} step={1} allowEmpty placeholder={holdingDays != null ? String(holdingDays) : '22'} value={holdingDaysInput} onChange={setHoldingDaysInput} disabled={savingHolding} /></Field>
-                  {(holdingModeInput || holdingMode) === 'tp_override' && (
-                    <Field label="降阈后止盈（%）" hint="价格轨/账户轨同时降为该值"><NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={holdingTp != null ? number(holdingTp * 100, 2) : '3'} value={holdingTpInput} onChange={setHoldingTpInput} disabled={savingHolding} /></Field>
+                  </ParamField>
+                  <ParamField label="超期天数（交易日）" hint="持有 ≥N 个交易日后触发上方规则；留空=关闭" save={holdingTpMode ? undefined : holdingSave}>
+                    <NumberInput unit="日" min={1} max={250} step={1} allowEmpty placeholder={holdingDays != null ? String(holdingDays) : '22'} value={holdingDaysInput} onChange={setHoldingDaysInput} disabled={savingHolding} />
+                  </ParamField>
+                  {holdingTpMode && (
+                    <ParamField label="降阈后止盈（%）" hint="价格轨/账户轨同时降为该值" save={holdingSave}>
+                      <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={holdingTp != null ? number(holdingTp * 100, 2) : '3'} value={holdingTpInput} onChange={setHoldingTpInput} disabled={savingHolding} />
+                    </ParamField>
                   )}
-                  <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveHoldingOverride()} disabled={savingHolding || holdingDaysInput === '' || ((holdingModeInput || holdingMode) === 'tp_override' && holdingTpInput === '')}>{savingHolding ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingHolding ? '正在保存' : '保存超期规则'}</Button>
-                </div>
-                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">unarmed_clear：持有 ≥N 日且 trailing 未 arm（未到 15% 激活点）立即清仓（+8% 也清）；tp_override：持有 ≥N 日后止盈阈值降为设定百分比（两项需同时填写）。建议 22 个交易日 / 3%。</p>
+                </ParamGrid>
               </div>
-              <div className="mt-2 rounded-lg border bg-card p-3">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <strong className="text-[12px]">最大持仓天数（强制清仓）</strong>
-                  <span className="text-[10px] text-muted-foreground">当前：{forceExitDays > 0 ? `持有 ≥${forceExitDays} 日 → 强平` : '不限'}</span>
-                </div>
-                <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                  <Field label="最大持仓天数（交易日）" hint="0 = 不限；超期无条件强平"><NumberInput unit="日" min={0} max={250} step={1} allowEmpty placeholder={String(forceExitDays)} value={forceExitInput} onChange={setForceExitInput} disabled={savingForceExit} /></Field>
-                  <Button size="sm" className="h-8 justify-self-start sm:mt-[24px]" onClick={() => void saveForceExit()} disabled={savingForceExit || forceExitInput === ''}>{savingForceExit ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingForceExit ? '正在保存' : '保存强平'}</Button>
-                </div>
-                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">独立于超期降阈止盈：那个只把止盈阈值从 15% 降下来，这个到期直接强制清仓。0 = 不限（默认）。</p>
+              <div className="mt-2 border-t pt-1.5">
+                <strong className="block text-[12px] leading-[18px]">最大持仓天数（强制清仓）</strong>
+                <ParamGrid cols={PAPER_GRID_COLS} className="mt-1">
+                  <ParamField
+                    label="最大持仓天数（交易日）"
+                    hint="0 = 不限；超期无条件强平。独立于超期降阈止盈：那个只把止盈阈值降下来，这个到期直接强制清仓；默认 0 = 不限。"
+                    save={<SaveInline label="保存强平" onClick={() => void saveForceExit()} disabled={forceExitInput === ''} saving={savingForceExit} dirty={draftDirty(forceExitInput, forceExitDays)} />}
+                  >
+                    <NumberInput unit="日" min={0} max={250} step={1} allowEmpty placeholder={String(forceExitDays)} value={forceExitInput} onChange={setForceExitInput} disabled={savingForceExit} />
+                  </ParamField>
+                </ParamGrid>
               </div>
             </ParamSection>
+            </div>
 
             {/* 6. 止损 */}
+            <div className="mb-1.5">
             <ParamSection
               id="stop-loss"
               title={SECTION_META['stop-loss'].title}
               icon={<SectionIcon id="stop-loss" />}
-              description={`硬止损：浮亏到线即平仓，不等最大持仓天数强平；ATR 模式按倍数×ATR/价格 clamp 上下限。当前：${stopLossMode === 'atr' ? `ATR ${number(slAtrMult, 1)}×（${number(slAtrFloor * 100, 0)}%~${number(slAtrCap * 100, 0)}%）` : stopLossPct < 0 ? `浮亏 ≤ ${Math.abs(stopLossPct * 100).toFixed(0)}% → 平仓` : '关闭'}`}
+              description={`硬止损：浮亏到线即平仓，不等最大持仓天数强平；ATR 模式按倍数×ATR/价格 clamp 上下限。当前 ${stopLossMode === 'atr' ? `ATR ${number(slAtrMult, 1)}×（${number(slAtrFloor * 100, 0)}%~${number(slAtrCap * 100, 0)}%）` : stopLossPct < 0 ? `浮亏 ≤ ${Math.abs(stopLossPct * 100).toFixed(0)}% → 平仓` : '关闭'}`}
               summary={sectionSummaries['stop-loss']}
               action={<Badge tone={stopLossMode === 'atr' || stopLossPct < 0 ? 'indigo' : 'neutral'}>{stopLossMode === 'atr' ? 'ATR 自适应' : stopLossPct < 0 ? '已开启' : '关闭'}</Badge>}
               errorCount={sectionErrorCount('stop-loss')}
               open={sections.isOpen('stop-loss')}
               onOpenChange={(next) => sections.setOpen('stop-loss', next)}
             >
-              <div className="grid items-start gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                <Field label="止损模式" hint="fixed=固定；atr=ATR 自适应">
+              <ParamGrid cols={PAPER_GRID_COLS}>
+                <ParamField label="止损模式" hint="fixed=固定；atr=ATR 自适应；与超期强平互补：止损「亏到线就走」，超期「持有太久就走」；ATR 三参数各自填新值点保存、留空沿用；下一根 K 线起生效。">
                   <SelectField value={slModeInput || stopLossMode} onValueChange={(v) => void saveStopLossMode(v as StrategyConfig['stop_loss_mode'])} disabled={savingSlMode} options={[
                     { value: 'fixed', label: '固定止损' },
                     { value: 'atr', label: 'ATR 自适应' },
                   ]} ariaLabel="止损模式" />
-                </Field>
+                </ParamField>
                 {stopLossMode === 'atr' ? (
                   <>
-                    <Field label="ATR 倍数（×）" hint={`当前 ${number(slAtrMult, 1)}×`}><NumberInput unit="×" min={0.1} max={10} step={0.1} allowEmpty placeholder={number(slAtrMult, 1)} value={slAtrMultInput} onChange={setSlAtrMultInput} disabled={savingSlAtr} /></Field>
-                    <Field label="幅度下限（%）" hint={`当前 ${number(slAtrFloor * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrFloor * 100, 1)} value={slAtrFloorInput} onChange={setSlAtrFloorInput} disabled={savingSlAtr} /></Field>
-                    <Field label="幅度上限（%）" hint={`当前 ${number(slAtrCap * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrCap * 100, 1)} value={slAtrCapInput} onChange={setSlAtrCapInput} disabled={savingSlAtr} /></Field>
-                    <Button size="sm" className="h-8" onClick={() => void saveStopLossAtr()} disabled={savingSlAtr}>{savingSlAtr ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingSlAtr ? '正在保存' : '保存 ATR 参数'}</Button>
+                    <ParamField label="ATR 倍数（×）" hint={`当前 ${number(slAtrMult, 1)}×`}>
+                      <NumberInput unit="×" min={0.1} max={10} step={0.1} allowEmpty placeholder={number(slAtrMult, 1)} value={slAtrMultInput} onChange={setSlAtrMultInput} disabled={savingSlAtr} />
+                    </ParamField>
+                    <ParamField label="幅度下限（%）" hint={`当前 ${number(slAtrFloor * 100, 1)}%`}>
+                      <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrFloor * 100, 1)} value={slAtrFloorInput} onChange={setSlAtrFloorInput} disabled={savingSlAtr} />
+                    </ParamField>
+                    <ParamField
+                      label="幅度上限（%）"
+                      hint={`当前 ${number(slAtrCap * 100, 1)}%`}
+                      save={<SaveInline label="保存 ATR 参数" onClick={() => void saveStopLossAtr()} saving={savingSlAtr} dirty={draftDirty(slAtrMultInput, slAtrMult) || draftDirty(slAtrFloorInput, slAtrFloor * 100) || draftDirty(slAtrCapInput, slAtrCap * 100)} />}
+                    >
+                      <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrCap * 100, 1)} value={slAtrCapInput} onChange={setSlAtrCapInput} disabled={savingSlAtr} />
+                    </ParamField>
                   </>
                 ) : (
-                  <>
-                    <Field label="止损比例（%，负值）" hint="0 = 关闭"><NumberInput unit="%" min={-100} max={0} step={1} allowEmpty placeholder={String((stopLossPct * 100).toFixed(0))} value={stopLossInput} onChange={setStopLossInput} disabled={savingStopLoss} /></Field>
-                    <Button size="sm" className="h-8" onClick={() => void saveStopLoss()} disabled={savingStopLoss || stopLossInput === ''}>{savingStopLoss ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingStopLoss ? '正在保存' : '保存止损'}</Button>
-                  </>
+                  <ParamField
+                    label="止损比例（%，负值）"
+                    hint="0 = 关闭；与超期强平互补：止损「亏到线就走」，超期「持有太久就走」；下一根 K 线起生效。"
+                    save={<SaveInline label="保存止损" onClick={() => void saveStopLoss()} disabled={stopLossInput === ''} saving={savingStopLoss} dirty={draftDirty(stopLossInput, stopLossPct * 100)} />}
+                  >
+                    <NumberInput unit="%" min={-100} max={0} step={1} allowEmpty placeholder={String((stopLossPct * 100).toFixed(0))} value={stopLossInput} onChange={setStopLossInput} disabled={savingStopLoss} />
+                  </ParamField>
                 )}
-              </div>
-              <p className="mt-2 text-[10px] leading-4 text-muted-foreground">与超期强平互补：止损「亏到线就走」，超期「持有太久就走」。ATR 三参数各自填新值点保存、留空沿用；下一根 K 线起生效。</p>
+              </ParamGrid>
             </ParamSection>
+            </div>
 
             {/* 7. 量价背离（缩量口径）：从原「做 T 止盈与截止」面板拆出 */}
+            <div className="mb-1.5">
             <ParamSection
               id="risk-volume"
               title={SECTION_META['risk-volume'].title}
@@ -2327,22 +2496,27 @@ export default function PaperPage() {
               open={sections.isOpen('risk-volume')}
               onOpenChange={(next) => sections.setOpen('risk-volume', next)}
             >
-              <div className="flex flex-wrap items-end gap-2">
-                <Field label="缩量口径" hint="annualized=线性年化（默认）/debiased=实测去偏/cumulative=旧口径（回滚）" className="w-44">
+              <ParamGrid cols={PAPER_GRID_COLS}>
+                <ParamField label="缩量口径" hint="annualized=线性年化（默认）/debiased=实测去偏/cumulative=旧口径（回滚）">
                   <SelectField value={riskCaliber || riskCaliberCurrent} onValueChange={setRiskCaliber} disabled={savingRisk} options={[
                     { value: 'annualized', label: 'annualized · 线性年化（默认）' },
                     { value: 'debiased', label: 'debiased · 实测分布去偏' },
                     { value: 'cumulative', label: 'cumulative · 旧口径（回滚）' },
                   ]} ariaLabel="Armed 量价背离缩量口径" />
-                </Field>
-                <Field label="缩量阈值（%）" hint="折算后当日量能 < 前5日均量 × 该比例即缩量" className="w-36">
+                </ParamField>
+                <ParamField
+                  label="缩量阈值（%）"
+                  hint="折算后当日量能 < 前5日均量 × 该比例即缩量"
+                  save={<SaveInline label="保存口径" onClick={() => void saveRiskCaliber()} saving={savingRisk} dirty={draftDirty(riskCaliber, riskCaliberCurrent) || draftDirty(riskRatio, riskRatioCurrent * 100)} />}
+                >
                   <NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(riskRatioCurrent * 100, 0)} value={riskRatio} onChange={setRiskRatio} disabled={savingRisk} />
-                </Field>
-                <Button size="sm" className="h-8" onClick={() => void saveRiskCaliber()} disabled={savingRisk}>{savingRisk ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingRisk ? '正在保存' : '保存口径'}</Button>
-              </div>
+                </ParamField>
+              </ParamGrid>
             </ParamSection>
+            </div>
 
             {/* 8. ETF beta 腿 */}
+            <div className="mb-1.5">
             <ParamSection
               id="etf-beta"
               title={SECTION_META['etf-beta'].title}
@@ -2360,35 +2534,47 @@ export default function PaperPage() {
               onOpenChange={(next) => sections.setOpen('etf-beta', next)}
             >
               <fieldset disabled={!etfEnabled} className="m-0 min-w-0 border-0 p-0">
-                <FormGrid>
-                  <Field label="ETF 代码" hint={`当前 ${etfSymbol}`}><SelectField value={etfSymbolInput || etfSymbol} onValueChange={setEtfSymbolInput} disabled={savingEtf || !etfEnabled} options={[{ value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' }, { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' }, { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' }]} ariaLabel="ETF 代码" /></Field>
-                  <Field
+                <ParamGrid cols={PAPER_GRID_COLS}>
+                  <ParamField label="ETF 代码" hint={`当前 ${etfSymbol}`}>
+                    <SelectField value={etfSymbolInput || etfSymbol} onValueChange={setEtfSymbolInput} disabled={savingEtf || !etfEnabled} options={[{ value: 'sz.159915', label: 'sz.159915 · 创业板ETF易方达' }, { value: 'sz.159952', label: 'sz.159952 · 创业板ETF广发' }, { value: 'sz.159964', label: 'sz.159964 · 创业板ETF平安' }]} ariaLabel="ETF 代码" />
+                  </ParamField>
+                  <ParamField
                     label="仓位（%权益）"
                     hint={`当前 ${number(etfPct * 100, 0)}%`}
                     action={<InlineSwitch checked={etfCoexist} onCheckedChange={(checked) => void toggleEtfCoexist(checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" disabled={savingEtf || !etfEnabled} />}
                   >
                     <NumberInput unit="%" min={1} max={70} step={1} allowEmpty placeholder={number(etfPct * 100, 0)} value={etfPctInput} onChange={setEtfPctInput} disabled={savingEtf || !etfEnabled} />
-                  </Field>
-                  <Field
+                  </ParamField>
+                  <ParamField
                     label="入场均线（日）"
                     hint={`当前 ${etfEntryMa} 日；「双均线」开启时还须站上出场均线`}
                     action={<InlineSwitch checked={account?.config?.etf_entry_require_exit_ma !== false} onCheckedChange={(checked) => void toggleEtfRequireExitMa(checked)} label="双均线" title="入场须同时站上出场均线：开启（默认）时除站上入场均线外还须站上出场均线才建仓，防「刚跌破出场均线清仓、次日又买回」的 T+1 隔日空转；关闭则只看入场均线" disabled={savingEtf || !etfEnabled} />}
                   >
                     <NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfEntryMa)} value={etfEntryMaInput} onChange={setEtfEntryMaInput} disabled={savingEtf || !etfEnabled} />
-                  </Field>
-                  <Field label="出场均线（日）" hint={`当前 ${etfExitMa} 日`}><NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfExitMa)} value={etfExitMaInput} onChange={setEtfExitMaInput} disabled={savingEtf || !etfEnabled} /></Field>
-                  <Field label="硬止损（%）" hint={`当前 ${number(etfStop * 100, 1)}%`}><NumberInput unit="%" min={0.1} max={99} step={0.1} allowEmpty placeholder={number(etfStop * 100, 1)} value={etfStopInput} onChange={setEtfStopInput} disabled={savingEtf || !etfEnabled} /></Field>
-                  <Field label="不追高上限（偏离均线 %）" hint={`当前 ${etfDev > 0 ? `${number(etfDev * 100, 1)}%（关闭=0）` : '关闭'}`}><NumberInput unit="%" min={0} max={50} step={0.5} allowEmpty placeholder={number(etfDev * 100, 1)} value={etfDevInput} onChange={setEtfDevInput} disabled={savingEtf || !etfEnabled} /></Field>
-                  <Field label="清仓后冷却（交易日）" hint={`当前 ${etfCooldown > 0 ? `${etfCooldown} 个交易日（关闭=0）` : '关闭'}`}><NumberInput unit="日" min={0} max={60} step={1} allowEmpty placeholder={String(etfCooldown)} value={etfCooldownInput} onChange={setEtfCooldownInput} disabled={savingEtf || !etfEnabled} /></Field>
-                </FormGrid>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <Button size="sm" className="h-8" onClick={() => void saveEtfConfig()} disabled={savingEtf || !etfEnabled}>{savingEtf ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingEtf ? '正在保存' : '保存 ETF'}</Button>
-                  <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；ETF 不占 16 笔加仓序列{etfCoexist ? '，与个股并存、共用现金（建仓额度按可用现金封顶）' : '，与个股互斥：个股建仓后 ETF 自动卖出'}。首版仅支持创业板 ETF（结算规则 100 份/手、T+1、±20%）。</p>
-                </div>
+                  </ParamField>
+                  <ParamField label="出场均线（日）" hint={`当前 ${etfExitMa} 日`}>
+                    <NumberInput unit="日" min={2} max={250} step={1} allowEmpty placeholder={String(etfExitMa)} value={etfExitMaInput} onChange={setEtfExitMaInput} disabled={savingEtf || !etfEnabled} />
+                  </ParamField>
+                  <ParamField label="硬止损（%）" hint={`当前 ${number(etfStop * 100, 1)}%`}>
+                    <NumberInput unit="%" min={0.1} max={99} step={0.1} allowEmpty placeholder={number(etfStop * 100, 1)} value={etfStopInput} onChange={setEtfStopInput} disabled={savingEtf || !etfEnabled} />
+                  </ParamField>
+                  <ParamField label="不追高上限（偏离均线 %）" hint={`当前 ${etfDev > 0 ? `${number(etfDev * 100, 1)}%（关闭=0）` : '关闭'}`}>
+                    <NumberInput unit="%" min={0} max={50} step={0.5} allowEmpty placeholder={number(etfDev * 100, 1)} value={etfDevInput} onChange={setEtfDevInput} disabled={savingEtf || !etfEnabled} />
+                  </ParamField>
+                  <ParamField
+                    label="清仓后冷却（交易日）"
+                    hint={`当前 ${etfCooldown > 0 ? `${etfCooldown} 个交易日（关闭=0）` : '关闭'}；留空沿用当前值；ETF 不占 16 笔加仓序列${etfCoexist ? '，与个股并存、共用现金（建仓额度按可用现金封顶）' : '，与个股互斥：个股建仓后 ETF 自动卖出'}。首版仅支持创业板 ETF（结算规则 100 份/手、T+1、±20%）。`}
+                    save={<SaveInline label="保存 ETF" onClick={() => void saveEtfConfig()} disabled={!etfEnabled} saving={savingEtf} dirty={draftDirty(etfSymbolInput, etfSymbol) || draftDirty(etfPctInput, etfPct * 100) || draftDirty(etfEntryMaInput, etfEntryMa) || draftDirty(etfExitMaInput, etfExitMa) || draftDirty(etfStopInput, etfStop * 100) || draftDirty(etfDevInput, etfDev * 100) || draftDirty(etfCooldownInput, etfCooldown)} />}
+                  >
+                    <NumberInput unit="日" min={0} max={60} step={1} allowEmpty placeholder={String(etfCooldown)} value={etfCooldownInput} onChange={setEtfCooldownInput} disabled={savingEtf || !etfEnabled} />
+                  </ParamField>
+                </ParamGrid>
               </fieldset>
             </ParamSection>
+            </div>
 
             {/* 9. 闲置资金逆回购：从原「做 T 止盈与截止」面板拆出 */}
+            <div className="mb-1.5">
             <ParamSection
               id="repo"
               title={SECTION_META.repo.title}
@@ -2405,25 +2591,26 @@ export default function PaperPage() {
               open={sections.isOpen('repo')}
               onOpenChange={(next) => sections.setOpen('repo', next)}
             >
-              <fieldset disabled={!(repoEnabledDraft ?? repoEnabledCurrent)} className="m-0 min-w-0 border-0 p-0">
-                <div className="flex flex-wrap items-end gap-2">
-                  <Field label="年化下限（%）" hint="每日收益率在 [下限, 上限] 区间按日期确定性取值" className="w-32">
-                    <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMinCurrent * 100, 2)} value={repoMinInput} onChange={setRepoMinInput} disabled={savingRepo} />
-                  </Field>
-                  <Field label="年化上限（%）" hint="上限最多 10%（防误填成 100%）；须 ≥ 下限" className="w-32">
-                    <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMaxCurrent * 100, 2)} value={repoMaxInput} onChange={setRepoMaxInput} disabled={savingRepo} />
-                  </Field>
-                </div>
-              </fieldset>
-              <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                <Button size="sm" className="h-8" onClick={() => void saveRepo()} disabled={savingRepo}>{savingRepo ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingRepo ? '正在保存' : '保存逆回购'}</Button>
-                <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；逆回购收益每日盘后结算，与回测同一套算法。</p>
-              </div>
+              <ParamGrid cols={PAPER_GRID_COLS}>
+                <ParamField label="年化下限（%）" hint="每日收益率在 [下限, 上限] 区间按日期确定性取值" fieldsetDisabled={!(repoEnabledDraft ?? repoEnabledCurrent)}>
+                  <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMinCurrent * 100, 2)} value={repoMinInput} onChange={setRepoMinInput} disabled={savingRepo} />
+                </ParamField>
+                <ParamField
+                  label="年化上限（%）"
+                  hint="上限最多 10%（防误填成 100%）；须 ≥ 下限；留空沿用当前值；逆回购收益每日盘后结算，与回测同一套算法。"
+                  fieldsetDisabled={!(repoEnabledDraft ?? repoEnabledCurrent)}
+                  save={<SaveInline label="保存逆回购" onClick={() => void saveRepo()} saving={savingRepo} dirty={draftDirty(repoMinInput, repoMinCurrent * 100) || draftDirty(repoMaxInput, repoMaxCurrent * 100) || repoEnabledDraft !== null} />}
+                >
+                  <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMaxCurrent * 100, 2)} value={repoMaxInput} onChange={setRepoMaxInput} disabled={savingRepo} />
+                </ParamField>
+              </ParamGrid>
             </ParamSection>
+            </div>
               </>
             )}
 
             {/* 10. 盈利提现 */}
+            <div className="mb-1.5 last:mb-0">
             <ParamSection
               id="withdraw"
               title={SECTION_META.withdraw.title}
@@ -2435,34 +2622,45 @@ export default function PaperPage() {
               open={sections.isOpen('withdraw')}
               onOpenChange={(next) => sections.setOpen('withdraw', next)}
             >
-              <div className="mb-2 flex items-center gap-2 text-[11px]">
-                <span className="text-muted-foreground">提现模式</span>
-                <Segmented value={wdModeInput || wdMode} onChange={setWdModeInput} options={[{ value: 'none', label: '关闭' }, { value: 'monthly', label: '每月提现' }, { value: 'per_trade', label: '每笔提现' }]} />
-              </div>
-              <FormGrid>
-                <Field label="提取方式" hint={wdMethod === 'ratio' ? `当前 ${number(wdRatio * 100, 1)}%` : `当前 ${money(wdFixed)}`}>
+              <ParamGrid cols={PAPER_GRID_COLS}>
+                <ParamField label="提现模式" hint="关闭 / 每月提现 / 每笔提现（保存后下一根 K 线起生效）；提现会真实扣减账户现金，累计提现额见下方「累计提现」指标与「提现记录」。">
+                  <Segmented value={wdModeInput || wdMode} onChange={setWdModeInput} options={[{ value: 'none', label: '关闭' }, { value: 'monthly', label: '每月提现' }, { value: 'per_trade', label: '每笔提现' }]} />
+                </ParamField>
+                <ParamField label="提取方式" hint={wdMethod === 'ratio' ? `当前 ${number(wdRatio * 100, 1)}%` : `当前 ${money(wdFixed)}`}>
                   <SelectField value={wdMethodInput || wdMethod} onValueChange={setWdMethodInput} options={[{ value: 'ratio', label: '按盈利比例' }, { value: 'fixed', label: '按固定金额' }]} ariaLabel="提现提取方式" />
-                </Field>
+                </ParamField>
                 {(wdMethodInput || wdMethod) === 'ratio' ? (
-                  <Field label="提取比例（%）" hint="提取当期已实现盈亏的该比例"><NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(wdRatio * 100, 1)} value={wdRatioInput} onChange={setWdRatioInput} disabled={savingWithdraw} /></Field>
+                  <ParamField
+                    label="提取比例（%）"
+                    hint="提取当期已实现盈亏的该比例；留空沿用当前值。"
+                    save={withdrawSave}
+                  >
+                    <NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(wdRatio * 100, 1)} value={wdRatioInput} onChange={setWdRatioInput} disabled={savingWithdraw} />
+                  </ParamField>
                 ) : (
-                  <Field label="固定金额（元）" hint="当期盈利不足该金额时仍提取该金额，仅以现金余额封顶"><NumberInput unit="CNY" min={0} step={1000} precision={2} allowEmpty placeholder={money(wdFixed)} value={wdFixedInput} onChange={setWdFixedInput} disabled={savingWithdraw} /></Field>
+                  <ParamField
+                    label="固定金额（元）"
+                    hint="当期盈利不足该金额时仍提取该金额，仅以现金余额封顶；留空沿用当前值。"
+                    save={withdrawSave}
+                  >
+                    <NumberInput unit="CNY" min={0} step={1000} precision={2} allowEmpty placeholder={money(wdFixed)} value={wdFixedInput} onChange={setWdFixedInput} disabled={savingWithdraw} />
+                  </ParamField>
                 )}
                 {wdModeInput === 'monthly' || wdMode === 'monthly' ? (
-                  <Field
+                  <ParamField
                     label="当月不盈利则不提取"
                     hint={wdSkipNoProfit ? '无盈利月份跳过' : '无盈利月份仍按固定金额提取'}
                     action={<InlineSwitch checked={wdSkipNoProfit} onCheckedChange={(checked) => void toggleWithdrawSkip(checked)} label={wdSkipNoProfit ? '开启' : '关闭'} title="当月不盈利则不提取：开启时已实现盈亏 <= 0 的月份不触发提现；关闭则无盈利月份仍按固定金额提取（仅以现金余额封顶）" disabled={savingWithdraw} />}
-                  />
+                  >
+                    <div className="h-8" aria-hidden="true" />
+                  </ParamField>
                 ) : null}
-              </FormGrid>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <Button size="sm" className="h-8" onClick={() => void saveWithdrawConfig()} disabled={savingWithdraw}>{savingWithdraw ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingWithdraw ? '正在保存' : '保存提现配置'}</Button>
-                <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；提现会真实扣减账户现金，累计提现额见下方「累计提现」指标与「提现记录」。</p>
-              </div>
+              </ParamGrid>
             </ParamSection>
+            </div>
 
             {/* 11. 交易摩擦与撮合：原「交易费用配置」面板 + 从做 T 面板拆出的滑点模型/冲击系数 */}
+            <div className="mb-1.5 last:mb-0">
             <ParamSection
               id="friction"
               title={SECTION_META.friction.title}
@@ -2476,23 +2674,27 @@ export default function PaperPage() {
               <FeeConfigPanel value={fees} onChange={setFees} accountId={account?.id} onAccountUpdated={(state) => { setAccount(state); toast.success('当前账户的费用配置已更新。'); }} bare />
               {/* 滑点模型 / 冲击系数旧属做 T 面板：随 auto_strategy 同一门控（费用字段始终渲染）。 */}
               {account.auto_strategy && (
-                <div className="mt-2 flex flex-wrap items-end gap-2">
+                <ParamGrid cols={PAPER_GRID_COLS} className="mt-1.5">
                   {/* 滑点模型：fixed=固定 bps（旧行为）/ impact=平方根冲击成本（随成交量变化） */}
-                  <Field label="滑点模型" hint="fixed=固定 slippage（bps，旧行为）；impact=冲击成本模型，滑点随成交量变化（大单更贵）" className="w-56">
+                  <ParamField
+                    label="滑点模型"
+                    hint="fixed=固定 slippage（bps，旧行为）；impact=冲击成本模型，滑点随成交量变化（大单更贵）"
+                    save={slipImpact ? undefined : slipSave}
+                  >
                     <SelectField value={slipModelInput || slipModelCurrent} onValueChange={setSlipModelInput} disabled={savingSlip} options={[
                       { value: 'fixed', label: '固定 slippage（bps）' },
                       { value: 'impact', label: '冲击成本模型（随量变化）' },
                     ]} ariaLabel="滑点模型" />
-                  </Field>
-                  {(slipModelInput || slipModelCurrent) === 'impact' && (
-                    <Field label="冲击系数" hint="rate = 系数 × √(本笔量/当日成交量)；默认 1.0 时满额单≈√(参与度)" className="w-36">
+                  </ParamField>
+                  {slipImpact && (
+                    <ParamField label="冲击系数" hint="rate = 系数 × √(本笔量/当日成交量)；默认 1.0 时满额单≈√(参与度)" save={slipSave}>
                       <NumberInput unit="k" min={0} step={0.001} allowEmpty placeholder={number(impactKCurrent, 3)} value={impactKInput} onChange={setImpactKInput} disabled={savingSlip} />
-                    </Field>
+                    </ParamField>
                   )}
-                  <Button size="sm" className="h-8" onClick={() => void saveSlippageModel()} disabled={savingSlip}>{savingSlip ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingSlip ? '正在保存' : '保存滑点'}</Button>
-                </div>
+                </ParamGrid>
               )}
             </ParamSection>
+            </div>
           </div>
 
           <Panel
@@ -2528,7 +2730,7 @@ export default function PaperPage() {
               </Field>
             </FormGrid>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <Button size="sm" className="h-8" onClick={() => void submitFeishuConfig()} disabled={savingFeishu}>{savingFeishu ? <Loader2 className="animate-spin" /> : <Repeat2 />}{savingFeishu ? '正在保存' : '保存'}</Button>
+              <SaveInline onClick={() => void submitFeishuConfig()} disabled={savingFeishu} saving={savingFeishu} dirty={feishuUrlInput.trim() !== '' || feishuSecretInput.trim() !== ''} label="保存" />
               <Button size="sm" className="h-8" variant="outline" onClick={() => void sendFeishuTestMessage()} disabled={testingFeishu}>{testingFeishu ? <Loader2 className="animate-spin" /> : <Send />}{testingFeishu ? '正在发送' : '发送测试消息'}</Button>
               <p className="text-[10px] leading-4 text-muted-foreground">留空表示沿用当前值；签名密钥填空串表示清空。「发送测试消息」无视开关，直接发一条卡片验证连通性与签名。</p>
             </div>
