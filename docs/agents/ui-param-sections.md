@@ -307,6 +307,59 @@ export interface SectionToolbarProps {
   `PAPER_SECTIONS`，不参与折叠持久化，`errorCount` 恒 0。
 - 卡内布局、日期联动、随机种子、大盘门等逻辑与现状完全一致。
 
+### 3.6 保存按钮与栅格约定（方案 B，v4.2.1 起）
+
+> 适用于参数分组 body 的行内保存动作与栅格排布。当前由 `PaperPage.tsx` 落地，`BacktestPage.tsx`
+> 后续对齐时照此执行。共享件在 `frontend/src/components/Ui.tsx`（`SaveInline` / `ParamGrid`）；
+> 模拟交易页的字段外壳 `ParamField` 是 `PaperPage.tsx` 的本地组件（标签行 18px + 32px 控件行 + 10px 单行 hint）。
+
+**① `SaveInline` 规格**
+
+- 32px 高（`h-8`）、圆角 7px（`rounded-[7px]`）、`Check` 图标 + 文字（`label` 默认「保存」，`saving` 时显示「保存中」）。
+- 常态：描边 `#d9d6f5` / 底 `#f7f6ff` / 文字 `#5046d8`；`dirty`：主色实底白字；`saving`：`Loader2` 旋转且 `disabled`。
+- 必须与输入框同行（控件行 `flex items-center gap-1.5`，gap 6px），与 32px 输入框等高。
+- **禁止仅图标无文字；禁止用加号（`Plus`）当保存图标。**
+- 调用方传 `disabled` 时须保持与改造前相同的门控：例 Trailing 关闭时「保存回撤 / 保存上限」仍禁用——
+  `fieldsetDisabled` 只把输入框包进 fieldset，两个 `SaveInline` 在 fieldset 外并显式 `disabled={!trailingEnabled || draft === ''}`。
+
+**② `ParamGrid` 列模板**
+
+- ≥640px 用 `repeat(auto-fill, minmax(220px, 1fr))`（常量为 `PAPER_GRID_COLS`：`grid-cols-1 min-[640px]:grid-cols-[repeat(auto-fill,minmax(220px,1fr))]`），
+  <640px 仍单列 `grid-cols-1`；行距 `gap-y-2.5`、列距 `gap-x-5`（`ParamGrid` 自带）。不再使用固定 `xl:grid-cols-3 / 2xl:grid-cols-4`
+  或 `w-*` 固定宽度；1520px 下每组排 5 列。
+- **字段数恰好等于列数时（如止盈 4 字段），改用等分列填满整行**（如 `grid-cols-1 sm:grid-cols-2 xl:grid-cols-4`），
+  避免 auto-fill 仍生成空轨道、右侧留白。
+- 语义独立的小子块可保留独立栅格 / 分隔线 + 小标题（如 holding 的「超期未 arm 处理」与「最大持仓天数（强制清仓）」）。
+
+**③ 保存按钮位置**
+
+- 单字段保存：按钮放该字段输入行右侧（同一控件行，gap 6px）。
+- 多字段共同保存（如「保存金额口径」「保存 ATR 参数」「保存超期规则」「保存触发与限额」）：按钮放该子块最后一行控件右侧，
+  与所辖字段同屏，不单独成行。
+- 多字段共同保存只渲染一个按钮：按口径 / 条件分支只在一处挂载（如 `scaleSave` 在 fixed 口径由「16 笔金额口径」承载、
+  equity 口径由「最大个股持仓金额」承载），不得重复渲染。
+
+**④ 计数口径（模拟交易页，v4.2.1 现状）**
+
+- 全页渲染的 `SaveInline` **恒为 28**（equity/fixed × 固定止损/ATR 止损 四种模式均一致；源码 `<SaveInline` JSX 29 处，
+  含共享常量与条件分支，金额口径 fixed/equity、止损固定/ATR 各二选一，任一时刻实际渲染 28 个）。
+- 页面内含「保存」文案的按钮总数 = `SaveInline` 28 + `FeeConfigPanel` 的普通 `Button`「保存为全局默认」1 = **29**，
+  与改造前逐模式一致。
+- **禁止为凑数新增 `SaveInline`**；保存能力以既有 `save*` / `api.*` 调用为准，语义一一对应。
+
+**⑤ 参数区外独立卡片**
+
+- 飞书通知 / 池内轮动 / 行情卡片等参数区外独立卡片保持各自原有动作行布局，**不强制套 `ParamGrid` / `ParamField`**。
+- 其保存按钮可沿用 `SaveInline` 以保持全站样式一致（当前飞书通知的「保存」即为 `SaveInline`，不回退）。
+
+**本次改造的两个已决策例外**
+
+1. **止盈 4 字段组用等分列（而非 auto-fill）**：价格轨止盈 / 账户轨止盈 / 回撤清仓 / 回撤上限合并为单个 `ParamGrid`
+   （`grid-cols-1 sm:grid-cols-2 xl:grid-cols-4`）。auto-fill 220px 在 1520px 下生成 5 条轨道只占 4 条、留 1 条空轨，
+   故用 4 列等分填满整行；回撤两字段用 `ParamField` 的 `fieldsetDisabled` 只锁输入，按钮在 fieldset 外。
+2. **飞书保存按钮保留 `SaveInline`**：不回退为普通 `Button`（它计入全页 `SaveInline` 28 的渲染数；
+   `FeeConfigPanel` 的「保存为全局默认」仍是 `Button`，计入 29 的另一个）。
+
 ---
 
 ## 4. 折叠状态持久化契约（`frontend/src/lib/sectionState.ts`）

@@ -1,6 +1,6 @@
 import type { ReactNode, Ref } from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, ChevronDownIcon, ChevronsDownUp, ChevronsUpDown, FlaskConical, Inbox, Loader2, X } from 'lucide-react';
+import { AlertCircle, Check, ChevronDownIcon, ChevronsDownUp, ChevronsUpDown, FlaskConical, Inbox, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge as ShadcnBadge } from '@/components/ui/badge';
@@ -273,6 +273,68 @@ export function Field({
 /** 紧凑型表单栅格：固定宽度字段左对齐排布，不再把每个输入框拉满整列。 */
 export function FormGrid({ children, className = '' }: { children: ReactNode; className?: string }) {
   return <div className={cn('flex flex-wrap items-start gap-x-4 gap-y-2', className)}>{children}</div>;
+}
+
+/** 模拟交易页参数统一栅格（方案 B）：与 FormGrid 并存的独立契约，不改变既有栅格行为。 */
+const PARAM_GRID_COLS = 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4';
+
+export interface ParamGridProps {
+  children: ReactNode;
+  /** 覆盖默认列模板的 Tailwind 类（如 "sm:grid-cols-2 xl:grid-cols-3"）；不传走默认 sm 2 / xl 3 / 2xl 4 列。 */
+  cols?: string;
+  className?: string;
+}
+
+/**
+ * 参数面板统一栅格（方案 B）：`grid` 容器，行间距 10px、列间距 20px，
+ * 默认响应式 sm 2 列 / xl 3 列 / 2xl 4 列（移动端 1 列）。只负责排布，不渲染外壳。
+ */
+export function ParamGrid({ children, cols = PARAM_GRID_COLS, className }: ParamGridProps) {
+  return <div className={cn('grid gap-x-5 gap-y-2.5', cols, className)}>{children}</div>;
+}
+
+export interface SaveInlineProps {
+  /** 保存进行中：显示旋转的 Loader2 +「保存中」，并强制 disabled。 */
+  saving?: boolean;
+  /** 有未保存改动：主色实底白字；否则为浅紫描边常态。 */
+  dirty?: boolean;
+  onClick: () => void;
+  /** 按钮文案，默认「保存」；保存中统一显示「保存中」。 */
+  label?: string;
+  /** 调用方的可保存条件（校验未通过等）；saving 时无论此值如何都禁用。 */
+  disabled?: boolean;
+  /** 无障碍名称（如「保存止盈」）；不传时由可见文案提供。 */
+  ariaLabel?: string;
+}
+
+/**
+ * 行内保存按钮（方案 B）：与 32px 输入框同行等高，Check 图标 + 文案，禁止仅图标用法。
+ * 常态：描边 #d9d6f5 / 底 #f7f6ff / 文字 #5046d8；dirty：主色实底白字。
+ */
+export function SaveInline({
+  saving = false, dirty = false, onClick, label = '保存', disabled = false, ariaLabel,
+}: SaveInlineProps) {
+  const text = saving ? '保存中' : label.trim() || '保存';
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled || saving}
+      aria-label={ariaLabel}
+      aria-busy={saving || undefined}
+      className={cn(
+        'inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[7px] border px-2.5 text-[12px] font-medium leading-none outline-none transition-colors select-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-60',
+        dirty || saving
+          ? 'border-primary bg-primary text-primary-foreground hover:bg-primary/90'
+          : 'border-[#d9d6f5] bg-[#f7f6ff] text-[#5046d8] hover:border-[#c9c4f0] hover:bg-[#efedff]',
+      )}
+    >
+      {saving
+        ? <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+        : <Check className="size-3.5 shrink-0" aria-hidden="true" />}
+      <span>{text}</span>
+    </button>
+  );
 }
 
 export function Loading({ label = '正在读取数据' }: { label?: string }) {
