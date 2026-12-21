@@ -92,6 +92,36 @@ def test_beta_peak_capital_mutual_exclusive_carry_in():
     assert peak == pytest.approx(2_500.0)
 
 
+def test_beta_peak_capital_cross_round_holding_without_in_window_fill():
+    """跨轮持有：上一轮之前买入的补位 ETF 在本轮窗口内零成交 → 峰值 = 持仓成本（含费）。
+
+    回归报告 1bd2419b 的 R001/R003/R004/R005/R013/R024/R026：cash_parking 的补位 ETF
+    常跨轮持有（上一轮之前买入、本轮窗口内零成交），旧实现只在窗口内有 ETF 成交时才记
+    峰值 → 返回 0.0，``max_beta_invested`` 漏计整条 ETF 腿成本，轮次收益率被个股腿-only
+    分母放大（R003 显示 22.50%，应为 5.24%）。修复后峰值取窗口开始时的持仓成本。
+    """
+    fills = [
+        {"date": "2024-12-16", "side": "BUY", "quantity": 1_000, "price": 2.5, "fee": 1.25},
+    ]
+    peak = beta_peak_capital(fills, "2025-01-02", "2025-01-10", previous_day="2025-01-01")
+    assert peak == pytest.approx(2_501.25)  # 买入金额 2,500 + 买入费 1.25
+    assert peak > 0.0  # 不再是 0.0（旧 bug）
+
+
+def test_beta_peak_capital_cross_round_holding_sold_after_window():
+    """跨轮持有、窗口后才卖出：窗口内零成交仍按窗口开始时成本计峰值。
+
+    回放遇到窗口后第一笔成交（``day > end_date``）即停止，卖出发生在窗口后不影响
+    「本轮窗口内占用过这条 ETF 腿成本」的事实。
+    """
+    fills = [
+        {"date": "2024-12-16", "side": "BUY", "quantity": 1_000, "price": 2.5, "fee": 0.0},
+        {"date": "2025-02-03", "side": "SELL", "quantity": 1_000, "price": 2.7, "fee": 0.0},
+    ]
+    peak = beta_peak_capital(fills, "2025-01-02", "2025-01-10", previous_day="2025-01-01")
+    assert peak == pytest.approx(2_500.0)
+
+
 def test_beta_peak_capital_tracks_adds_then_trims():
     """轮内加仓推高峰值、减仓回落：峰值取窗口内成本账本的最高点。"""
     fills = [
@@ -151,6 +181,28 @@ def test_engine_decompose_round_writes_beta_peak_and_caps_return():
     }
     engine._decompose_round(item, "2025-01-10")
     assert item["max_beta_invested"] == pytest.approx(100_000.0)  # 40_000 × 2.5
+
+    rate = round_return_rate(
+        item["pnl"], item["max_invested"], item["max_beta_invested"],
+    )
+    assert rate == pytest.approx(50_000.0 / 300_000.0)   # 两腿合计 300,000
+    assert rate < item["pnl"] / item["max_invested"]      # 不再虚高
+
+
+def test_engine_decompose_round_counts_cross_round_holding_into_denominator():
+    """跨轮持有、轮内零 ETF 成交：max_beta_invested = 持仓成本，收益率不被个股腿分母放大。"""
+    engine = _bare_engine()
+    engine._beta_fills = [
+        {"date": "2024-12-16", "side": "BUY", "quantity": 40_000, "price": 2.5,
+         "fee": 0.0, "realized_pnl": 0.0},
+    ]
+    item = {
+        "start_date": "2025-01-02", "end_date": "2025-01-10",
+        "pnl": 50_000.0, "max_invested": 200_000.0,
+    }
+    engine._decompose_round(item, "2025-01-10")
+    # 窗口 [2025-01-01, 2025-01-10] 内无 ETF 成交，但窗口开始时持有 40_000 × 2.5。
+    assert item["max_beta_invested"] == pytest.approx(100_000.0)
 
     rate = round_return_rate(
         item["pnl"], item["max_invested"], item["max_beta_invested"],
