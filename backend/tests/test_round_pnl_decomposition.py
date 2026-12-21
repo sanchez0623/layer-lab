@@ -21,7 +21,9 @@ _equity_curve() 里建仓日 01-02 与前一日 01-01 的 beta 都是 0，两种
 - ETF 起点时点：建仓日当天建仓（R015 情景）/ 前一日已持有且建仓日无成交（R037 情景）
   两种口径都让个股腿与成交明细的个股已实现盈亏闭合；
 - decompose_round_pnl 幂等：重复调用不改值；已带 stock_pnl 与 repo_in_round 的
-  轮次不覆盖（旧报告缺 repo_in_round 时重算修正）；
+  轮次不覆盖（旧报告缺 repo_in_round / 版本低于当前 PNL_SPLIT_VERSION 时重算修正）；
+- 多补位 ETF 同持（cash_parking）：轮次盘中闭合时 beta_end 取**全部 beta 腿**市值
+  合计，不再只按「活跃腿」估值（v3 修复，报告 1bd2419b 的 R003/R004/R005）；
 - 真实报告 6ceb50df-da91-414b-94ed-851b604b3280 的 5 个轮次回归：
   R001 个股腿 -161772.62 / ETF 腿 -30339.71 / 轮内提现 0，与成交明细完全吻合。
 """
@@ -36,7 +38,14 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.backtest import _beta_fill_cash_flows, decompose_round_pnl
+from app.backtest import (
+    PNL_SPLIT_VERSION,
+    FunnelRotationBacktest,
+    _beta_fill_cash_flows,
+    decompose_round_pnl,
+)
+from app.broker import BrokerAccount
+from app.domain import Position, StrategyConfig
 from app.main import create_app
 
 FIXTURE = Path(__file__).parent / "fixtures" / "round_pnl_decomposition_6ceb50df.json"
@@ -173,8 +182,8 @@ def test_decompose_round_is_idempotent_and_skips_filled_rows():
     )
     assert twice == snapshot
 
-    # v2 标记的新引擎轮次才幂等跳过；无标记的旧轮次会被重算（见下方 legacy 测试）。
-    from app.backtest import PNL_SPLIT_VERSION
+    # 当前版本标记的新引擎轮次才幂等跳过；无标记 / 低版本的旧轮次会被重算
+    # （见下方 legacy 与 v2→v3 测试）。
     pinned = _round(
         stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0,
         repo_in_round=3.0, pnl_split_version=PNL_SPLIT_VERSION,
@@ -226,16 +235,14 @@ def test_decompose_round_re_derives_legacy_v1_fields_without_version():
     row = decompose_round_pnl([legacy], equity_curve, [], beta_fills)[0]
 
     # 重算：起点 98000、建仓日买入不重复计 → beta 腿 -98000（仅持仓浮亏），个股腿 98019.6。
-    # 关键在于值被重算过（打上 v2 标记），而不是被幂等短路保留旧值。
-    assert row["pnl_split_version"] == 2
+    # 关键在于值被重算过（打上当前版本标记），而不是被幂等短路保留旧值。
+    assert row["pnl_split_version"] == PNL_SPLIT_VERSION
     assert row["beta_pnl"] == pytest.approx(-98000.0, abs=0.01)
     assert row["stock_pnl"] + row["beta_pnl"] == pytest.approx(row["pnl"], abs=0.01)
 
 
-def test_decompose_round_skips_v2_marked_row():
-    """已带 v2 标记的轮次幂等跳过：重复读取（GET 报告 + 轨迹）不改值。"""
-    from app.backtest import PNL_SPLIT_VERSION
-
+def test_decompose_round_skips_current_version_marked_row():
+    """已带当前版本标记的轮次幂等跳过：重复读取（GET 报告 + 轨迹）不改值。"""
     pinned = _round(
         stock_pnl=42.0, beta_pnl=-1000.0, withdraw_in_round=7.0,
         repo_in_round=3.0, pnl_split_version=PNL_SPLIT_VERSION,
@@ -247,6 +254,31 @@ def test_decompose_round_skips_v2_marked_row():
     assert out[0]["withdraw_in_round"] == 7.0
     assert out[0]["repo_in_round"] == 3.0
     assert out[0]["pnl_split_version"] == PNL_SPLIT_VERSION
+
+
+def test_decompose_round_re_derives_v2_row_to_current_version():
+    """存量 v2 报告（旧引擎单腿口径写入的错误 ETF 腿）读时重算为当前版本，不幂等跳过。
+
+    报告 1bd2419b 的 R003/R004/R005 就是这种：轮次带 pnl_split_version=2，但 ETF 腿
+    被记成 -140 万级（多补位 ETF 同持时只按活跃腿估值）。读时重算后 ETF 腿应为
+    350000 - 340000 = +10000，个股腿回到真实 +1000。
+    """
+    legacy = _round(
+        pnl=11000.0, stock_pnl=-329000.0, beta_pnl=-340000.0,
+        withdraw_in_round=0.0, repo_in_round=0.0, pnl_split_version=2,
+    )
+    equity_curve = [
+        {"date": "2024-01-01", "beta_value": 0.0},
+        {"date": "2024-01-02", "beta_value": 340000.0},
+        {"date": "2024-01-10", "beta_value": 350000.0},
+    ]
+
+    row = decompose_round_pnl([legacy], equity_curve, [], [])[0]
+
+    assert row["pnl_split_version"] == PNL_SPLIT_VERSION
+    assert row["beta_pnl"] == pytest.approx(10000.0, abs=0.01)
+    assert row["stock_pnl"] == pytest.approx(1000.0, abs=0.01)
+    assert row["stock_pnl"] + row["beta_pnl"] == pytest.approx(row["pnl"], abs=0.01)
 
 
 def test_beta_fill_cash_flows_accepts_engine_fill_objects():
@@ -344,6 +376,82 @@ def test_beta_fill_cash_flows_exclude_start_day_option():
     assert buy_incl == pytest.approx(100020.0, abs=0.01)
     assert buy_excl == pytest.approx(0.0, abs=0.01)
     assert sell_incl == sell_excl == pytest.approx(97980.4, abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# 多补位 ETF 同持：轮次盘中闭合时 beta_end 取全部腿合计（v3 回归）
+# ---------------------------------------------------------------------------
+
+def _multi_leg_engine(
+    start_beta: float, positions: dict[str, tuple[int, float]],
+) -> FunnelRotationBacktest:
+    """最小引擎：只测 ``_current_beta_value`` / ``_decompose_round`` 的多腿估值口径。"""
+    cfg = StrategyConfig(
+        etf_beta_enabled=True,
+        etf_defensive_enabled=bool(positions),
+        etf_defensive_symbols=list(positions),
+        etf_defensive_budget_pct=0.4,
+    )
+    account = BrokerAccount(1_000_000.0, cfg, name="multi-leg-test")
+    for symbol, (beta_qty, last_price) in positions.items():
+        account.positions[symbol] = Position(
+            symbol=symbol, beta_qty=beta_qty, last_price=last_price,
+        )
+    engine = FunnelRotationBacktest.__new__(FunnelRotationBacktest)
+    engine.config = cfg
+    engine.account = account
+    engine.etf_enabled = True
+    engine.etf_symbol = "sz.159915"
+    engine.etf_defensive_enabled = bool(positions)
+    engine.etf_defensive_symbols = list(positions)
+    engine._beta_fills = []
+    engine.timeline = ["2024-01-01", "2024-01-02", "2024-01-10"]
+    engine._timeline_index = {day: i for i, day in enumerate(engine.timeline)}
+    # 建仓日 01-02 收盘两腿合计已在净值曲线里；闭合日 01-10 盘中尚未追加。
+    engine._beta_value_by_date = {"2024-01-01": 0.0, "2024-01-02": start_beta}
+    return engine
+
+
+def test_decompose_round_multi_defensive_legs_uses_all_legs_at_close():
+    """两只补位 ETF 同持、轮次窗口内无 ETF 成交：beta_pnl = 两腿合计盯市变动。
+
+    cash_parking 同时持有 518880 / 510880，轮次在个股平仓日盘中闭合（当日净值点
+    尚未追加）。旧实现 beta_end 只取「活跃腿」市值，另一只腿的市值被当成 ETF 亏损
+    （报告 1bd2419b 的 R003/R004/R005 即 -140 万级），个股腿作为残差被同等放大。
+    """
+    positions = {"sh.518880": (100_000, 2.0), "sh.510880": (50_000, 3.0)}
+    end_value = 100_000 * 2.0 + 50_000 * 3.0   # 闭合日两腿合计盯市 350000
+    engine = _multi_leg_engine(340_000.0, positions)
+    # 个股持仓（beta_qty=0）不参与 ETF 腿估值。
+    engine.account.positions["sh.688012"] = Position(
+        symbol="sh.688012", permanent_qty=1_000, last_price=50.0,
+    )
+
+    assert engine._current_beta_value() == pytest.approx(end_value, abs=0.01)
+
+    item = {
+        "id": "R003", "symbol": "sh.688012", "start_date": "2024-01-02",
+        "end_date": "2024-01-10", "status": "CLOSED", "pnl": 11_000.0,
+        "repo_in_round": 0.0,
+    }
+    engine._decompose_round(item, "2024-01-10")
+
+    # 轮次窗口内无 ETF 成交 → ETF 腿 = 350000 - 340000 = +10000（旧实现为 -340000）。
+    assert item["beta_pnl"] == pytest.approx(10_000.0, abs=0.01)
+    assert item["stock_pnl"] == pytest.approx(1_000.0, abs=0.01)
+    assert item["pnl_split_version"] == PNL_SPLIT_VERSION
+    assert item["stock_pnl"] + item["beta_pnl"] == pytest.approx(item["pnl"], abs=0.01)
+
+
+def test_current_beta_value_zero_when_no_beta_holdings():
+    """空仓 / 只持有个股（beta_qty=0）时 ``_current_beta_value()`` 返回 0.0。"""
+    engine = _multi_leg_engine(0.0, {})
+    assert engine._current_beta_value() == 0.0
+
+    engine.account.positions["sh.688012"] = Position(
+        symbol="sh.688012", permanent_qty=1_000, last_price=50.0,
+    )
+    assert engine._current_beta_value() == 0.0
 
 
 # ---------------------------------------------------------------------------
