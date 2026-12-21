@@ -242,6 +242,8 @@ export interface ParamSectionProps {
 export interface SectionToolbarProps {
   /** 传入集合是否已全部展开：为 true 时「全部展开」置灰。 */
   allOpen: boolean;
+  /** 附加可选：传入集合是否已全部收起（为 true 时「全部收起」置灰）；不传时由组件按 allOpen 与混合态推断。 */
+  allCollapsed?: boolean;
   onExpandAll: () => void;
   onCollapseAll: () => void;
   /** 可选右侧补充信息（如「13 组 · 6 组已展开」）。 */
@@ -253,6 +255,8 @@ export interface SectionToolbarProps {
 - 两个动作按钮固定文案：「全部展开」「全部收起」，`type="button"`。
 - 可用态：`allOpen === true` → 「全部展开」`disabled`；传入集合全部收起 → 「全部收起」`disabled`；
   混合态两个都可用。判空逻辑用 `aria-pressed` 之外的纯 `disabled`，不做二次推断。
+- v4.2.0 实现附加了可选字段 `allCollapsed`（`SectionToolbar` 与 `SectionStateHandle` 各一处）：
+  不传/不用不影响上述规范行为，属对规范的**向后兼容扩展**。
 - 工具栏只改折叠态，不触发保存、不重置表单。
 
 ### 3.3 交互规则（逐条）
@@ -364,6 +368,8 @@ export interface SectionStateHandle {
   collapseAll: () => void;
   /** 传入集合是否已全部展开（给 SectionToolbar 用）。 */
   allOpen: boolean;
+  /** 附加可选：传入集合是否已全部收起（v4.2.0 实现扩展）。 */
+  allCollapsed: boolean;
 }
 
 export function useSectionState(scope: SectionScope, ids: readonly SectionId[]): SectionStateHandle;
