@@ -1105,7 +1105,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.2.2",
+        version="4.2.3",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -3483,10 +3483,16 @@ def create_app() -> FastAPI:
     @application.post("/api/paper/accounts/{account_id}/reset")
     def reset_paper_account(account_id: str):
         previous = get_paper(account_id)
-        # reset = 重开账户（同一 account_id、初始资金归位）：旧净值序列对当前账户无意义，
-        # 保留会让曲线从旧权益跳回初始资金，max_drawdown/sharpe/TWR 全错，因此一并清空。
+        # reset = 重开账户（同一 account_id、初始资金归位）：旧订单/成交/轮次与旧净值
+        # 序列对当前账户都无意义，一并清空。轮次没有独立表，由成交流水读时重建
+        # （paper_analytics.paper_rounds），所以删账本 + 删净值后轮次（含 R001/R002
+        # 这类已结束轮次）自然消失，无需归档。
+        # 账本必须删而不是只做显示层过滤：新账户 _next_order_number 从 1 重新开始，
+        # 旧行主键 f"{account_id}:{order_id}" 还在会让 save_paper 的 INSERT OR IGNORE
+        # 静默吞掉重置后同号的新订单/新成交，账本从此丢数据。
         # reset 本身不写快照，先删后建不会误删新账户数据。
         storage.delete_paper_equity(account_id)
+        storage.delete_paper_ledger(account_id)
         account = BrokerAccount(
             initial_cash=previous.initial_cash, name=previous.name,
             config=previous.config, account_id=previous.id, dataset_id=previous.dataset_id,
