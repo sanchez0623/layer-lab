@@ -3109,7 +3109,7 @@ export default function PaperPage() {
         open={pendingReset}
         onOpenChange={setPendingReset}
         title="重置虚拟账户"
-        description="当前持仓、订单和成交记录将被清除，此操作无法撤销。"
+        description="当前持仓、订单、成交、轮次明细和净值曲线都将清除，此操作无法撤销。"
         confirmLabel="重置"
         destructive
         busy={resetting}

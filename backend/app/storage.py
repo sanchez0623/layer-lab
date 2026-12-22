@@ -941,6 +941,29 @@ class SQLiteStorage:
             )
         return cursor.rowcount
 
+    def delete_paper_ledger(self, account_id: str) -> dict[str, int]:
+        """删除某账户的追加式交易账本（``paper_orders`` + ``paper_trades``）。
+
+        两张表都是只追加的明细账本，不在 ``paper_accounts.payload`` 里（读取端
+        ``get_paper``/``list_paper``/``latest_paper`` 会把它们 merge 回账户）。
+        ``POST /reset`` 必须连账本一起清：reset 是「重开账户」，旧订单/成交/轮次
+        （轮次由成交流水读时重建）对新账户无意义；且新账户单号从 1 重新开始，
+        旧行主键 ``f"{account_id}:{order_id}"`` 还在会让 ``save_paper`` 的
+        ``INSERT OR IGNORE`` 静默吞掉重置后的同号新单。
+
+        两条 DELETE 在同一事务里执行（``with self._connect()`` 退出时提交），
+        避免只删一半留下半套账本。参数 ``account_id``：账户 id（不存在也不报错）。
+        返回 ``{"orders": 删除行数, "trades": 删除行数}``；无记录时两项均为 0。
+        """
+        with self._lock, self._connect() as connection:
+            orders = connection.execute(
+                "DELETE FROM paper_orders WHERE account_id=?", (account_id,),
+            ).rowcount
+            trades = connection.execute(
+                "DELETE FROM paper_trades WHERE account_id=?", (account_id,),
+            ).rowcount
+        return {"orders": orders, "trades": trades}
+
     def save_screener_run(self, payload: dict[str, Any]) -> None:
         """保存一次完整的选股结果（payload 即 ScreeningResult.to_dict()）。"""
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False)
