@@ -147,17 +147,14 @@ function ParamField({ label, hint, action, save, children, fieldsetDisabled }: {
 }) {
   const control = fieldsetDisabled === undefined
     ? children
-    : <fieldset disabled={fieldsetDisabled} className="m-0 min-w-0 flex-1 border-0 p-0">{children}</fieldset>;
+    : <fieldset disabled={fieldsetDisabled} className="m-0 w-full min-w-0 border-0 p-0">{children}</fieldset>;
   return (
     <div className="flex min-w-0 flex-col">
-      <span className="flex h-[18px] min-w-0 items-center justify-between gap-2">
+      <span className="mb-[7px] flex h-[22px] min-w-0 items-center justify-between gap-2">
         <span className="min-w-0 truncate text-[12px] font-medium leading-[18px] text-foreground/80" title={label}>{label}</span>
-        {action}
+        {(action || save) && <span className="flex shrink-0 items-center gap-1.5">{action}{save}</span>}
       </span>
-      <div className="flex items-center gap-1.5">
-        <div className="min-w-0 flex-1 [&_[data-slot=input]]:h-8 [&_select]:h-8">{control}</div>
-        {save}
-      </div>
+      <div className="min-w-0 [&_[data-slot=input]]:h-8 [&_select]:h-8">{control}</div>
       {hint
         ? <small className="block h-3 truncate text-[10px] leading-3 text-muted-foreground" title={hint}>{hint}</small>
         : <small className="block h-3" aria-hidden="true" />}
@@ -1906,7 +1903,7 @@ export default function PaperPage() {
   const equityScale = (scaleModeInput || scaleMode) === 'equity';
   const scaleSave = (
     <SaveInline
-      label="保存金额口径"
+      label="保存" ariaLabel="保存金额口径"
       onClick={() => void saveScale()}
       saving={savingScale}
       dirty={draftDirty(scaleModeInput, scaleMode) || draftDirty(scaleFloorInput, scaleFloor) || draftDirty(maxPosInput, maxPosAmount / 10000)}
@@ -1915,7 +1912,7 @@ export default function PaperPage() {
   const holdingTpMode = (holdingModeInput || holdingMode) === 'tp_override';
   const holdingSave = (
     <SaveInline
-      label="保存超期规则"
+      label="保存" ariaLabel="保存超期规则"
       onClick={() => void saveHoldingOverride()}
       disabled={holdingDaysInput === '' || (holdingTpMode && holdingTpInput === '')}
       saving={savingHolding}
@@ -1925,7 +1922,7 @@ export default function PaperPage() {
   const slipImpact = (slipModelInput || slipModelCurrent) === 'impact';
   const slipSave = (
     <SaveInline
-      label="保存滑点"
+      label="保存" ariaLabel="保存滑点"
       onClick={() => void saveSlippageModel()}
       saving={savingSlip}
       dirty={draftDirty(slipModelInput, slipModelCurrent) || draftDirty(impactKInput, impactKCurrent)}
@@ -1933,7 +1930,7 @@ export default function PaperPage() {
   );
   const withdrawSave = (
     <SaveInline
-      label="保存提现配置"
+      label="保存" ariaLabel="保存提现配置"
       onClick={() => void saveWithdrawConfig()}
       saving={savingWithdraw}
       dirty={draftDirty(wdModeInput, wdMode) || draftDirty(wdMethodInput, wdMethod) || draftDirty(wdRatioInput, wdRatio * 100) || draftDirty(wdFixedInput, wdFixed)}
@@ -2118,7 +2115,7 @@ export default function PaperPage() {
                   <ParamField
                     label="净利止盈（%）"
                     hint={`当前 ${number(tNetSpread * 100, 2)}%（扣成本后）；留空沿用当前值，填入新值点保存。做 T 为正 T，卖出走可卖底仓份额、不裸卖。`}
-                    save={<SaveInline label="保存止盈" onClick={() => void saveTNetSpread()} disabled={tSpreadInput === ''} saving={savingTSpread} dirty={draftDirty(tSpreadInput, tNetSpread * 100)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存止盈" onClick={() => void saveTNetSpread()} disabled={tSpreadInput === ''} saving={savingTSpread} dirty={draftDirty(tSpreadInput, tNetSpread * 100)} />}
                   >
                     <NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(tNetSpread * 100, 2)} value={tSpreadInput} onChange={setTSpreadInput} disabled={savingTSpread} />
                   </ParamField>
@@ -2131,7 +2128,7 @@ export default function PaperPage() {
                   <ParamField
                     label="截止时间"
                     hint={`当前 ${tCutoff}（HH:MM，尾盘强平）`}
-                    save={<SaveInline label="保存截止" onClick={() => void saveTCutoff()} disabled={tCutoffInput === '' && tCutoffDayInput === ''} saving={savingTCutoff} dirty={draftDirty(tCutoffInput, tCutoff) || draftDirty(tCutoffDayInput, tCutoffDay)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存截止" onClick={() => void saveTCutoff()} disabled={tCutoffInput === '' && tCutoffDayInput === ''} saving={savingTCutoff} dirty={draftDirty(tCutoffInput, tCutoff) || draftDirty(tCutoffDayInput, tCutoffDay)} />}
                   >
                     <Input type="time" step={300} value={tCutoffInput} onChange={(event) => setTCutoffInput(event.target.value)} disabled={savingTCutoff} />
                   </ParamField>
@@ -2153,7 +2150,7 @@ export default function PaperPage() {
                     <ParamField
                       label="阈值（%）"
                       hint="大于 0 且 ≤100，0 = 关闭"
-                      save={<SaveInline label="保存阈值" onClick={() => void saveDeepDrop(true)} disabled={deepDropInput === ''} saving={savingDeepDrop} dirty={draftDirty(deepDropInput, deepDropPct * 100)} />}
+                      save={<SaveInline label="保存" ariaLabel="保存阈值" onClick={() => void saveDeepDrop(true)} disabled={deepDropInput === ''} saving={savingDeepDrop} dirty={draftDirty(deepDropInput, deepDropPct * 100)} />}
                     >
                       <NumberInput unit="%" min={0.5} max={100} step={0.5} allowEmpty placeholder={number(deepDropPct * 100, 1)} value={deepDropInput} onChange={setDeepDropInput} disabled={savingDeepDrop} />
                     </ParamField>
@@ -2174,7 +2171,7 @@ export default function PaperPage() {
                     <ParamField
                       label="期望净利（%）"
                       hint="振幅扣成本后仍需 ≥"
-                      save={<SaveInline label="保存门槛" onClick={() => void saveTGate()} disabled={!tGate.amplitude || !tGate.minTurnover || !tGate.maxTurnover || !tGate.netSpread} saving={savingTGate} dirty={draftDirty(tGate.amplitude, tMinAmplitude * 100) || draftDirty(tGate.minTurnover, tMinTurnover * 100) || draftDirty(tGate.maxTurnover, tMaxTurnover * 100) || draftDirty(tGate.netSpread, tMinNetSpread * 100)} />}
+                      save={<SaveInline label="保存" ariaLabel="保存门槛" onClick={() => void saveTGate()} disabled={!tGate.amplitude || !tGate.minTurnover || !tGate.maxTurnover || !tGate.netSpread} saving={savingTGate} dirty={draftDirty(tGate.amplitude, tMinAmplitude * 100) || draftDirty(tGate.minTurnover, tMinTurnover * 100) || draftDirty(tGate.maxTurnover, tMaxTurnover * 100) || draftDirty(tGate.netSpread, tMinNetSpread * 100)} />}
                     >
                       <NumberInput unit="%" min={0} max={100} step={0.5} allowEmpty placeholder={number(tMinNetSpread * 100, 2)} value={tGate.netSpread} onChange={(value) => setTGate((prev) => ({ ...prev, netSpread: value }))} disabled={savingTGate} />
                     </ParamField>
@@ -2183,14 +2180,14 @@ export default function PaperPage() {
                     <ParamField
                       label="底仓笔数门槛（笔）"
                       hint="累计底仓达该笔数才允许做T准入（1~16，默认 1 = 首笔建仓后即可）；深跌幅当日可绕过"
-                      save={<SaveInline label="保存门槛" onClick={() => void saveBaseEntries()} disabled={baseEntriesInput === ''} saving={savingBaseEntries} dirty={draftDirty(baseEntriesInput, baseEntries)} />}
+                      save={<SaveInline label="保存" ariaLabel="保存门槛" onClick={() => void saveBaseEntries()} disabled={baseEntriesInput === ''} saving={savingBaseEntries} dirty={draftDirty(baseEntriesInput, baseEntries)} />}
                     >
                       <NumberInput unit="笔" min={1} max={16} step={1} allowEmpty placeholder={String(baseEntries)} value={baseEntriesInput} onChange={setBaseEntriesInput} disabled={savingBaseEntries} />
                     </ParamField>
                     <ParamField
                       label="每日次数上限（次）"
                       hint="日内最多做T回合数（1~20，默认1）"
-                      save={<SaveInline label="保存次数" onClick={() => void saveDailyCount()} disabled={dailyCountInput === ''} saving={savingDailyCount} dirty={draftDirty(dailyCountInput, tDailyCount)} />}
+                      save={<SaveInline label="保存" ariaLabel="保存次数" onClick={() => void saveDailyCount()} disabled={dailyCountInput === ''} saving={savingDailyCount} dirty={draftDirty(dailyCountInput, tDailyCount)} />}
                     >
                       <NumberInput unit="次" min={1} max={20} step={1} allowEmpty placeholder={String(tDailyCount)} value={dailyCountInput} onChange={setDailyCountInput} disabled={savingDailyCount} />
                     </ParamField>
@@ -2223,28 +2220,28 @@ export default function PaperPage() {
                   <ParamField
                     label="净利回补阈值（%）"
                     hint={`当前 ${number(rtNetSpread * 100, 2)}%（高抛后回落该幅度即买回）；留空沿用当前值，填入新值点保存。逆 T 为先卖后买，高抛走可卖底仓份额、不裸卖。`}
-                    save={<SaveInline label="保存回补" onClick={saveReverseTNetSpread} disabled={rtSpreadInput === ''} saving={savingReverseT} dirty={draftDirty(rtSpreadInput, rtNetSpread * 100)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存回补" onClick={saveReverseTNetSpread} disabled={rtSpreadInput === ''} saving={savingReverseT} dirty={draftDirty(rtSpreadInput, rtNetSpread * 100)} />}
                   >
                     <NumberInput unit="%" min={0} max={100} step={0.1} allowEmpty placeholder={number(rtNetSpread * 100, 2)} value={rtSpreadInput} onChange={setRtSpreadInput} disabled={savingReverseT} />
                   </ParamField>
                   <ParamField
                     label="缺口腿止损（%）"
                     hint={`当前 ${number(rtStopLoss * 100, 2)}%（0 = 关闭，负值 = 止损比例）`}
-                    save={<SaveInline label="保存止损" onClick={saveReverseTStop} disabled={rtStopInput === ''} saving={savingReverseT} dirty={draftDirty(rtStopInput, rtStopLoss * 100)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存止损" onClick={saveReverseTStop} disabled={rtStopInput === ''} saving={savingReverseT} dirty={draftDirty(rtStopInput, rtStopLoss * 100)} />}
                   >
                     <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={number(rtStopLoss * 100, 2)} value={rtStopInput} onChange={setRtStopInput} disabled={savingReverseT} />
                   </ParamField>
                   <ParamField
                     label="尾盘截止时间"
                     hint={`当前 ${rtExitCutoff}（HH:MM，到点未买回则尾盘买回）`}
-                    save={<SaveInline label="保存截止" onClick={saveReverseTCutoff} disabled={rtCutoffInput === ''} saving={savingReverseT} dirty={draftDirty(rtCutoffInput, rtExitCutoff)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存截止" onClick={saveReverseTCutoff} disabled={rtCutoffInput === ''} saving={savingReverseT} dirty={draftDirty(rtCutoffInput, rtExitCutoff)} />}
                   >
                     <Input type="time" step={300} value={rtCutoffInput} onChange={(event) => setRtCutoffInput(event.target.value)} disabled={savingReverseT} />
                   </ParamField>
                   <ParamField
                     label="入场窗口下限"
                     hint={`当前 ${rtEntryStart ?? '不限制'}（HH:MM，上界固定 14:00；留空 = 不限制）`}
-                    save={<SaveInline label="保存窗口" onClick={saveReverseTEntryStart} saving={savingReverseT} dirty={draftDirty(rtEntryInput, rtEntryStart)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存窗口" onClick={saveReverseTEntryStart} saving={savingReverseT} dirty={draftDirty(rtEntryInput, rtEntryStart)} />}
                   >
                     <Input type="time" step={300} value={rtEntryInput} onChange={(event) => setRtEntryInput(event.target.value)} disabled={savingReverseT} />
                   </ParamField>
@@ -2259,14 +2256,14 @@ export default function PaperPage() {
                   <ParamField
                     label="缺口比例上限（%）"
                     hint="单次缺口 ≤ 可卖底仓 × 该比例（0~100%，不含 0）"
-                    save={<SaveInline label="保存触发与限额" onClick={saveReverseTTriggers} saving={savingReverseT} dirty={draftDirty(rtRallyInput, rtRally * 100) || draftDirty(rtCountInput, rtDailyCount) || draftDirty(rtGapInput, rtGapRatio * 100)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存触发与限额" onClick={saveReverseTTriggers} saving={savingReverseT} dirty={draftDirty(rtRallyInput, rtRally * 100) || draftDirty(rtCountInput, rtDailyCount) || draftDirty(rtGapInput, rtGapRatio * 100)} />}
                   >
                     <NumberInput unit="%" min={0} max={100} step={5} allowEmpty placeholder={number(rtGapRatio * 100, 0)} value={rtGapInput} onChange={setRtGapInput} disabled={savingReverseT} />
                   </ParamField>
                   <ParamField
                     label="当日亏损熔断（%）"
                     hint={`当前 ${rtLossCap != null ? `${number(rtLossCap * 100, 2)}%` : '关闭'}（-100~0 且不为 0 的负值；留空 = 关闭）`}
-                    save={<SaveInline label="保存熔断" onClick={saveReverseTLossCap} saving={savingReverseT} dirty={draftDirty(rtLossCapInput, rtLossCap != null ? rtLossCap * 100 : null)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存熔断" onClick={saveReverseTLossCap} saving={savingReverseT} dirty={draftDirty(rtLossCapInput, rtLossCap != null ? rtLossCap * 100 : null)} />}
                   >
                     <NumberInput unit="%" min={-100} max={0} step={0.1} allowEmpty placeholder={rtLossCap != null ? number(rtLossCap * 100, 2) : '留空=关闭'} value={rtLossCapInput} onChange={setRtLossCapInput} disabled={savingReverseT} />
                   </ParamField>
@@ -2318,14 +2315,14 @@ export default function PaperPage() {
                 <ParamField
                   label="回撤加仓单轮上限（次）"
                   hint={`当前 ${ddMaxAdds} 次（达上限即不再回撤加仓，默认 3）；仅约束浮盈右侧回撤加仓，A3 浮亏加仓不受限；下一根 K 线起生效。`}
-                  save={<SaveInline label="保存上限" onClick={() => void saveDdMaxAdds()} disabled={ddMaxAddsInput === ''} saving={savingDdAdds} dirty={draftDirty(ddMaxAddsInput, ddMaxAdds)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存上限" onClick={() => void saveDdMaxAdds()} disabled={ddMaxAddsInput === ''} saving={savingDdAdds} dirty={draftDirty(ddMaxAddsInput, ddMaxAdds)} />}
                 >
                   <NumberInput unit="次" min={1} max={16} step={1} allowEmpty placeholder={String(ddMaxAdds)} value={ddMaxAddsInput} onChange={setDdMaxAddsInput} disabled={savingDdAdds} />
                 </ParamField>
                 <ParamField
                   label="回撤加仓最小间隔（交易日）"
                   hint={`当前 ${ddGapDays} 个交易日（默认 2 = 相邻交易日不连加）`}
-                  save={<SaveInline label="保存间隔" onClick={() => void saveDdGapDays()} disabled={ddGapDaysInput === ''} saving={savingDdGap} dirty={draftDirty(ddGapDaysInput, ddGapDays)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存间隔" onClick={() => void saveDdGapDays()} disabled={ddGapDaysInput === ''} saving={savingDdGap} dirty={draftDirty(ddGapDaysInput, ddGapDays)} />}
                 >
                   <NumberInput unit="交易日" min={1} max={20} step={1} allowEmpty placeholder={String(ddGapDays)} value={ddGapDaysInput} onChange={setDdGapDaysInput} disabled={savingDdGap} />
                 </ParamField>
@@ -2356,14 +2353,14 @@ export default function PaperPage() {
                 <ParamField
                   label="价格轨止盈（%）"
                   hint={`当前 ${number(priceTpCurrent * 100, 2)}%（个股腿浮动盈亏达到即清仓，独立判定；保存后下一根 K 线起生效）`}
-                  save={<SaveInline label="保存价格轨" onClick={() => void savePriceTakeProfit()} disabled={priceTpInput === ''} saving={savingPriceTp} dirty={draftDirty(priceTpInput, priceTpCurrent * 100)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存价格轨" onClick={() => void savePriceTakeProfit()} disabled={priceTpInput === ''} saving={savingPriceTp} dirty={draftDirty(priceTpInput, priceTpCurrent * 100)} />}
                 >
                   <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(priceTpCurrent * 100, 2)} value={priceTpInput} onChange={setPriceTpInput} disabled={savingPriceTp} />
                 </ParamField>
                 <ParamField
                   label="账户轨止盈（%）"
                   hint={`当前 ${number(accountTpCurrent * 100, 2)}%（账户收益 = 个股腿浮动盈亏 + 本轮做T/逆T净贡献，达到即清仓，独立判定；保存后下一根 K 线起生效）`}
-                  save={<SaveInline label="保存账户轨" onClick={() => void saveAccountTakeProfit()} disabled={accountTpInput === ''} saving={savingAccountTp} dirty={draftDirty(accountTpInput, accountTpCurrent * 100)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存账户轨" onClick={() => void saveAccountTakeProfit()} disabled={accountTpInput === ''} saving={savingAccountTp} dirty={draftDirty(accountTpInput, accountTpCurrent * 100)} />}
                 >
                   <NumberInput unit="%" min={0.1} max={100} step={0.1} allowEmpty placeholder={number(accountTpCurrent * 100, 2)} value={accountTpInput} onChange={setAccountTpInput} disabled={savingAccountTp} />
                 </ParamField>
@@ -2371,7 +2368,7 @@ export default function PaperPage() {
                   label="回撤清仓（%）"
                   hint={`当前 ${number(trailingDd * 100, 1)}%（从浮盈峰值回撤多少清仓）；开启后浮盈达到价格轨止盈（默认 15%）不立即清仓，转为跟踪浮盈峰值、从峰值回撤设定比例才清仓；关闭 = 到点即一次性清仓（旧行为）。激活点复用价格轨止盈，不额外设阈值。回撤比例越大越「拿得住」，越小越「锁利快」。改动保存后下一根 K 线起生效。`}
                   fieldsetDisabled={!trailingEnabled}
-                  save={<SaveInline label="保存回撤" onClick={() => void saveTrailingDd()} disabled={!trailingEnabled || trailingDdInput === ''} saving={savingTrailing} dirty={draftDirty(trailingDdInput, trailingDd * 100)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存回撤" onClick={() => void saveTrailingDd()} disabled={!trailingEnabled || trailingDdInput === ''} saving={savingTrailing} dirty={draftDirty(trailingDdInput, trailingDd * 100)} />}
                 >
                   <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingDd * 100, 1)} value={trailingDdInput} onChange={setTrailingDdInput} disabled={savingTrailing} />
                 </ParamField>
@@ -2380,7 +2377,7 @@ export default function PaperPage() {
                   hint={`当前 ${number(trailingAtrCap * 100, 1)}%（ATR 自适应时阈值最高到此，须大于回撤清仓）`}
                   fieldsetDisabled={!trailingEnabled}
                   action={<InlineSwitch checked={trailingAtrEnabled} onCheckedChange={(checked) => void toggleTrailingAtr(checked)} label="ATR 自适应" title="ATR 自适应回撤（实验M5）：开启后每根 bar 按 clamp(回撤清仓, 2×ATR/价格, 回撤上限) 动态放宽阈值；关闭 = 固定用回撤清仓比例" disabled={savingTrailing || !trailingEnabled} />}
-                  save={<SaveInline label="保存上限" onClick={() => void saveTrailingAtrCap()} disabled={!trailingEnabled || trailingAtrCapInput === ''} saving={savingTrailing} dirty={draftDirty(trailingAtrCapInput, trailingAtrCap * 100)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存上限" onClick={() => void saveTrailingAtrCap()} disabled={!trailingEnabled || trailingAtrCapInput === ''} saving={savingTrailing} dirty={draftDirty(trailingAtrCapInput, trailingAtrCap * 100)} />}
                 >
                   <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(trailingAtrCap * 100, 1)} value={trailingAtrCapInput} onChange={setTrailingAtrCapInput} disabled={savingTrailing} />
                 </ParamField>
@@ -2426,7 +2423,7 @@ export default function PaperPage() {
                   <ParamField
                     label="最大持仓天数（交易日）"
                     hint="0 = 不限；超期无条件强平。独立于超期降阈止盈：那个只把止盈阈值降下来，这个到期直接强制清仓；默认 0 = 不限。"
-                    save={<SaveInline label="保存强平" onClick={() => void saveForceExit()} disabled={forceExitInput === ''} saving={savingForceExit} dirty={draftDirty(forceExitInput, forceExitDays)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存强平" onClick={() => void saveForceExit()} disabled={forceExitInput === ''} saving={savingForceExit} dirty={draftDirty(forceExitInput, forceExitDays)} />}
                   >
                     <NumberInput unit="日" min={0} max={250} step={1} allowEmpty placeholder={String(forceExitDays)} value={forceExitInput} onChange={setForceExitInput} disabled={savingForceExit} />
                   </ParamField>
@@ -2466,7 +2463,7 @@ export default function PaperPage() {
                     <ParamField
                       label="幅度上限（%）"
                       hint={`当前 ${number(slAtrCap * 100, 1)}%`}
-                      save={<SaveInline label="保存 ATR 参数" onClick={() => void saveStopLossAtr()} saving={savingSlAtr} dirty={draftDirty(slAtrMultInput, slAtrMult) || draftDirty(slAtrFloorInput, slAtrFloor * 100) || draftDirty(slAtrCapInput, slAtrCap * 100)} />}
+                      save={<SaveInline label="保存" ariaLabel="保存 ATR 参数" onClick={() => void saveStopLossAtr()} saving={savingSlAtr} dirty={draftDirty(slAtrMultInput, slAtrMult) || draftDirty(slAtrFloorInput, slAtrFloor * 100) || draftDirty(slAtrCapInput, slAtrCap * 100)} />}
                     >
                       <NumberInput unit="%" min={0.1} max={100} step={0.5} allowEmpty placeholder={number(slAtrCap * 100, 1)} value={slAtrCapInput} onChange={setSlAtrCapInput} disabled={savingSlAtr} />
                     </ParamField>
@@ -2475,7 +2472,7 @@ export default function PaperPage() {
                   <ParamField
                     label="止损比例（%，负值）"
                     hint="0 = 关闭；与超期强平互补：止损「亏到线就走」，超期「持有太久就走」；下一根 K 线起生效。"
-                    save={<SaveInline label="保存止损" onClick={() => void saveStopLoss()} disabled={stopLossInput === ''} saving={savingStopLoss} dirty={draftDirty(stopLossInput, stopLossPct * 100)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存止损" onClick={() => void saveStopLoss()} disabled={stopLossInput === ''} saving={savingStopLoss} dirty={draftDirty(stopLossInput, stopLossPct * 100)} />}
                   >
                     <NumberInput unit="%" min={-100} max={0} step={1} allowEmpty placeholder={String((stopLossPct * 100).toFixed(0))} value={stopLossInput} onChange={setStopLossInput} disabled={savingStopLoss} />
                   </ParamField>
@@ -2507,7 +2504,7 @@ export default function PaperPage() {
                 <ParamField
                   label="缩量阈值（%）"
                   hint="折算后当日量能 < 前5日均量 × 该比例即缩量"
-                  save={<SaveInline label="保存口径" onClick={() => void saveRiskCaliber()} saving={savingRisk} dirty={draftDirty(riskCaliber, riskCaliberCurrent) || draftDirty(riskRatio, riskRatioCurrent * 100)} />}
+                  save={<SaveInline label="保存" ariaLabel="保存口径" onClick={() => void saveRiskCaliber()} saving={savingRisk} dirty={draftDirty(riskCaliber, riskCaliberCurrent) || draftDirty(riskRatio, riskRatioCurrent * 100)} />}
                 >
                   <NumberInput unit="%" min={0.1} max={100} step={1} allowEmpty placeholder={number(riskRatioCurrent * 100, 0)} value={riskRatio} onChange={setRiskRatio} disabled={savingRisk} />
                 </ParamField>
@@ -2564,7 +2561,7 @@ export default function PaperPage() {
                   <ParamField
                     label="清仓后冷却（交易日）"
                     hint={`当前 ${etfCooldown > 0 ? `${etfCooldown} 个交易日（关闭=0）` : '关闭'}；留空沿用当前值；ETF 不占 16 笔加仓序列${etfCoexist ? '，与个股并存、共用现金（建仓额度按可用现金封顶）' : '，与个股互斥：个股建仓后 ETF 自动卖出'}。首版仅支持创业板 ETF（结算规则 100 份/手、T+1、±20%）。`}
-                    save={<SaveInline label="保存 ETF" onClick={() => void saveEtfConfig()} disabled={!etfEnabled} saving={savingEtf} dirty={draftDirty(etfSymbolInput, etfSymbol) || draftDirty(etfPctInput, etfPct * 100) || draftDirty(etfEntryMaInput, etfEntryMa) || draftDirty(etfExitMaInput, etfExitMa) || draftDirty(etfStopInput, etfStop * 100) || draftDirty(etfDevInput, etfDev * 100) || draftDirty(etfCooldownInput, etfCooldown)} />}
+                    save={<SaveInline label="保存" ariaLabel="保存 ETF" onClick={() => void saveEtfConfig()} disabled={!etfEnabled} saving={savingEtf} dirty={draftDirty(etfSymbolInput, etfSymbol) || draftDirty(etfPctInput, etfPct * 100) || draftDirty(etfEntryMaInput, etfEntryMa) || draftDirty(etfExitMaInput, etfExitMa) || draftDirty(etfStopInput, etfStop * 100) || draftDirty(etfDevInput, etfDev * 100) || draftDirty(etfCooldownInput, etfCooldown)} />}
                   >
                     <NumberInput unit="日" min={0} max={60} step={1} allowEmpty placeholder={String(etfCooldown)} value={etfCooldownInput} onChange={setEtfCooldownInput} disabled={savingEtf || !etfEnabled} />
                   </ParamField>
@@ -2599,7 +2596,7 @@ export default function PaperPage() {
                   label="年化上限（%）"
                   hint="上限最多 10%（防误填成 100%）；须 ≥ 下限；留空沿用当前值；逆回购收益每日盘后结算，与回测同一套算法。"
                   fieldsetDisabled={!(repoEnabledDraft ?? repoEnabledCurrent)}
-                  save={<SaveInline label="保存逆回购" onClick={() => void saveRepo()} saving={savingRepo} dirty={draftDirty(repoMinInput, repoMinCurrent * 100) || draftDirty(repoMaxInput, repoMaxCurrent * 100) || repoEnabledDraft !== null} />}
+                  save={<SaveInline label="保存" ariaLabel="保存逆回购" onClick={() => void saveRepo()} saving={savingRepo} dirty={draftDirty(repoMinInput, repoMinCurrent * 100) || draftDirty(repoMaxInput, repoMaxCurrent * 100) || repoEnabledDraft !== null} />}
                 >
                   <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMaxCurrent * 100, 2)} value={repoMaxInput} onChange={setRepoMaxInput} disabled={savingRepo} />
                 </ParamField>
