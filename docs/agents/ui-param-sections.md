@@ -307,17 +307,23 @@ export interface SectionToolbarProps {
   `PAPER_SECTIONS`，不参与折叠持久化，`errorCount` 恒 0。
 - 卡内布局、日期联动、随机种子、大盘门等逻辑与现状完全一致。
 
-### 3.6 保存按钮与栅格约定（方案 B，v4.2.1 起）
+### 3.6 保存按钮与栅格约定（方案 A，v4.2.2 起）
 
 > 适用于参数分组 body 的行内保存动作与栅格排布。当前由 `PaperPage.tsx` 落地，`BacktestPage.tsx`
 > 后续对齐时照此执行。共享件在 `frontend/src/components/Ui.tsx`（`SaveInline` / `ParamGrid`）；
-> 模拟交易页的字段外壳 `ParamField` 是 `PaperPage.tsx` 的本地组件（标签行 18px + 32px 控件行 + 10px 单行 hint）。
+> 模拟交易页的字段外壳 `ParamField` 是 `PaperPage.tsx` 的本地组件（标签行 22px + 下留 7px + 32px 控件行 + 10px 单行 hint）。
+>
+> ⚠️ v4.2.1 曾采用方案 B（保存按钮与输入框同行）。上线后发现**同组字段宽度不一致**：带按钮的字段输入框被
+> 按钮挤窄、不带按钮的占满列宽（例：逆回购的年化下限/上限一长一短）。v4.2.2 起回退为方案 A——按钮回标签行，
+> 控件行只放输入框，同组字段一律等分。**不要再改回同行方案。**
 
 **① `SaveInline` 规格**
 
 - 32px 高（`h-8`）、圆角 7px（`rounded-[7px]`）、`Check` 图标 + 文字（`label` 默认「保存」，`saving` 时显示「保存中」）。
 - 常态：描边 `#d9d6f5` / 底 `#f7f6ff` / 文字 `#5046d8`；`dirty`：主色实底白字；`saving`：`Loader2` 旋转且 `disabled`。
-- 必须与输入框同行（控件行 `flex items-center gap-1.5`，gap 6px），与 32px 输入框等高。
+- **位于字段标签行右侧**（标签行 22px、下留 7px 再接输入框），**不得放进控件行**：控件行必须让输入框独占整列宽度，
+  否则同一分组内带按钮的字段会被挤窄，出现「一长一短」。
+- 文案统一为「保存」（不写「保存金额口径」这类后缀），具体语义放 `aria-label`（「保存 + 字段名」）。
 - **禁止仅图标无文字；禁止用加号（`Plus`）当保存图标。**
 - 调用方传 `disabled` 时须保持与改造前相同的门控：例 Trailing 关闭时「保存回撤 / 保存上限」仍禁用——
   `fieldsetDisabled` 只把输入框包进 fieldset，两个 `SaveInline` 在 fieldset 外并显式 `disabled={!trailingEnabled || draft === ''}`。
@@ -333,9 +339,9 @@ export interface SectionToolbarProps {
 
 **③ 保存按钮位置**
 
-- 单字段保存：按钮放该字段输入行右侧（同一控件行，gap 6px）。
-- 多字段共同保存（如「保存金额口径」「保存 ATR 参数」「保存超期规则」「保存触发与限额」）：按钮放该子块最后一行控件右侧，
-  与所辖字段同屏，不单独成行。
+- 单字段保存：按钮放该字段**标签行右侧**（`ParamField` 的标签行右槽，与 `action` 同槽、gap 6px）。
+- 多字段共同保存（如金额口径 / ATR 参数 / 超期规则 / 触发与限额）：按钮挂在**承载该口径的那个字段的标签行右侧**
+  （如 `scaleSave` fixed 口径挂「16 笔金额口径」、equity 口径挂「最大个股持仓金额」），与所辖字段同屏，不单独成行。
 - 多字段共同保存只渲染一个按钮：按口径 / 条件分支只在一处挂载（如 `scaleSave` 在 fixed 口径由「16 笔金额口径」承载、
   equity 口径由「最大个股持仓金额」承载），不得重复渲染。
 
