@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .domain import Bar, daily_close_timestamp, money, price, utc_now
+from .ths_schema import build_cache_frame
 from .universe import (
     SUPPORTED_BOARDS,
     UniverseRow,
@@ -263,22 +264,8 @@ class QuanStore:
                 return cache
             cache.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache.with_name(cache.name + f".tmp.{os.getpid()}")
-            (
-                pl.scan_parquet(self.daily_path)
-                .select([
-                    pl.col("thscode").str.split(".").list.first().alias("code"),
-                    pl.col("date_ms")
-                      .cast(pl.Datetime("ms", time_zone="Asia/Shanghai"))
-                      .dt.strftime("%Y-%m-%d").alias("date"),
-                    pl.col("open_price").alias("open"),
-                    pl.col("high_price").alias("high"),
-                    pl.col("low_price").alias("low"),
-                    pl.col("close_price").alias("close"),
-                    pl.col("volume"),
-                    pl.col("turnover").alias("amount"),
-                ])
-                .sink_parquet(tmp)  # 流式：逐行组写出，不整表驻留内存
-            )
+            # 列映射单一真相源：与 deploy/ths_ingest_daily.py 共用 build_cache_frame
+            build_cache_frame(pl.scan_parquet(self.daily_path)).sink_parquet(tmp)
             os.replace(tmp, cache)
         return cache
 
