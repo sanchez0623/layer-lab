@@ -158,7 +158,7 @@ WB_DAILY_SOURCE=ths（compose 默认）
 
 线上实测踩坑与修复（均已合 `main`）：① baostock `rs.fields` 返回 list（非 str）→ 兼容两种形态；② 停牌/退市票 `amount/volume` 空串 → 按 0.0 落盘；③ `query_all_stock` 代码格式 `sh.000001` 数字在 `split(".").last()`，误用 `first()` 致 5559 只全标退市 → 修正并加 `<4000` 行截断门禁；④ 旧 5m 文件 `volume` 为 Int64 → 合并前统一 cast 到 `M5_SCHEMA`。
 
-**5m 夜（进行中）**：`ll-minute5-p0.service`（600M cgroup）于 17:52 启动，目标 12-22、5266 只缺口、单会话串行约 1.1~1.3s/票（预计 ~95 min），断点游标 `/srv/data/quan/.ll_quan_minute5_cursor.json`。两夜 cron 为 `0 21-23 * * 1-5`（日线）与 `0 1,2 * * 2-6`（5m），共享 `/tmp/baostock.lock` 非阻塞互斥。
+**5m 夜（已完成）**：`ll-minute5-p0.service`（600M cgroup）17:52 启动、20:33:48 正常结束（rc=0），目标 12-22、5266 只缺口、新增 **3,248,057** 根 5m bar、failed=0、耗时 9630s（~2h40m，单会话约 1.8s/票）。全目录扫描 5271 个文件：**5212 只**末根 `2026-12-22 15:00`；其余 59 只中 53 只 `delisted=True`，另 6 只为停牌/退市过程（如 301073 君亭酒店停 12-18、301611 珂玛科技停 12-10、688121/688496 *ST 已退市）；无 `.tmp` 残留，断点游标已清除。日后每日增量只补 1 天，远快于本次历史补齐。两夜 cron 为 `0 21-23 * * 1-5`（日线）与 `0 1,2 * * 2-6`（5m），共享 `/tmp/baostock.lock` 非阻塞互斥。
 
 ## 8. 参考
 
