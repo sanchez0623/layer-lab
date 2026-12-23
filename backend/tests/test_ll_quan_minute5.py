@@ -35,3 +35,27 @@ def test_to_bs_code():
     assert mod.to_bs_code("300750") == "sz.300750"
     assert mod.to_bs_code("688981") == "sh.688981"
     assert mod.to_bs_code("430047") is None
+
+
+def test_merge_code_file_casts_old_int_volume(tmp_path):
+    """旧 5m 文件 volume/amount 为 Int64，新增 baostock 行是 Float64，合并须兼容。"""
+    import polars as pl
+
+    path = tmp_path / "300750.parquet"
+    old = pl.DataFrame({
+        "code": ["300750"], "date": ["2026-12-03 15:00"],
+        "open": [100.0], "high": [101.0], "low": [99.0], "close": [100.5],
+        "volume": [1000], "amount": [100000],
+    })
+    old.write_parquet(path)
+    inc = pl.DataFrame({
+        "code": ["300750"], "date": ["2026-12-17 15:00"],
+        "open": [102.0], "high": [103.0], "low": [101.0], "close": [102.5],
+        "volume": [2000.0], "amount": [200000.0],
+    })
+    added = mod.merge_code_file(path, inc)
+    assert added == 1
+    out = pl.read_parquet(path)
+    assert out.height == 2
+    assert out["date"].to_list() == ["2026-12-03 15:00", "2026-12-17 15:00"]
+    assert out["volume"].dtype == pl.Float64

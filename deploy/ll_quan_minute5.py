@@ -70,7 +70,9 @@ def parse_baostock_row(row: dict[str, str]) -> dict[str, Any] | None:
 def merge_code_file(path: Path, inc: pl.DataFrame) -> int:
     """单票文件增量合并（只在单票内 unique，不碰全局），原子替换。"""
     old = pl.read_parquet(path) if path.exists() else pl.DataFrame(schema=M5_SCHEMA)
-    merged = (pl.concat([old.lazy(), inc.lazy()], how="vertical")
+    # 旧文件 volume 为 Int64、baostock 拉取按 Float64，统一 schema 后纵向拼接
+    casts = [pl.col(c).cast(t) for c, t in M5_SCHEMA.items()]
+    merged = (pl.concat([old.lazy().select(casts), inc.lazy().select(casts)], how="vertical")
               .unique(subset=["code", "date"], keep="last")
               .sort("date")
               .collect())
