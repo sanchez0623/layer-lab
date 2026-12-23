@@ -308,7 +308,7 @@ def fetch_gap(bs, gap: Gap) -> list[dict[str, Any]]:
     )
     if rs.error_code != "0":
         raise RuntimeError(f"baostock 查询 {gap.bs_code} 失败: {rs.error_msg}")
-    fields = rs.fields.split(",")
+    fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
     rows: list[dict[str, Any]] = []
     while rs.next():
         row = dict(zip(fields, rs.get_row_data()))
@@ -325,7 +325,7 @@ def fetch_index_baostock(bs, standard: str, start: str, end: str) -> list[dict[s
     )
     if rs.error_code != "0":
         raise RuntimeError(f"baostock 指数 {standard} 失败: {rs.error_msg}")
-    fields = rs.fields.split(",")
+    fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
     rows: list[dict[str, Any]] = []
     while rs.next():
         row = dict(zip(fields, rs.get_row_data()))

@@ -107,12 +107,14 @@ def build_ths_frame(lf: pl.LazyFrame) -> pl.LazyFrame:
     return lf.select([
         pl.col("code").alias("raw_code"),
         pl.col("date"),
-        pl.col("open").cast(pl.Float64).alias("open_price"),
-        pl.col("high").cast(pl.Float64).alias("high_price"),
-        pl.col("low").cast(pl.Float64).alias("low_price"),
-        pl.col("close").cast(pl.Float64).alias("close_price"),
-        pl.col("volume").cast(pl.Float64),
-        pl.col("amount").cast(pl.Float64).alias("turnover"),
+        # baostock 停牌/退市票可能返回空字符串（amount/volume），按 0.0 落盘，
+        # 与 THS dump 停牌日的 0 成交口径一致，不因单字段空值中断全量补数。
+        pl.col("open").cast(pl.Float64, strict=False).fill_null(0.0).alias("open_price"),
+        pl.col("high").cast(pl.Float64, strict=False).fill_null(0.0).alias("high_price"),
+        pl.col("low").cast(pl.Float64, strict=False).fill_null(0.0).alias("low_price"),
+        pl.col("close").cast(pl.Float64, strict=False).fill_null(0.0).alias("close_price"),
+        pl.col("volume").cast(pl.Float64, strict=False).fill_null(0.0),
+        pl.col("amount").cast(pl.Float64, strict=False).fill_null(0.0).alias("turnover"),
     ]).with_columns([
         pl.col("raw_code").map_elements(_map_thscode, return_dtype=pl.String).alias("thscode"),
         pl.lit("CNY").alias("currency"),
