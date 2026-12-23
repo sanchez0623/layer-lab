@@ -1105,7 +1105,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.2.3",
+        version="4.2.4",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1589,14 +1589,17 @@ def create_app() -> FastAPI:
             return None
         if not account.rotation_pending_advance:
             return None
+        # §6.1 口径统一：清仓当日不重筛、次日 15:00 收盘后用最新已收盘日线重筛
+        # （门禁在 rotation.should_rescreen，与回测 backtest.py:3205 一致）。
         config = rotation_screener_config(account)
+        is_close = is_daily_close_bar(bar)
 
         # A：数据新鲜度门槛——重筛前检查行情数据是否已更新到最新交易日。
         # 陈旧（落后 ≥2 个交易日）则不选股、保留 rotation_pending_advance、返回
         # 「等待」事件，且不计入当天已尝试（数据更新后同一天可重试）。
         # 只有真正会触发重筛（should_rescreen 成立）时才检查，避免空仓/未到
         # 当前标的时误报等待。
-        if should_rescreen(account, today=bar.date, current_symbol=bar.symbol):
+        if should_rescreen(account, today=bar.date, current_symbol=bar.symbol, is_close=is_close):
             store = screener_service().store
             if not _rotation_data_fresh(
                 bar.date,
@@ -1625,7 +1628,7 @@ def create_app() -> FastAPI:
             return payload
 
         event = rescreen_and_advance(
-            account, runner, today=bar.date, current_symbol=bar.symbol,
+            account, runner, today=bar.date, current_symbol=bar.symbol, is_close=is_close,
         )
         if event and event.get("advanced"):
             dataset_id = ensure_daily_dataset(event["symbol"])
@@ -1681,8 +1684,9 @@ def create_app() -> FastAPI:
             if position.total_qty == 0 and strategy.liquidating:
                 strategy.reset_round(account)
                 account.last_daily_signal_date = None
-                # 一轮刚结束：允许下一次 tick 把轮动推进到池内下一只。
+                # 一轮刚结束：次日收盘重筛（§6.1），当日不重筛、不挂旧标的单。
                 account.rotation_pending_advance = True
+                account.rotation_pending_date = bar.date
             elif (
                 position.total_qty == 0 and account.sequence_index != 0
                 and not strategy.liquidating
@@ -1696,6 +1700,7 @@ def create_app() -> FastAPI:
                 strategy.reset_round(account)
                 account.last_daily_signal_date = None
                 account.rotation_pending_advance = True
+                account.rotation_pending_date = bar.date
 
             if bar.timeframe != "daily" and detect_intraday:
                 previous_daily = [item for item in (daily_history or []) if item.date < bar.date]
@@ -1727,16 +1732,19 @@ def create_app() -> FastAPI:
                         timeframe="daily", turnover_rate=bar.turnover_rate, prev_close=bar.prev_close,
                     ))
                 if daily_close_history and account.last_daily_signal_date != bar.date:
-                    index_close_history = [
-                        item for item in (index_history or []) if item.date <= bar.date
-                    ]
-                    daily_requests = strategy.on_daily(
-                        daily_close_history, index_close_history, account, session_index,
-                        bar.timeframe != "daily",
-                    )
-                    for request in daily_requests:
-                        if request.quantity > 0:
-                            account.submit_split(request, bar.timestamp)
+                    # §6.1：等待次日收盘重筛期间，禁止 on_daily 给刚清仓的旧标的挂
+                    # NEXT_OPEN 首仓单（否则次日开盘又买回旧票，重筛形同虚设）。
+                    if not (account.rotation_pending_advance and account.rotation_pending_date):
+                        index_close_history = [
+                            item for item in (index_history or []) if item.date <= bar.date
+                        ]
+                        daily_requests = strategy.on_daily(
+                            daily_close_history, index_close_history, account, session_index,
+                            bar.timeframe != "daily",
+                        )
+                        for request in daily_requests:
+                            if request.quantity > 0:
+                                account.submit_split(request, bar.timestamp)
                     account.last_daily_signal_date = bar.date
             if daily_close:
                 # 日终净值快照：策略信号已出、委托已挂（尚未成交，不改权益），

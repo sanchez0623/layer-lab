@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""5 分钟线 baostock 增量补齐（独立「5m 夜」槽，宿主机 python3.11）。
+
+与 ``deploy/ths_ingest_daily.py``（日线 THS 主链）解耦：两槽各自独立 flock 防重入，
+不共用长会话锁；若同窗重叠则由后启动者快速退出并写 pending 文件，次日优先补。
+baostock 本身禁止并发 login，故本脚本内部仍全程单会话串行。
+
+单 parquet 文件 ``minute5/{code}.parquet`` 的 schema：
+    code,date("YYYY-MM-DD HH:mm"),open,high,low,close,volume,amount
+
+用法：
+    /usr/bin/python3.11 deploy/ll_quan_minute5.py --dry-run
+    /usr/bin/python3.11 deploy/ll_quan_minute5.py --target-end 2026-12-22
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+HISTORY_DIR = Path("/srv/data/quan/history")
+M5_DIR = HISTORY_DIR / "minute5"
+CURSOR = HISTORY_DIR.parent / ".ll_quan_minute5_cursor.json"
+PENDING = HISTORY_DIR.parent / ".minute5_pending.json"
+STATE = HISTORY_DIR.parent / ".ll_quan_minute5_state.json"
+
+M5_FIELDS = "date,time,code,open,high,low,close,volume,amount"
+M5_SCHEMA = {
+    "code": pl.String, "date": pl.String,
+    "open": pl.Float64, "high": pl.Float64, "low": pl.Float64, "close": pl.Float64,
+    "volume": pl.Float64, "amount": pl.Float64,
+}
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def publish_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def parse_baostock_row(row: dict[str, str]) -> dict[str, Any] | None:
+    """baostock 5m 行 → 单文件 schema；time=YYYYMMDDHHmmsssss → YYYY-MM-DD HH:mm。"""
+    raw_time = str(row.get("time") or "")
+    raw_date = str(row.get("date") or "")
+    close = row.get("close") or ""
+    if len(raw_time) < 12 or not close or float(close) <= 0:
+        return None
+    code = str(row.get("code") or "").split(".")[-1]
+    stamp = f"{raw_date} {raw_time[8:10]}:{raw_time[10:12]}"
+    return {
+        "code": code, "date": stamp,
+        "open": float(row["open"]), "high": float(row["high"]),
+        "low": float(row["low"]), "close": float(close),
+        "volume": float(row["volume"] or 0), "amount": float(row["amount"] or 0),
+    }
+
+
+def merge_code_file(path: Path, inc: pl.DataFrame) -> int:
+    """单票文件增量合并（只在单票内 unique，不碰全局），原子替换。"""
+    old = pl.read_parquet(path) if path.exists() else pl.DataFrame(schema=M5_SCHEMA)
+    merged = (pl.concat([old.lazy(), inc.lazy()], how="vertical")
+              .unique(subset=["code", "date"], keep="last")
+              .sort("date")
+              .collect())
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    merged.lazy().sink_parquet(tmp)
+    os.replace(tmp, path)
+    return merged.height - old.height
+
+
+def list_codes(m5_dir: Path) -> list[str]:
+    return sorted(p.stem for p in m5_dir.glob("*.parquet") if len(p.stem) == 6)
+
+
+def read_code_max_dates(m5_dir: Path) -> dict[str, str]:
+    """流式扫全目录，拿到每票末根日期（17MB / ~70s）。"""
+    df = (pl.scan_parquet(str(m5_dir / "*.parquet"))
+          .select(["code", "date"])
+          .group_by("code").agg(pl.col("date").max().alias("max_date"))
+          .collect(engine="streaming"))
+    return {str(r["code"]): str(r["max_date"])[:10] for r in df.iter_rows(named=True)}
+
+
+def read_open_days(calendar: Path) -> list[str]:
+    if not calendar.exists():
+        return []
+    df = pl.scan_parquet(calendar).filter(pl.col("is_open") == 1).select("date").collect()
+    return sorted(str(d)[:10] for d in df["date"].to_list())
+
+
+def prev_trading_day(open_days: list[str], today: str) -> str:
+    days = [d for d in open_days if d < today]
+    return days[-1] if days else (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+
+
+def next_trading_day_after(last: str, open_days: list[str]) -> str:
+    for d in open_days:
+        if d > last:
+            return d
+    return (date.fromisoformat(last) + timedelta(days=1)).isoformat()
+
+
+def to_bs_code(code6: str) -> str | None:
+    if code6.startswith("6"):
+        return "sh." + code6
+    if code6.startswith(("4", "8", "9")):
+        return None  # .BJ baostock 不支持
+    return "sz." + code6
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="5 分钟线 baostock 增量补齐")
+    p.add_argument("--history-dir", default=str(HISTORY_DIR))
+    p.add_argument("--target-end", default="")
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--resume", action="store_true")
+    args = p.parse_args()
+
+    history_dir = Path(args.history_dir)
+    m5_dir = history_dir / "minute5"
+    open_days = read_open_days(history_dir / "trade_calendar.parquet")
+    target_end = args.target_end or prev_trading_day(open_days, date.today().isoformat())
+    max_dates = read_code_max_dates(m5_dir)
+    codes = list_codes(m5_dir)
+    gaps = []
+    for code in codes:
+        bs_code = to_bs_code(code)
+        if bs_code is None:
+            continue
+        last = max_dates.get(code, "")
+        start = next_trading_day_after(last, open_days) if last else "2026-12-04"
+        if start > target_end:
+            continue
+        gaps.append((code, bs_code, start, target_end))
+        if args.limit and len(gaps) >= args.limit:
+            break
+    log(f"target_end={target_end} codes={len(codes)} gaps={len(gaps)}")
+    if args.dry_run:
+        return 0
+    if not gaps and STATE.exists():
+        try:
+            if json.loads(STATE.read_text(encoding="utf-8")).get("target_end") == target_end:
+                log("同目标日已补齐，跳过（不连 baostock）")
+                return 0
+        except (OSError, ValueError):
+            pass
+
+    start_at = 0
+    if args.resume and CURSOR.exists():
+        try:
+            start_at = int(json.loads(CURSOR.read_text(encoding="utf-8")).get("processed", 0))
+        except (OSError, ValueError, TypeError):
+            start_at = 0
+
+    import baostock as bs  # noqa: PLC0415
+    lg = bs.login()
+    if lg.error_code != "0":
+        PENDING.write_text(json.dumps({"reason": "login_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
+        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
+
+    t0 = time.perf_counter()
+    processed = 0
+    added = 0
+    failed = 0
+    try:
+        for code, bs_code, start, end in gaps:
+            processed += 1
+            if args.resume and processed <= start_at:
+                continue
+            rs = bs.query_history_k_data_plus(
+                bs_code, M5_FIELDS,
+                start_date=start, end_date=end, frequency="5", adjustflag="3",
+            )
+            if rs.error_code != "0":
+                failed += 1
+                continue
+            fields = rs.fields.split(",")
+            rows = []
+            while rs.next():
+                parsed = parse_baostock_row(dict(zip(fields, rs.get_row_data())))
+                if parsed is not None:
+                    rows.append(parsed)
+            if rows:
+                inc = pl.DataFrame(rows, schema=M5_SCHEMA)
+                added += merge_code_file(m5_dir / f"{code}.parquet", inc)
+            if processed % 50 == 0 or processed == len(gaps):
+                publish_json(CURSOR, {"processed": processed, "total": len(gaps),
+                                      "added": added, "target_end": target_end,
+                                      "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                log(f"processed={processed}/{len(gaps)} added={added} failed={failed} "
+                    f"elapsed={time.perf_counter() - t0:.0f}s")
+    finally:
+        bs.logout()
+
+    CURSOR.unlink(missing_ok=True)
+    PENDING.unlink(missing_ok=True)
+    publish_json(STATE, {
+        "target_end": target_end, "codes": len(codes), "gaps": len(gaps),
+        "added": added, "failed": failed,
+        "elapsed_s": round(time.perf_counter() - t0, 1),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    log(f"DONE added={added} failed={failed} elapsed={time.perf_counter() - t0:.0f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

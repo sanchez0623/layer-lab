@@ -196,6 +196,9 @@ class BrokerAccount:
         self.rotation_last_screen: dict = {}
         # 只有「刚结束一轮」才允许轮动推进；新账户空仓不能直接跳到池内第二只。
         self.rotation_pending_advance: bool = False
+        # §6.1 口径统一：清仓日。清仓当日不重筛，次日收盘才用最新已收盘日线重筛
+        # （与回测 backtest.py:3205「清仓→次日收盘重筛」对齐）。
+        self.rotation_pending_date: str = ""
         self._next_order_number = 1
         self._next_fill_number = 1
         # 盈利提现：已提取金额累计、明细记录、序号、上次已评估的月份（防跨月重复评估）。
@@ -946,6 +949,7 @@ class BrokerAccount:
                 "last_daily_signal_date": self.last_daily_signal_date,
                 "repo_accrued_date": self.repo_accrued_date,
                 "rotation_pending_advance": self.rotation_pending_advance,
+                "rotation_pending_date": self.rotation_pending_date,
                 "rotation_config": self.rotation_config,
                 "rotation_last_attempt_date": self.rotation_last_attempt_date,
                 "rotation_last_run_id": self.rotation_last_run_id,
@@ -991,6 +995,9 @@ class BrokerAccount:
         account.rotation_last_screen = dict(last_screen) if isinstance(last_screen, dict) else {}
         account.rotation_pending_advance = bool(
             data.get("rotation_pending_advance", rotation.get("pending_advance", False))
+        )
+        account.rotation_pending_date = str(
+            data.get("rotation_pending_date", rotation.get("pending_date", "")) or ""
         )
         account.positions = {
             symbol: Position(**value) for symbol, value in data.get("_positions_internal", {}).items()
