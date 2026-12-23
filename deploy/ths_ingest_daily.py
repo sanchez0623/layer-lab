@@ -425,7 +425,9 @@ def update_stock_basic(bs, history_dir: Path, target_end: str) -> dict[str, Any]
     tmp = path.with_name(path.name + ".tmp")
     merged.lazy().sink_parquet(tmp)
     os.replace(tmp, path)
-    stats = {"total": merged.height, "in_market": len(in_codes),
+    stats = {"total": merged.height,
+             "in_market": int(merged.filter(~pl.col("delisted")).height),
+             "snapshot_codes": len(in_codes),
              "st": int(merged.filter(pl.col("st")).height),
              "delisted": int(merged.filter(pl.col("delisted")).height)}
     log(f"stock_basic 已刷新: {stats}")
