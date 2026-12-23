@@ -398,10 +398,13 @@ def update_stock_basic(bs, history_dir: Path, target_end: str) -> dict[str, Any]
     rows = []
     while rs.next():
         rows.append(rs.get_row_data())
-    if not rows:
-        raise RuntimeError(f"query_all_stock({target_end}) 返回空")
-    in_market = pl.DataFrame(rows, schema=["code", "tradeStatus", "code_name"]).select([
-        pl.col("code").str.split(".").list.first().alias("code"),
+    # 质量门禁：全市场在市证券约 5000~7500 只；返回过少说明 baostock 瞬断/截断，
+    # 绝不能据此把所有票标成 delisted（2026-12-23 实测踩坑）。
+    if len(rows) < 4000:
+        raise RuntimeError(f"query_all_stock({target_end}) 仅返回 {len(rows)} 行（异常截断），拒绝刷新 stock_basic")
+    in_market = pl.DataFrame(rows, schema=["code", "tradeStatus", "code_name"], orient="row").select([
+        # baostock 格式是 "sh.000001"，数字在 last() 而不是 first()
+        pl.col("code").str.split(".", literal=True).list.last().alias("code"),
         pl.col("code_name").alias("name"),
         pl.col("code_name").str.contains("ST", literal=True).alias("st"),
     ]).unique(subset=["code"], keep="last")
@@ -415,6 +418,10 @@ def update_stock_basic(bs, history_dir: Path, target_end: str) -> dict[str, Any]
               ])
               .select(["code", "name", "st", "list_date", "delisted"])
               .sort("code"))
+    import shutil  # noqa: PLC0415
+    backup = path.with_name(path.name + ".bak-p0")
+    if not backup.exists():
+        shutil.copy2(path, backup)
     tmp = path.with_name(path.name + ".tmp")
     merged.lazy().sink_parquet(tmp)
     os.replace(tmp, path)

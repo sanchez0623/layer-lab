@@ -70,7 +70,7 @@ def to_bs_code(thscode: str) -> str | None:
 def build_cache_frame(lf: pl.LazyFrame) -> pl.LazyFrame:
     """THS dump → 精简缓存 LazyFrame（与 ``QuanStore._ensure_ths_cache`` 逐列等价）。"""
     return lf.select([
-        pl.col("thscode").str.split(".").list.first().alias("code"),
+        pl.col("thscode").str.split(".", literal=True).list.first().alias("code"),
         pl.col("date_ms")
         .cast(pl.Datetime("ms", time_zone="Asia/Shanghai"))
         .dt.strftime("%Y-%m-%d").alias("date"),
