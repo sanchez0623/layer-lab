@@ -47,6 +47,16 @@ def test_build_ths_frame_from_quan_rows():
     assert frame["interval"].to_list() == ["1d"] * 3
 
 
+def test_build_ths_frame_handles_empty_amount():
+    raw = pl.DataFrame([{
+        "code": "300750", "date": "2026-12-17", "open": "10.0", "high": "10.0",
+        "low": "10.0", "close": "10.0", "volume": "", "amount": "",
+    }])
+    frame = build_ths_frame(raw.lazy()).collect()
+    assert frame["volume"].to_list() == [0.0]
+    assert frame["turnover"].to_list() == [0.0]
+
+
 def test_cache_frame_roundtrip():
     ths = pl.DataFrame([
         {"thscode": "300750.SZ", "currency": "CNY", "interval": "1d", "adjusted": "none",

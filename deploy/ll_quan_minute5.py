@@ -187,7 +187,7 @@ def main() -> int:
             if rs.error_code != "0":
                 failed += 1
                 continue
-            fields = rs.fields.split(",")
+            fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
             rows = []
             while rs.next():
                 parsed = parse_baostock_row(dict(zip(fields, rs.get_row_data())))
