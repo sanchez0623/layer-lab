@@ -111,6 +111,8 @@ def rotation_summary(account: "BrokerAccount") -> dict:
         "last_attempt_date": account.rotation_last_attempt_date,
         "last_run_id": account.rotation_last_run_id,
         "last_screen": dict(account.rotation_last_screen),
+        "pending_advance": bool(account.rotation_pending_advance),
+        "pending_date": str(getattr(account, "rotation_pending_date", "") or ""),
     }
 
 
@@ -128,14 +130,24 @@ def _is_flat(account: "BrokerAccount") -> bool:
 
 def should_rescreen(
     account: "BrokerAccount", *, today: str, current_symbol: str,
+    is_close: bool = True,
 ) -> bool:
-    """轮动 v2 触发条件：已开轮动、本轮刚清仓、空仓、当天未筛过、tick 的是当前标的。"""
+    """轮动 v2 触发条件：已开轮动、本轮刚清仓、空仓、当天未筛过、tick 的是当前标的。
+
+    §6.1 口径统一：清仓→次日收盘重筛（与回测 backtest.py:3205 一致）。
+    ``rotation_pending_date`` 记录清仓日：当日不重筛，次日 15:00 收盘后才放行；
+    旧账户该字段为空时保持原行为，兼容历史状态。
+    """
     if not account.rotation_enabled or not account.rotation_pending_advance:
         return False
     if not _is_flat(account):
         return False
     if str(account.rotation_last_attempt_date or "") == str(today or ""):
         return False
+    pending_date = str(getattr(account, "rotation_pending_date", "") or "")
+    if pending_date:
+        if str(today or "") <= pending_date or not is_close:
+            return False
     target = _current_symbol(account)
     return bool(target) and str(current_symbol or "") == str(target)
 
@@ -187,6 +199,7 @@ def apply_rescreen(account: "BrokerAccount", run: dict, *, today: str | None = N
         # 重新选股仍是当前标的：不换票，只清掉「待换票」状态让策略重新建仓。
         account.rotation_index = new_index
         account.rotation_pending_advance = False
+        account.rotation_pending_date = ""
         account.rotation_waiting = False
         account.rotation_note = NOTE_SAME_SYMBOL.format(symbol=first_code)
         return {
@@ -198,6 +211,7 @@ def apply_rescreen(account: "BrokerAccount", run: dict, *, today: str | None = N
 
     account.rotation_index = new_index
     account.rotation_pending_advance = False
+    account.rotation_pending_date = ""
     account.rotation_waiting = False
     _reset_strategy(account)
     account.rotation_note = NOTE_SWITCH.format(symbol=first_code)
@@ -212,14 +226,14 @@ def apply_rescreen(account: "BrokerAccount", run: dict, *, today: str | None = N
 
 def rescreen_and_advance(
     account: "BrokerAccount", runner: Callable[[], dict], *,
-    today: str, current_symbol: str,
+    today: str, current_symbol: str, is_close: bool = True,
 ) -> dict | None:
     """满足触发条件时重筛一次并处理结果；返回事件字典，未触发返回 None。
 
     ``runner`` 是调用方注入的闭包：调用选股服务并返回 run payload（调用方负责
     落库）。本函数保证每个交易日最多调用一次 runner，失败也计入当天已尝试。
     """
-    if not should_rescreen(account, today=today, current_symbol=current_symbol):
+    if not should_rescreen(account, today=today, current_symbol=current_symbol, is_close=is_close):
         return None
     account.rotation_last_attempt_date = today
     try:
