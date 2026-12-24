@@ -1105,7 +1105,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.2.4",
+        version="4.4.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1426,6 +1426,16 @@ def create_app() -> FastAPI:
         if state is None:
             raise HTTPException(status_code=404, detail="模拟账户不存在")
         return BrokerAccount.from_dict(state)
+
+    def clear_paper_history(account_id: str) -> None:
+        """清空账户的委托/成交账本与净值快照（重建同一 account_id 账户前必须先调）。
+
+        新账户单号从 O00000001 / F00000001 重算，旧行主键 ``{account_id}:{本地单号}`` 若残留，
+        ``save_paper`` 的 ``INSERT OR IGNORE`` 会静默吞掉同号新订单/新成交；轮次由成交重建，
+        账本与净值删干净后轮次与回撤指标自然归零。
+        """
+        storage.delete_paper_equity(account_id)
+        storage.delete_paper_ledger(account_id)
 
     def record_paper_equity(
         account: BrokerAccount, when: datetime | str, *, source: str = "live",
@@ -2669,7 +2679,17 @@ def create_app() -> FastAPI:
                 "datasets": saved, "account": None,
             }
 
-        previous = get_paper(request.account_id) if request.account_id else None
+        # 单账户收敛：未显式指定 account_id 时也优先复用库里已有的模拟账户，
+        # 不再每次「一键带入」都新建一个同名的隐藏自动策略账户。
+        if request.account_id:
+            previous = get_paper(request.account_id)
+        else:
+            latest_state = storage.latest_paper()
+            previous = BrokerAccount.from_dict(latest_state) if latest_state is not None else None
+        if previous is not None:
+            # 复用 = 重开同一账户：与 /reset 一样先清空旧账本与旧净值快照再重建，
+            # 否则新单号 O00000001/F00000001 会被旧行 INSERT OR IGNORE 静默吞掉、旧净值混入。
+            clear_paper_history(previous.id)
         account = BrokerAccount(
             initial_cash=previous.initial_cash if previous else 4_000_000.0,
             name=previous.name if previous else "选股带入模拟盘",
@@ -3310,6 +3330,19 @@ def create_app() -> FastAPI:
 
     @application.post("/api/paper/accounts")
     def create_paper_account(request: PaperAccountRequest):
+        # 单账户收敛：API 层禁止再建第二个模拟账户，避免产生前端看不见的后台自动策略账户。
+        # 底层 storage / BrokerAccount 仍支持多账户隔离（存量账户在途不受影响）。
+        existing = storage.list_paper()
+        if existing:
+            first = existing[0]
+            name = str(first.get("name") or "") or str(first.get("id") or "")[:8]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"单账户模式：当前已有模拟账户「{name}」，不能新建第二个账户。"
+                    "请使用「重置虚拟账户」，或在选股页点「一键带入」更新当前账户。"
+                ),
+            )
         if request.dataset_id:
             get_dataset(request.dataset_id)
         # E75 基线 patch 打底，显式 config 优先覆盖（前端整份表单回传时以其为准）；
@@ -3499,8 +3532,7 @@ def create_app() -> FastAPI:
         # 旧行主键 f"{account_id}:{order_id}" 还在会让 save_paper 的 INSERT OR IGNORE
         # 静默吞掉重置后同号的新订单/新成交，账本从此丢数据。
         # reset 本身不写快照，先删后建不会误删新账户数据。
-        storage.delete_paper_equity(account_id)
-        storage.delete_paper_ledger(account_id)
+        clear_paper_history(account_id)
         account = BrokerAccount(
             initial_cash=previous.initial_cash, name=previous.name,
             config=previous.config, account_id=previous.id, dataset_id=previous.dataset_id,

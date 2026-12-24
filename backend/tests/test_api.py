@@ -75,15 +75,18 @@ def test_full_api_workflow(tmp_path, monkeypatch):
 def test_multiple_paper_accounts_can_reuse_local_order_ids(tmp_path, monkeypatch):
     monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("WB_DB_PATH", str(tmp_path / "test.db"))
-    client = TestClient(create_app())
-    ids = []
-    for index in range(2):
-        account = client.post("/api/paper/accounts", json={
-            "name": f"多账户{index}", "initial_cash": 100_000,
-        }).json()
-        ids.append(account["id"])
+    application = create_app()
+    client = TestClient(application)
+    # v4.4.0 起 POST /api/paper/accounts 为单账户模式（建第二个 409）；
+    # 底层 storage/账本仍按 account_id 隔离，这里直接落库造两个账户验证单号重号隔离。
+    first = client.post("/api/paper/accounts", json={"name": "多账户0", "initial_cash": 100_000}).json()
+    assert client.post("/api/paper/accounts", json={"name": "多账户1", "initial_cash": 100_000}).status_code == 409
+    other = BrokerAccount(name="多账户1", initial_cash=100_000)
+    application.state.storage.save_paper(other.to_dict(include_internal=True))
+    ids = [first["id"], other.id]
+    for account_id in ids:
         # 688200 属科创板，最小申报 200 股；旧用例的 100 股按新规则会被拒。
-        response = client.post(f"/api/paper/accounts/{account['id']}/orders", json={
+        response = client.post(f"/api/paper/accounts/{account_id}/orders", json={
             "symbol": "688200", "side": "BUY", "order_type": "MARKET", "quantity": 200,
         })
         assert response.status_code == 200, response.text
@@ -139,17 +142,18 @@ def test_cancel_order_only_affects_its_own_account(tmp_path, monkeypatch):
     """本地单号跨账户复用时，撤单必须精确落到指定账户，不能 LIMIT 1 猜归属。"""
     monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("WB_DB_PATH", str(tmp_path / "test.db"))
-    client = TestClient(create_app())
+    application = create_app()
+    client = TestClient(application)
     accounts = []
     for index in range(2):
-        account = client.post("/api/paper/accounts", json={
-            "name": f"撤单归属{index}", "initial_cash": 100_000,
-        }).json()
-        placed = client.post(f"/api/paper/accounts/{account['id']}/orders", json={
+        # 单账户模式下第二个账户直接落库构造，专门验证底层按 account_id 精确撤单不串号。
+        account = BrokerAccount(name=f"撤单归属{index}", initial_cash=100_000)
+        application.state.storage.save_paper(account.to_dict(include_internal=True))
+        placed = client.post(f"/api/paper/accounts/{account.id}/orders", json={
             "symbol": "688200", "side": "BUY", "order_type": "MARKET", "quantity": 200,
         })
         assert placed.status_code == 200, placed.text
-        accounts.append((account["id"], placed.json()["order"]["id"]))
+        accounts.append((account.id, placed.json()["order"]["id"]))
 
     target_id, order_id = accounts[0]
     other_id, other_order_id = accounts[1]

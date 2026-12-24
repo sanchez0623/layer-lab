@@ -420,19 +420,22 @@ def test_prepare_paper_builds_rescreen_rotation_account(api, tmp_path, monkeypat
     assert stored["rotation_config"] == {"chg20_max": -0.15}
 
     # 指定候选时序号指向该候选，但配置/快照仍来自同一个 run。
+    # 单账户收敛：未传 account_id 时复用已有模拟账户，不再新建第二个同名账户。
     other = client.post("/api/screener/runs/run_0001/prepare", json={
         "target": "paper", "candidate_code": "sz.300855",
     })
     assert other.status_code == 200, other.text
+    assert other.json()["account"]["id"] == account["id"]
+    assert len(application.state.storage.list_paper()) == 1
     other_rotation = other.json()["account"]["rotation"]
     assert other_rotation["index"] == 1
     assert other_rotation["current_symbol"] == "sz.300855"
     assert other_rotation["note"] == "换票→sz.300855"
 
-    # 传入已存在账户时复用其初始资金/名称与账户 id。
-    existing = client.post("/api/paper/accounts", json={
-        "name": "旧账户", "initial_cash": 123_456,
-    }).json()
+    # 显式传入已存在账户时复用其初始资金/名称与账户 id（直接落库模拟存量账户场景）。
+    existing_obj = BrokerAccount(initial_cash=123_456, name="旧账户")
+    application.state.storage.save_paper(existing_obj.to_dict(include_internal=True))
+    existing = {"id": existing_obj.id}
     reused = client.post("/api/screener/runs/run_0001/prepare", json={
         "target": "paper", "account_id": existing["id"], "rotation": False,
     })

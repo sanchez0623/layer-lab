@@ -289,30 +289,37 @@ export default function PaperPage() {
       const daily = datasetResult.find((item) => item.timeframe === 'daily') || datasetResult[0];
       if (daily) { setDatasetId((current) => current || daily.id); }
       try {
-        const current = await api.currentAccount();
-        setAccount(current);
-        setAutoStrategy(Boolean(current.auto_strategy));
-        if (current.dataset_id) setDatasetId(current.dataset_id);
-        // 标的代码默认带出轮动当前标的（若不是刚从选股页带入其它候选）。
-        const rotationCode = current.rotation?.current_symbol ? cleanSymbolInput(current.rotation.current_symbol) : '';
-        if (rotationCode) setSymbol((prev) => prev || rotationCode);
-        // 选股页「带入模拟盘」写入的提示：候选标的与运行来源。
+        let current = await api.currentAccount();
+        // 选股页「带入模拟盘」写入的提示：优先对齐实际带入的账户 ID（单账户模式下即当前账户）。
         const pendingPaper = sessionStorage.getItem('layerlab.pendingPaper');
         let broughtIn = false;
+        let broughtInLabel = '';
+        let pendingRunId = '';
         if (pendingPaper) {
           sessionStorage.removeItem('layerlab.pendingPaper');
           try {
-            const pending = JSON.parse(pendingPaper) as { runId?: string; candidate?: { code?: string; name?: string } };
+            const pending = JSON.parse(pendingPaper) as {
+              runId?: string; accountId?: string | null; candidate?: { code?: string; name?: string };
+            };
+            if (pending.accountId && pending.accountId !== current.id) {
+              try { current = await api.account(pending.accountId); } catch { /* 目标账户不存在时回落当前账户 */ }
+            }
             const code = pending.candidate?.code ? cleanSymbolInput(pending.candidate.code) : '';
             if (code) { setSymbol(code); broughtIn = true; }
-            const label = [code, pending.candidate?.name].filter(Boolean).join(' ');
-            const rotationText = current.rotation?.enabled ? '，已自动开启轮动（每次清仓后重新选股）' : '';
-            toast.success(`已从选股结果建立模拟账户：${label || '候选标的'}（运行 ${pending.runId || '—'}）${rotationText}。`);
+            broughtInLabel = [code, pending.candidate?.name].filter(Boolean).join(' ');
+            pendingRunId = pending.runId || '';
           } catch {
             // 忽略损坏的 sessionStorage 数据
           }
         }
-        if (!broughtIn && !rotationCode) {
+        setAccount(current);
+        setAutoStrategy(Boolean(current.auto_strategy));
+        if (current.dataset_id) setDatasetId(current.dataset_id);
+        const rotationCode = current.rotation?.current_symbol ? cleanSymbolInput(current.rotation.current_symbol) : '';
+        if (broughtIn) {
+          const rotationText = current.rotation?.enabled ? '，已自动开启轮动（每次清仓后重新选股）' : '';
+          toast.success(`已更新模拟账户「${current.name}」并带入：${broughtInLabel || '候选标的'}（运行 ${pendingRunId || '—'}）${rotationText}。`);
+        } else if (!rotationCode) {
           const held = current.positions.find((position) => position.total_qty > 0);
           if (held) setSymbol(cleanSymbolInput(held.symbol));
         }
@@ -1964,7 +1971,7 @@ export default function PaperPage() {
           <div className="mb-3 flex flex-col gap-2 rounded-xl border bg-card px-3.5 py-3 shadow-xs lg:flex-row lg:items-center lg:justify-between">
             <div className="flex items-center gap-2.5">
               <span className="grid size-9 place-items-center rounded-lg bg-accent font-mono text-sm font-medium text-accent-foreground">{account.name.slice(0, 1).toUpperCase()}</span>
-              <div><strong className="block text-[13px]">{account.name}</strong><span className="block font-mono text-[10px] text-muted-foreground">ID {account.id.slice(0, 12)} · 游标 {integer(account.cursor)}</span></div>
+              <div><strong className="block text-[13px]">{account.name}</strong><span className="block font-mono text-[10px] text-muted-foreground">ID {account.id.slice(0, 12)} · 游标 {integer(account.cursor)}</span><span className="block text-[10px] text-muted-foreground">单账户模式：模拟交易与飞书推送均归属此账户；选股页「一键带入」将在确认后重置并更新此账户</span></div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="outline" size="sm" onClick={() => void toggleAutoStrategy()} disabled={togglingAuto}><RefreshCw className={togglingAuto ? 'animate-spin' : ''} />{account.auto_strategy ? '自动策略开启' : '自动策略关闭'}</Button>
