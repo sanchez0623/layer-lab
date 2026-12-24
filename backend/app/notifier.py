@@ -81,6 +81,12 @@ def mask_webhook(url: str) -> str:
     return text[: -len(tail)] + tail[:6] + "…" + tail[-4:]
 
 
+def _account_label(account: BrokerAccount) -> str:
+    """账户显示名（最多 16 字）+ id 前 8 位：同名账户推送也能一眼区分来源。"""
+    name = str(account.name or "模拟账户").strip()[:16] or "模拟账户"
+    return f"{name} ({account.id[:8]})" if account.id else name
+
+
 def _format_timestamp(value: str) -> str:
     return (value or "").replace("T", " ")[:16]
 
@@ -298,7 +304,7 @@ class FeishuNotifier:
         fields += [
             ("账本", PURPOSE_LABEL.get(fill.purpose, fill.purpose)),
             ("成交时间", _format_timestamp(fill.timestamp) or "—"),
-            ("账户", str(account.name or account.id)[:24]),
+            ("账户", _account_label(account)),
             ("账户权益", f"{account.equity:,.0f} 元"),
         ]
         note_md = f"**信号原因**\n{reason or '（未标注）'}"
@@ -335,7 +341,7 @@ class FeishuNotifier:
             ("委托方式", price_text),
             ("账本", PURPOSE_LABEL.get(order.purpose, order.purpose)),
             ("委托时间", _format_timestamp(getattr(order, "created_at", "") or "") or "—"),
-            ("账户", str(account.name or account.id)[:24]),
+            ("账户", _account_label(account)),
             ("账户权益", f"{account.equity:,.0f} 元"),
         ]
         note_md = (

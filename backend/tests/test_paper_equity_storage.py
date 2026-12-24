@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+from app.broker import BrokerAccount
 from app.data import dataset_from_bars, write_bars_csv
 from app.domain import Bar
 from app.main import create_app
@@ -188,6 +189,13 @@ def _create_account(client, **overrides) -> dict:
     return response.json()
 
 
+def _seed_second_account(storage, name: str) -> dict:
+    """单账户模式下第二个账户直接落库构造（POST /accounts 已有账户会 409），用于验证净值按账户隔离。"""
+    account = BrokerAccount(name=name, initial_cash=4_000_000)
+    storage.save_paper(account.to_dict(include_internal=True))
+    return {"id": account.id}
+
+
 def test_equity_endpoint_contract_fields_coverage_source_and_errors(application, client):
     account = _create_account(client)
     account_id = account["id"]
@@ -228,7 +236,7 @@ def test_equity_endpoint_contract_fields_coverage_source_and_errors(application,
     assert replay["items"][0]["date"] == "2026-10-01"
 
     # 空账户：200 + 空列表 + 全 None 覆盖区间（不是 404）。
-    empty_account = _create_account(client, name="空账户")
+    empty_account = _seed_second_account(storage, "空账户")
     empty = client.get(f"/api/paper/accounts/{empty_account['id']}/equity")
     assert empty.status_code == 200
     assert empty.json()["items"] == []
@@ -254,7 +262,7 @@ def test_reset_clears_equity_snapshots_of_that_account_only(application, client)
     """reset 语义是「重开账户」：清空该账户 live+replay 快照，其它账户行不受影响。"""
     storage = application.state.storage
     target_id = _create_account(client, name="待重置")["id"]
-    other_id = _create_account(client, name="其它账户")["id"]
+    other_id = _seed_second_account(storage, "其它账户")["id"]
     for day, ts in (
         ("2026-11-10", "2026-11-10T15:00:00"),
         ("2026-11-11", "2026-11-11T15:00:00"),

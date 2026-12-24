@@ -15,7 +15,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { cn } from '@/lib/utils';
 import type {
-  RefreshStatus, ScreenerCandidate, ScreenerConfig, ScreenerCoverage, ScreenerRunSummary, ScreeningRun,
+  AccountState, RefreshStatus, ScreenerCandidate, ScreenerConfig, ScreenerCoverage, ScreenerRunSummary, ScreeningRun,
 } from '../types';
 
 const BOARD_OPTIONS = ['创业板', '科创板'] as const;
@@ -77,6 +77,11 @@ export default function ScreenerPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [preparing, setPreparing] = useState<string | null>(null);
+  // 单账户模式：「一键带入」复用当前模拟账户；已有持仓/历史记录时先弹确认框再重置带入。
+  const [pendingBringIn, setPendingBringIn] = useState<{
+    runId: string; candidate: ScreenerCandidate; current: AccountState;
+  } | null>(null);
+  const [confirmingBringIn, setConfirmingBringIn] = useState(false);
   const [error, setError] = useState('');
   const [poolExpanded, setPoolExpanded] = useState(false);
   const [historyExpanded, setHistoryExpanded] = useState(false);
@@ -199,22 +204,57 @@ export default function ScreenerPage() {
     }
   };
 
-  // 带入模拟盘（开启轮动：每次清仓后重新选股）；旧的「带入回测」服务单标的回测，已随其下线。
-  const bringIn = async (target: 'paper', candidate: ScreenerCandidate) => {
-    if (!run) { setError('请先运行或回看一次选股结果。'); return; }
-    setPreparing(`${target}:${candidate.code}`);
+  // 单账户模式：带入模拟盘 = 复用（必要时重置）当前唯一的模拟账户并开启轮动（每次清仓后重新选股）。
+  const executeBringIn = async (runId: string, candidate: ScreenerCandidate, current: AccountState | null): Promise<boolean> => {
+    setPreparing(`paper:${candidate.code}`);
     setError('');
     try {
-      const prepared = await api.prepareScreenerRun(run.id, {
-        target, candidate_code: candidate.code, rotation: true,
+      const prepared = await api.prepareScreenerRun(runId, {
+        target: 'paper', candidate_code: candidate.code, rotation: true,
+        ...(current ? { account_id: current.id } : {}),
       });
       sessionStorage.setItem('layerlab.pendingPaper', JSON.stringify({
-        runId: run.id, candidate: prepared.candidate, accountId: prepared.account?.id ?? null,
+        runId, candidate: prepared.candidate, accountId: prepared.account?.id ?? null,
       }));
       window.location.hash = '#/paper';
+      return true;
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '一键带入失败。');
       setPreparing(null);
+      return false;
+    }
+  };
+
+  const bringIn = async (candidate: ScreenerCandidate) => {
+    if (!run) { setError('请先运行或回看一次选股结果。'); return; }
+    setPreparing(`paper:${candidate.code}`);
+    setError('');
+    try {
+      const current = await api.currentAccount();
+      const hasPosition = (current.positions || []).some((p) => p.total_qty > 0);
+      const hasHistory = (current.trades_total ?? 0) > 0 || (current.orders_total ?? 0) > 0;
+      if (hasPosition || hasHistory) {
+        // 有在途持仓或历史记录：先让用户确认「重置当前账户并带入」，不直接清空。
+        setPendingBringIn({ runId: run.id, candidate, current });
+        setPreparing(null);
+        return;
+      }
+      await executeBringIn(run.id, candidate, current);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '读取当前模拟账户失败，一键带入已取消。');
+      setPreparing(null);
+    }
+  };
+
+  const confirmBringIn = async () => {
+    const pending = pendingBringIn;
+    if (!pending) return;
+    setConfirmingBringIn(true);
+    try {
+      const ok = await executeBringIn(pending.runId, pending.candidate, pending.current);
+      if (ok) setPendingBringIn(null);
+    } finally {
+      setConfirmingBringIn(false);
     }
   };
 
@@ -457,7 +497,7 @@ export default function ScreenerPage() {
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button size="sm" disabled={preparing !== null} title="带入模拟盘（开启轮动：每次清仓后重新选股）" aria-label="带入模拟盘（开启轮动：每次清仓后重新选股）" onClick={() => void bringIn('paper', first)}>
+                  <Button size="sm" disabled={preparing !== null} title="单账户模式：复用当前模拟账户（有持仓/记录需确认重置）并开启轮动" aria-label="带入模拟盘（复用当前模拟账户并开启轮动）" onClick={() => void bringIn(first)}>
                     {preparing === `paper:${first.code}` ? <><Loader2 className="animate-spin" />带入中</> : <><Play />带入模拟盘</>}
                   </Button>
                 </div>
@@ -494,7 +534,7 @@ export default function ScreenerPage() {
                     <TableCell>
                       {candidate.deep_checked && !candidate.vetoed_by ? (
                         <div className="flex items-center gap-1">
-                          <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" disabled={preparing !== null} title="带入模拟盘（开启轮动：每次清仓后重新选股）" onClick={() => void bringIn('paper', candidate)}>{preparing === `paper:${candidate.code}` ? '带入中' : '模拟盘'}</button>
+                          <button className="rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-accent" disabled={preparing !== null} title="单账户模式：复用当前模拟账户（有持仓/记录需确认重置）并开启轮动" onClick={() => void bringIn(candidate)}>{preparing === `paper:${candidate.code}` ? '带入中' : '模拟盘'}</button>
                         </div>
                       ) : <span className="text-muted-foreground" title="仅 L4 深筛通过的可用候选可带入模拟盘">—</span>}
                     </TableCell>
@@ -512,7 +552,7 @@ export default function ScreenerPage() {
               <span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-success" />可用 = 已通过 L4 财务深筛</span>
               <span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-destructive" />被否 = L4 财务深筛否决</span>
               <span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-warning" />深度未查 = 超出本轮深筛上限</span>
-              <span>仅「可用」行可一键带入模拟盘</span>
+              <span>仅「可用」行可一键带入模拟盘（单账户模式：复用当前模拟账户）</span>
             </div>
           </Panel>
         </>
@@ -560,6 +600,24 @@ export default function ScreenerPage() {
         destructive
         busy={deletingId !== null}
         onConfirm={performDelete}
+      />
+      <ConfirmDialog
+        open={pendingBringIn !== null}
+        onOpenChange={(open) => { if (!open && !confirmingBringIn) setPendingBringIn(null); }}
+        title="重置当前模拟账户并带入？"
+        description={pendingBringIn ? (
+          <>
+            当前为<strong>单账户模式</strong>，全系统共用一个模拟账户。当前账户「{pendingBringIn.current.name}」
+            {pendingBringIn.current.positions.filter((p) => p.total_qty > 0).length > 0
+              ? <>持有 {pendingBringIn.current.positions.filter((p) => p.total_qty > 0).map((p) => `${displaySymbol(p.symbol)} ${integer(p.total_qty)} 股`).join('、')}</>
+              : <>已有历史委托/成交记录</>}。
+            <br />继续带入 {displaySymbol(pendingBringIn.candidate.code)}（{pendingBringIn.candidate.name}）将<strong>重置该账户</strong>：清空现有持仓、委托/成交与净值记录（保留初始资金、策略与费率配置），并开启轮动。不会新建第二个账户。
+          </>
+        ) : ''}
+        confirmLabel="重置并带入"
+        destructive
+        busy={confirmingBringIn}
+        onConfirm={confirmBringIn}
       />
     </div>
   );

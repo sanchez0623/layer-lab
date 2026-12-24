@@ -271,9 +271,11 @@ def test_reset_does_not_touch_other_account_ledger(application, client, demo_int
     reset_account = client.post("/api/paper/accounts", json={
         "name": "被重置账户", "initial_cash": 1_000_000, "dataset_id": demo_intraday_id,
     }).json()
-    other_account = client.post("/api/paper/accounts", json={
-        "name": "旁观账户", "initial_cash": 500_000,
-    }).json()
+    # v4.4.0 起 API 层为单账户模式（已有账户时 POST /accounts 返回 409）；
+    # 底层 storage 仍保留多账户隔离能力，这里直接落库造「旁观账户」验证 reset 不串改他人数据。
+    other = BrokerAccount(initial_cash=500_000, name="旁观账户")
+    application.state.storage.save_paper(other.to_dict(include_internal=True))
+    other_account = {"id": other.id}
     _seed_two_rounds(application, reset_account["id"])
     _seed_two_rounds(application, other_account["id"])
 
