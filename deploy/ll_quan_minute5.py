@@ -25,6 +25,12 @@ from typing import Any
 
 import polars as pl
 
+# 交易日历补全与「已收盘交易日」判定（与 THS 日线槽共用同一实现）
+_DEPLOY_DIR = Path(__file__).resolve().parent
+if str(_DEPLOY_DIR) not in sys.path:
+    sys.path.insert(0, str(_DEPLOY_DIR))
+from ingest_calendar import ensure_trade_calendar, resolve_target_end  # noqa: E402
+
 HISTORY_DIR = Path("/srv/data/quan/history")
 M5_DIR = HISTORY_DIR / "minute5"
 CURSOR = HISTORY_DIR.parent / ".ll_quan_minute5_cursor.json"
@@ -133,8 +139,9 @@ def main() -> int:
 
     history_dir = Path(args.history_dir)
     m5_dir = history_dir / "minute5"
-    open_days = read_open_days(history_dir / "trade_calendar.parquet")
-    target_end = args.target_end or prev_trading_day(open_days, date.today().isoformat())
+    open_days = ensure_trade_calendar(
+        history_dir / "trade_calendar.parquet", data_dir=history_dir.parent)
+    target_end = args.target_end or resolve_target_end(open_days)
     max_dates = read_code_max_dates(m5_dir)
     codes = list_codes(m5_dir)
     gaps = []
@@ -149,10 +156,11 @@ def main() -> int:
         gaps.append((code, bs_code, start, target_end))
         if args.limit and len(gaps) >= args.limit:
             break
-    log(f"target_end={target_end} codes={len(codes)} gaps={len(gaps)}")
+    span = f"{open_days[0]}..{open_days[-1]}" if open_days else "空"
+    log(f"target_end={target_end}（日历覆盖 {span}）codes={len(codes)} gaps={len(gaps)}")
     if args.dry_run:
         return 0
-    if not gaps and STATE.exists():
+    if STATE.exists() and not CURSOR.exists():
         try:
             if json.loads(STATE.read_text(encoding="utf-8")).get("target_end") == target_end:
                 log("同目标日已补齐，跳过（不连 baostock）")

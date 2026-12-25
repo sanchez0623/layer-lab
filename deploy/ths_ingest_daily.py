@@ -56,6 +56,12 @@ from app.ths_schema import (  # noqa: E402
     to_bs_code,
 )
 
+# 交易日历补全与「已收盘交易日」判定（与 5m 槽共用的单一实现）
+_DEPLOY_DIR = Path(__file__).resolve().parent
+if str(_DEPLOY_DIR) not in sys.path:
+    sys.path.insert(0, str(_DEPLOY_DIR))
+from ingest_calendar import ensure_trade_calendar, resolve_target_end  # noqa: E402
+
 HISTORY_DIR = Path("/srv/data/quan/history")
 DUMP = HISTORY_DIR / "ths_daily_k_full.parquet"
 CACHE_ENV = "WB_THS_DAILY_CACHE"
@@ -478,8 +484,9 @@ def run_daily(args: argparse.Namespace) -> int:
         raise RuntimeError(f"必须显式设置 {CACHE_ENV} 指向服务实读的精简缓存路径")
     assert_cache_target(cache)
     append_dir = Path(args.append_dir)
-    open_days = read_open_days(history_dir / "trade_calendar.parquet")
-    target_end = args.target_end or prev_trading_day(open_days, date.today().isoformat())
+    open_days = getattr(args, "open_days", None) or ensure_trade_calendar(
+        history_dir / "trade_calendar.parquet", data_dir=history_dir.parent)
+    target_end = args.target_end or resolve_target_end(open_days)
     log(f"target_end={target_end}, open_days={len(open_days)}, dump={dump}, cache={cache}")
 
     last_by_code = read_last_by_code(dump)
@@ -563,11 +570,28 @@ def run_daily(args: argparse.Namespace) -> int:
             log("缓存校验告警: " + "; ".join(errors))
     else:
         state["after"] = before
-        state["publish_state"] = "no_gap"
+        prev: dict[str, Any] = {}
+        try:
+            prev = json.loads(Path(args.state).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev = {}
+        if gaps and added_rows == 0:
+            # 有缺口却一行没拉到：多半是数据源尚未发布当日数据。不可标 ok，
+            # 保留待下一个整点重试（否则 completed_target 会把缺口永久跳过）。
+            state["publish_state"] = "empty"
+            state["errors"] = [f"目标日 {target_end} 缺口 {len(gaps)} 只但零新增"]
+        elif prev.get("publish_state") == "ok" and prev.get("target_end") == target_end:
+            state["publish_state"] = "ok"
+            state["after"] = prev.get("after", before)
+        else:
+            state["publish_state"] = "no_gap"
 
     Path(args.cursor).unlink(missing_ok=True)
     publish_state(Path(args.state), state)
     log(f"DONE {state['publish_state']} after={state['after']}")
+    if state["publish_state"] == "empty":
+        log(f"WARN 目标日 {target_end} 零新增，下次整点重试")
+        return 1
     return 0
 
 
@@ -586,8 +610,9 @@ def _already_completed(state_path: Path, target_end: str) -> bool:
 
 def run_meta(args: argparse.Namespace) -> int:
     history_dir = Path(args.history_dir)
-    open_days = read_open_days(history_dir / "trade_calendar.parquet")
-    target_end = args.target_end or prev_trading_day(open_days, date.today().isoformat())
+    open_days = getattr(args, "open_days", None) or ensure_trade_calendar(
+        history_dir / "trade_calendar.parquet", data_dir=history_dir.parent)
+    target_end = args.target_end or resolve_target_end(open_days)
     bs = bs_login()
     try:
         idx = update_index_daily(bs, history_dir, target_end)
@@ -623,10 +648,14 @@ def main() -> int:
     if args.scope in ("daily", "all") and not args.cache:
         p.error(f"缺少 {CACHE_ENV}（须指向服务实读的 ths_daily_quan.parquet）")
     state_path = Path(args.state)
-    target_end = args.target_end or prev_trading_day(
-        read_open_days(Path(args.history_dir) / "trade_calendar.parquet"),
-        date.today().isoformat(),
-    )
+    history_dir = Path(args.history_dir)
+    open_days = ensure_trade_calendar(
+        history_dir / "trade_calendar.parquet", data_dir=history_dir.parent)
+    args.open_days = open_days
+    target_end = args.target_end or resolve_target_end(open_days)
+    args.target_end = target_end
+    span = f"{open_days[0]}..{open_days[-1]}" if open_days else "空"
+    log(f"目标交易日 target_end={target_end}（日历覆盖 {span}）")
     if args.scope == "all" and _already_completed(state_path, target_end):
         log(f"同目标日 {target_end} 已完整发布，跳过（不连 baostock）")
         return 0
