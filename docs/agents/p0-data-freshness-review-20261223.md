@@ -160,6 +160,50 @@ WB_DAILY_SOURCE=ths（compose 默认）
 
 **5m 夜（已完成）**：`ll-minute5-p0.service`（600M cgroup）17:52 启动、20:33:48 正常结束（rc=0），目标 12-22、5266 只缺口、新增 **3,248,057** 根 5m bar、failed=0、耗时 9630s（~2h40m，单会话约 1.8s/票）。全目录扫描 5271 个文件：**5212 只**末根 `2026-12-22 15:00`；其余 59 只中 53 只 `delisted=True`，另 6 只为停牌/退市过程（如 301073 君亭酒店停 12-18、301611 珂玛科技停 12-10、688121/688496 *ST 已退市）；无 `.tmp` 残留，断点游标已清除。日后每日增量只补 1 天，远快于本次历史补齐。两夜 cron 为 `0 21-23 * * 1-5`（日线）与 `0 1,2 * * 2-6`（5m），共享 `/tmp/baostock.lock` 非阻塞互斥。
 
+### 7.2 12-25 停更故障复盘与修复（v4.4.1）
+
+**症状（2026-12-25 上午核查发现）**：12-24、12-25 两夜数据没有推进，`/api/health` 的 `data_end` 停在 `2026-12-22`。
+`ths_daily.log` 每晚整点都是「同目标日 2026-12-22 已完整发布，跳过（不连 baostock）」；`minute5.log` 每晚都是
+`target_end=2026-12-22 gaps=59 added=0 failed=0`（rc=0，所以 cron 看起来一切正常）。
+
+**根因**：`/srv/data/quan/history/trade_calendar.parquet` 只有 43 行、`max(date)=2026-12-22`。该文件原由 quan 夜跑维护，
+quan 夜跑摘除后没人续更。两夜脚本都用 `prev_trading_day(open_days, today)`（严格 `< today` 的最近交易日）算目标日 →
+永远得到 12-22 → 日线 `_already_completed(12-22)` 命中跳过，5m 同目标日也跳过。数据停更但退出码 0、无告警。
+
+**为什么 12-23 最小止血没拦住**：设计 §2.5 的日历维护槽 `50 20 * * 1-5` 不在当天安装的 cron 里（只装了日线与 5m 两槽），
+且两脚本启动时不检查「日历是否已过期」。
+
+**修复（v4.4.1，`b6778a5` → 合 main `6c5f089`，LF 还原 `a69e6e6` / `99db868`）**：
+
+- 新增 `deploy/ingest_calendar.py`（日线 / 5m 共享单实现，纯函数可单测）：
+  - `ensure_trade_calendar`：已覆盖「今天 + 7 天」不联网直接返回；否则依次 fuyao 交易日历（权威、含未来，key 取
+    `FUYAO_API_KEY` / `THS_API_KEY` / 数据卷 `fuyao_api_key`）→ baostock `query_trade_dates`；两源都失败才用
+    「工作日近似」临时兜底且不落盘（避免永久卡死，同时不污染校准日历）。
+  - `resolve_target_end`：交易日在 15:05 之后即算已收盘返回当日（21:00 夜跑取当天）；盘中/盘前/周末取上一交易日。
+- `ths_ingest_daily.py` / `ll_quan_minute5.py`：启动即 `ensure_trade_calendar`，目标日统一走 `resolve_target_end`；
+  日线「有缺口但零新增」改写 `publish_state=empty` 并 `return 1`（不写 `completed_target`，下一整点重试，防「源未发布被当已完成永久跳过」）；
+  5m 同目标日跳过条件收紧为 `STATE.exists() and not CURSOR.exists()`（断点续跑不被误跳）。
+- 补 `backend/tests/test_ingest_calendar.py`（6 纯函数单测 + 1 结构守卫；含 12-25 故障复现：日历停在 12-22 → 自动刷到
+  `2027-01-04`，`resolve_target_end(12-25 21:00)=12-25`、`10:09 → 12-24`）。
+- 版本 4.4.0 → 4.4.1 三处同改；全量 pytest 通过（1 skipped），前端 build OK。
+
+**线上验收（2026-12-25 10:26–10:45）**：
+
+- 容器重建 **v4.4.1** healthy、HTTPS 200；`/api/health` `trading_calendar.last_day=2027-03-25`。
+- 日历刷新：`+22` 开市日，覆盖 `2026-10-23..2027-01-22`（65 个开市日）。
+- 日线夜手动 `--target-end 2026-12-24`（一次补回 12-23、12-24）：缺口 5223 票、新增 **10,446 行**（2 交易日 × 5223）、
+  `failed_codes=0`、584.3s、`non_bj_at_target=5223 / share=1.0`；dump `10,489,392` 行 / 5582 codes / 末日 **12-24**；
+  精简缓存同步重建；`index_daily` +4 行（399006、000688 从 12-22 推到 12-24）；`stock_basic` 刷新（5559 行 / 5240 在市 /
+  319 退市 / 196 ST）；因子表 unchanged（57,989 行 / 末事件 12-23，无外部事件流 dump，口径不变）。
+- `/api/health data_end=2026-12-24`；容器内 `_rotation_data_fresh("2026-12-24")=True`。
+- 5m 夜手动 `--target-end 2026-12-24` 于 10:41:47 启动：`codes=5271 gaps=5271`（所有票补 2 天），预计 ~2h40m（~1.8s/票），
+  完成后按 §7.1 同口径复核末根与 `.tmp`/游标。
+
+**教训**：
+1. 「最小止血包」漏了设计 §2.5 的日历槽；cron 安装清单要对照设计逐条勾，不能只装主链两条。
+2. 依赖上游维护的共享 parquet（交易日历）必须有新鲜度自检 + 失效联网刷新，否则上游一摘就静默停更。
+3. 「跳过」分支必须打印目标日与日历覆盖；停更表现成 rc=0 的「一切正常」是最危险形态。
+
 ## 8. 参考
 
 - `docs/agents/data-freshness-rotation-design.md` §0 / §2 / §2.7 / §2.8 / §7
