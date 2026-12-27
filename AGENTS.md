@@ -43,6 +43,7 @@
 | 新增 / 改动 `StrategyConfig` 配置字段，或把参数在回测 / 模拟盘做成可视化可调 | `docs/agents/config-field-sync.md` |
 | 新增列表接口 / 分页，或对齐架构原则全文 | `docs/agents/conventions.md` |
 | 新增/改表、加列、加索引、改约束，或排查「线上库缺列 / 列表突然变慢」 | `docs/agents/sql-changes.md` |
+| 改参数优化 / 过拟合防护（参数空间、walk-forward、DSR/PBO） | `docs/agents/optimization-design.md` |
 | 通用工程设计原则（SOLID/KISS/DRY 等，非项目特定，可选读） | `docs/agents/design-principles.md` |
 
 ## README 更新口径
