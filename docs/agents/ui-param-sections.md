@@ -133,13 +133,18 @@
   `slippage_model`、`impact_coefficient`
 - **模拟盘差异**：本组在模拟盘 = 原「交易费用配置」面板 + 从做 T 面板拆出的滑点模型/冲击系数。
 
-#### 1.2.12 `screener` — 选股漏斗（**非 `StrategyConfig`**）
+#### 1.2.12 `screener` — 选股漏斗
 
 - **字段来源**：`ScreenerConfig`（`boards` / `chg20_max` / `week52_drawdown` / `l1_above_ma20` /
   `l1_stabilize_days` / `l1_min_rebound` / `day_change_max` / `min_amount` / `min_avg_amount_20d` /
   `min_listing_sessions` / `exclude_st` / `exclude_delisting` / `exclude_unprofitable_u` /
   `enable_fundamental_veto` / `max_deep_checks` / `blacklist`），由 `ScreenerConfigPanel` 渲染。
-- **归属**：`SECTION_META.fields` 对本组留空数组，`errorCount` 恒为 0（不走 `configIssues`）。
+- **附带的 `StrategyConfig` 字段（实时重筛口径，v4.3.0 起）**：`realtime_rescreen`（`InlineSwitch`）、
+  `block_same_day_stop_reentry`（`InlineSwitch`）、`l3_intraday_mode`（`SelectField`）——
+  由 `BacktestPage` 在 `ScreenerConfigPanel` 之后额外渲染，并登记在 `SECTION_META.screener.fields`
+  （`errorCount` 照常按 `fields` 统计）；模拟盘无 `screener` 分组，这三个字段在模拟盘挂在「池内轮动」卡片上。
+- **归属**：`SECTION_META.fields` 只登记上面三个 `StrategyConfig` 字段；`ScreenerConfig` 字段不进
+  `fields`（不走 `configIssues`）。
 - **渲染条件**：仅回测「自动选股（漏斗轮动）」模式渲染；手工选股模式不渲染。
 
 #### 1.2.13 `accounts` — 多账户并行（**非 `StrategyConfig`**）

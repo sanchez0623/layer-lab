@@ -251,6 +251,20 @@ export default function PaperPage() {
   const lastScreenFirst = lastScreen?.first ?? null;
   const lastAttempt = rotation?.last_attempt_date || lastScreen?.as_of || '';
   const lastRunId = lastScreen?.run_id || rotation?.last_run_id || rotation?.run_id || '';
+  // 实时重筛可观测性（设计 §2.4 / §2.7）：last_screen 顶层与 data_info 摘要都可能带口径字段，
+  // 旧后端两处都没有 → 一律按「日线口径」处理，不误报实时。
+  const screenInfo = lastScreen?.data_info ?? null;
+  const screenRealtime = Boolean(lastScreen?.realtime ?? screenInfo?.realtime);
+  const screenSnapshot = lastScreen?.snapshot_time ?? screenInfo?.snapshot_time ?? '';
+  const screenBasis = screenInfo?.as_of_basis ?? (screenRealtime ? 'daily_close+realtime' : 'daily_close');
+  const screenL3Mode = lastScreen?.l3_mode ?? screenInfo?.l3_mode ?? '';
+  const screenDropped = lastScreen?.l1_realtime_dropped ?? screenInfo?.l1_realtime_dropped;
+  const screenL3Text = screenL3Mode === 'avg_only' ? '仅均额' : screenL3Mode ? '尾盘折算' : '';
+  const screenBasisNote = lastScreen
+    ? screenRealtime
+      ? `实时选股（${screenBasis === 'daily_close+realtime' ? '日线收盘 + 实时快照' : screenBasis}${screenSnapshot ? ` · 快照 ${screenSnapshot}` : ''}${screenL3Text ? ` · L3 ${screenL3Text}` : ''}${typeof screenDropped === 'number' ? ` · 实时重判剔除 ${integer(screenDropped)} 只` : ''}）`
+      : '日线口径选股（本次未叠加实时快照，实时重筛可能已关闭或快照过期）'
+    : '';
   const rotationCandidates: RotationPoolItem[] = rotation?.pool?.length
     ? rotation.pool
     : lastScreenFirst
@@ -1763,6 +1777,29 @@ export default function PaperPage() {
     }
   };
 
+  // 实时重筛（换轮次口径修复）：模拟盘没有「选股漏斗」分组，三个 StrategyConfig 字段统一挂在轮动卡片上。
+  // 默认值与后端 domain.py 一致：realtime_rescreen=true / block_same_day_stop_reentry=true / l3_intraday_mode=prorate_after_tail。
+  const [savingRescreen, setSavingRescreen] = useState(false);
+  const realtimeRescreen = account?.config?.realtime_rescreen !== false;
+  const blockStopReentry = account?.config?.block_same_day_stop_reentry !== false;
+  const l3IntradayMode = account?.config?.l3_intraday_mode === 'avg_only' ? 'avg_only' : 'prorate_after_tail';
+  const saveRescreen = async (
+    patch: Partial<Pick<StrategyConfig, 'realtime_rescreen' | 'block_same_day_stop_reentry' | 'l3_intraday_mode'>>,
+    okText: string,
+  ) => {
+    if (!account) return;
+    setSavingRescreen(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, patch);
+      setAccount(next);
+      toast.success(okText);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '重筛口径更新失败。');
+    } finally {
+      setSavingRescreen(false);
+    }
+  };
+
   // 飞书群机器人通知：全局配置（不挂在账户上），每笔买卖成交各推一条卡片。
   // 输入框只填「要改的字段」，留空表示沿用当前值；页面上展示的地址/密钥一律用后端脱敏值。
   const [feishu, setFeishu] = useState<FeishuConfig | null>(null);
@@ -2740,7 +2777,39 @@ export default function PaperPage() {
             </div>
           </Panel>
 
-          <Panel className="mb-3" title="池内轮动 · 每次清仓后重新选股" description="清仓后自动重新运行五层选股；L0 大盘门关闭则空仓等待，不降格选票" action={<div className="flex items-center gap-2"><span className="text-[10px] text-muted-foreground">{rotation?.enabled ? '清仓后重新选股' : '开启后按新语义轮动'}</span><Switch checked={Boolean(rotation?.enabled)} onCheckedChange={() => void toggleRotation()} disabled={togglingRotation} /></div>}>
+          <Panel className="mb-3" title="池内轮动 · 每次清仓后重新选股" description="清仓后自动重新运行五层选股；L0 大盘门关闭则空仓等待，不降格选票" action={<div className="flex items-center gap-2">{screenRealtime && <Badge tone="green">实时</Badge>}<span className="text-[10px] text-muted-foreground">{rotation?.enabled ? '清仓后重新选股' : '开启后按新语义轮动'}</span><Switch checked={Boolean(rotation?.enabled)} onCheckedChange={() => void toggleRotation()} disabled={togglingRotation} /></div>}>
+            {/* 实时重筛口径（StrategyConfig 字段）：模拟盘没有「选股漏斗」分组，统一挂在轮动卡片上，改动立即生效（下一根 K 线起）。 */}
+            <ParamGrid cols={PAPER_GRID_COLS} className="mb-3">
+              <ParamField
+                label="实时重筛"
+                hint="清仓后重筛时叠加实时快照（默认开启）；关闭 = 回退纯日线口径"
+                action={<InlineSwitch checked={realtimeRescreen} onCheckedChange={(checked) => void saveRescreen({ realtime_rescreen: checked }, checked ? '实时重筛已开启：清仓后按实时快照重新选股并重判 L1。' : '实时重筛已关闭：重筛回到纯日线口径。')} label="实时" title="实时重筛：清仓后重新选股时叠加实时快照并重判 L1（默认开）；关闭 = 回退纯日线口径" disabled={savingRescreen} />}
+              >
+                <span className="block text-[12px] leading-8 text-muted-foreground">{realtimeRescreen ? '叠加实时快照' : '纯日线口径'}</span>
+              </ParamField>
+              <ParamField
+                label="止损当日不重入"
+                hint="同一标的当日止损/时间止损平仓后，不在同一交易日重选回来（次一交易日允许）"
+                action={<InlineSwitch checked={blockStopReentry} onCheckedChange={(checked) => void saveRescreen({ block_same_day_stop_reentry: checked }, checked ? '止损当日不重入已开启。' : '止损当日不重入已关闭：止损当日允许重选回同一标的。')} label="拦截" title="止损当日不重入（默认开）：同一标的当日止损/时间止损平仓后，不在同一交易日重选回来；次一交易日允许重入" disabled={savingRescreen} />}
+              >
+                <span className="block text-[12px] leading-8 text-muted-foreground">{blockStopReentry ? '当日拦截重入' : '允许当日重入'}</span>
+              </ParamField>
+              <ParamField
+                label="盘中 L3 成交额口径"
+                hint="avg_only=只判 20 日均额；prorate_after_tail=14:30 后折算当日额（默认）"
+              >
+                <SelectField
+                  value={l3IntradayMode}
+                  onValueChange={(value) => void saveRescreen({ l3_intraday_mode: value as StrategyConfig['l3_intraday_mode'] }, '盘中 L3 成交额口径已更新。')}
+                  options={[
+                    { value: 'prorate_after_tail', label: '14:30 后折算当日额（默认）' },
+                    { value: 'avg_only', label: '仅判 20 日均额' },
+                  ]}
+                  ariaLabel="盘中 L3 成交额口径"
+                  disabled={savingRescreen}
+                />
+              </ParamField>
+            </ParamGrid>
             {togglingRotation ? <Loading label="正在同步轮动状态" /> : !rotation || rotationCandidates.length === 0 ? (
               <EmptyState compact icon={<Repeat2 className="size-6" />} title="尚未开启轮动" description="在选股页对第一名点「带入模拟盘（开启轮动：每次清仓后重新选股）」，账户会在每次清仓后重新筛选并取当时第一名；已有账户可在此开启或关闭轮动。" />
             ) : (
@@ -2748,9 +2817,10 @@ export default function PaperPage() {
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">当前标的</span><strong className="block font-mono text-[13px]">{rotation.current_symbol ? displaySymbol(rotation.current_symbol) : '空仓'}</strong><small className="block text-[10px] text-muted-foreground">{rotation.current_symbol || '等待清仓后重新选股'}</small></div>
                   <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">状态</span><strong className={cn('block text-[13px]', rotation.waiting && 'text-success')}>{rotation.waiting ? '空仓等待' : '正常推进'}</strong></div>
-                  <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">最近重筛</span><strong className="block text-[13px]">{lastAttempt ? shortDate(lastAttempt) : '—'}</strong><small className="block text-[10px] text-muted-foreground">{lastScreen?.as_of ? `as_of ${shortDate(lastScreen.as_of)}` : '尚未触发过'}</small></div>
+                  <div className="rounded-lg border bg-card px-3 py-2"><span className="flex items-center gap-1.5 text-[10px] text-muted-foreground">最近重筛{screenRealtime && <Badge tone="green">实时</Badge>}</span><strong className="block text-[13px]">{lastAttempt ? shortDate(lastAttempt) : '—'}</strong><small className="block text-[10px] text-muted-foreground">{lastScreen?.as_of ? `as_of ${shortDate(lastScreen.as_of)}` : '尚未触发过'}{screenSnapshot ? ` · 快照 ${screenSnapshot}` : ''}</small></div>
                   <div className="rounded-lg border bg-card px-3 py-2"><span className="block text-[10px] text-muted-foreground">L0 大盘门</span>{lastScreen?.gate_open === undefined ? <strong className="block text-[13px]">—</strong> : <Badge tone={lastScreen.gate_open ? 'green' : 'amber'}>{lastScreen.gate_open ? '开门' : '关门'}</Badge>}</div>
                 </div>
+                {screenBasisNote && <div className="mt-2 flex items-start gap-1.5 rounded-lg border bg-muted/40 px-2.5 py-2 text-[11px] text-muted-foreground"><Radio className="mt-0.5 size-3.5 shrink-0" /><span>{screenBasisNote}</span></div>}
                 {rotation.note && <div className={cn('mt-2 flex items-start gap-1.5 rounded-lg border px-2.5 py-2 text-[11px]', rotation.waiting ? 'border-warning/25 bg-warning/5 text-warning' : 'bg-muted/40 text-muted-foreground')}><Repeat2 className="mt-0.5 size-3.5 shrink-0" /><span>{rotation.note}{rotation.waiting ? ' · 次日会自动重试' : ''}</span></div>}
                 <div className="mt-3 rounded-lg border bg-muted/20 p-2.5">
                   <div className="mb-2 flex items-center justify-between gap-2"><strong className="text-[12px]">最近一次选股结果</strong><span className="font-mono text-[10px] text-muted-foreground">{lastRunId ? `run ${lastRunId}` : '暂无运行'}{typeof lastScreen?.eligible_count === 'number' ? ` · 符合条件 ${integer(lastScreen.eligible_count)} 只` : ''}</span></div>
