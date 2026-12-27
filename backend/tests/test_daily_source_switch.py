@@ -4,7 +4,8 @@
 接口契约来自 docs/agents/daily-source-switch-design.md 与
 docs/agents/factor-source-switch-design.md：
 
-- 默认（未设 WB_DAILY_SOURCE）：daily.parquet / _daily_schema == "quan"，行为逐字节不变；
+- 默认（未设 WB_DAILY_SOURCE）：ths dump / _daily_schema == "ths"（2026-12-27 起默认 ths；dump 缺失回落 quan）；
+- WB_DAILY_SOURCE=quan：daily.parquet / _daily_schema == "quan"，行为逐字节不变；
 - WB_DAILY_SOURCE=ths：daily_path 指向 dump、_daily_schema == "ths"、_daily_lazy() 做 schema 映射；
 - dump 不存在：静默回落 quan，不抛异常；
 - 因子：has_adj_factor / adjustment_for / factor_anomaly_codes 走事件流口径；
@@ -159,7 +160,9 @@ def _store(data: dict) -> QuanStore:
 # ---------------------------------------------------------------------------
 
 
-def test_default_source_keeps_quan_paths_and_prices(mini_data):
+def test_quan_source_keeps_quan_paths_and_prices(mini_data, monkeypatch):
+    """显式 WB_DAILY_SOURCE=quan：走 daily.parquet，行为逐字节不变。"""
+    monkeypatch.setenv("WB_DAILY_SOURCE", "quan")
     store = _store(mini_data)
     assert store.daily_path == Path(mini_data["root"]) / "daily.parquet"
     assert store._daily_schema == "quan"
@@ -169,6 +172,15 @@ def test_default_source_keeps_quan_paths_and_prices(mini_data):
     bars = store.load_bars(["sh.600519"], max_rows=None)["sh.600519"]
     assert [bar.close for bar in bars] == QUAN_CLOSE
     assert [bar.amount for bar in bars] == [QUAN_AMOUNT] * len(DATES)
+
+
+def test_default_source_uses_ths_paths(mini_data):
+    """未设 WB_DAILY_SOURCE 时默认走 ths dump（2026-12-27 起）。"""
+    store = _store(mini_data)
+    assert store.daily_path == mini_data["ths_path"]
+    assert store._daily_schema == "ths"
+    assert store.daily_source == "ths"
+    assert store.provider == "quan_parquet"
 
 
 # ---------------------------------------------------------------------------
@@ -312,8 +324,8 @@ def test_ths_300750_factor_series_is_monotonic(mini_data, monkeypatch):
     assert store.factor_anomaly_codes() == set()
     assert store.has_adj_factor("300750") is True
 
-    # 对照组：默认 quan 模式下，mini adj_factor 的腰斩确实被识别为异常。
-    monkeypatch.delenv("WB_DAILY_SOURCE", raising=False)
+    # 对照组：显式 quan 模式下，mini adj_factor 的腰斩确实被识别为异常。
+    monkeypatch.setenv("WB_DAILY_SOURCE", "quan")
     quan_store = _store(mini_data)
     assert quan_store.factor_anomaly_codes() == {"300750"}
 
@@ -346,7 +358,7 @@ def test_ths_daily_panel_uses_event_factors_not_quan_adj(mini_data, monkeypatch)
     assert [bar.close for bar in bars] == pytest.approx(THS_CLOSE["300750.SZ"])
 
     # 对照：quan 模式仍读 adj_factor.parquet 的腰斩因子。
-    monkeypatch.delenv("WB_DAILY_SOURCE", raising=False)
+    monkeypatch.setenv("WB_DAILY_SOURCE", "quan")
     quan_panel = _store(mini_data).load_daily_panel(["sz.300750"], end=DATES[-1])
     assert "300750" in set(quan_panel._adj["code"].to_list())
     quan_factors = [
@@ -407,9 +419,9 @@ def test_ths_factor_cache_full_market_then_filter(mini_data, monkeypatch):
 
 
 def test_describe_exposes_daily_source(mini_data):
-    """数据源摘要带上日线来源，供 /api/health 与页面展示。"""
+    """数据源摘要带上日线来源，供 /api/health 与页面展示（默认 ths）。"""
     store = _store(mini_data)
-    assert store.describe()["daily_source"] == "quan"
+    assert store.describe()["daily_source"] == "ths"
 
 
 def test_daily_source_of_resolves_explicit_then_provider_then_fallback(tmp_path):
@@ -429,6 +441,7 @@ def test_daily_source_of_resolves_explicit_then_provider_then_fallback(tmp_path)
 
 
 def test_daily_source_of_follows_quan_store_switch(mini_data, monkeypatch):
+    monkeypatch.setenv("WB_DAILY_SOURCE", "quan")
     assert daily_source_of(_store(mini_data)) == "quan"
     _enable_ths(monkeypatch, mini_data)
     assert daily_source_of(_store(mini_data)) == "ths"
