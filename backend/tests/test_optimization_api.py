@@ -122,7 +122,7 @@ def test_optimization_end_to_end(api):
     assert summary["best"]["score"] == pytest.approx(2.2)
     assert summary["verdict"] in {"robust", "fragile", "overfit"}
     assert "thresholds" in summary and "stability" in summary
-    assert summary["pbo"]["n_strategies"] == 6
+    assert summary["pbo_detail"]["n_strategies"] == 6
 
     # 列表分页信封
     listing = client.get("/api/optimizations", params={"page": 1, "page_size": 10}).json()

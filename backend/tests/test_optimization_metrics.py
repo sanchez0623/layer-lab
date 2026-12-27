@@ -323,7 +323,7 @@ def test_summarize_overfit_by_dsr_and_pbo():
         _trial(1, {"price_take_profit": 0.15}, 0.9, daily=daily_b),
     ]
     summary_pbo = summarize("grid", "sharpe_ratio", trials_pbo, {})
-    assert summary_pbo["pbo"]["pbo"] == pytest.approx(1.0)
+    assert summary_pbo["pbo"] == pytest.approx(1.0)
     assert summary_pbo["verdict"] == "overfit"
     assert any("pbo" in reason for reason in summary_pbo["verdict_reasons"])
 

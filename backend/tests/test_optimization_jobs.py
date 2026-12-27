@@ -127,7 +127,7 @@ def test_grid_job_runs_all_trials(tmp_path):
     assert summary["best"]["params"] == {"price_take_profit": 0.2, "max_holding_days": 20}
     assert summary["best"]["score"] == pytest.approx(2.2)
     assert summary["verdict"] in {"robust", "fragile", "overfit"}
-    assert summary["dsr"] >= 0.0 and summary["pbo"]["n_strategies"] == 6
+    assert summary["dsr"] >= 0.0 and summary["pbo_detail"]["n_strategies"] == 6
     assert summary["stability"]["marginal"]["price_take_profit"]["0.2"] > 0
     assert summary["folds"] == []
     wait_for_idle(manager)

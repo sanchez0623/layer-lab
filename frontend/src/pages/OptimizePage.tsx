@@ -1472,9 +1472,9 @@ export default function OptimizePage() {
                       tone={typeof summary.is_oos?.oos_sharpe === 'number' && summary.is_oos.oos_sharpe > 0 ? 'positive' : ''}
                     />
                     <Metric
-                      label="衰减 decay"
+                      label="OOS/IS 保留率"
                       value={fmtPct(summary.is_oos?.decay, 2)}
-                      sub={summary.is_oos?.decay === undefined || summary.is_oos?.decay === null ? '—' : `(IS−OOS)/|IS| = ${fmtNum(summary.is_oos.decay, 4)}`}
+                      sub={summary.is_oos?.decay === undefined || summary.is_oos?.decay === null ? '—' : `OOS/IS（1.0 = 无衰减）= ${fmtNum(summary.is_oos.decay, 4)}`}
                     />
                     <Metric label="DSR 赤字夏普" value={fmtNum(summary.dsr, 4)} sub="多重检验校正后显著" />
                     <Metric
@@ -1484,7 +1484,11 @@ export default function OptimizePage() {
                       tone={typeof summary.pbo === 'number' && summary.pbo > 0.5 ? 'negative' : ''}
                     />
                     <Metric label="邻域均值比" value={fmtNum(summary.stability?.neighbor_mean_ratio, 3)} sub="最佳点邻域均值 / 最佳得分" />
-                    <Metric label="平台性 / 边际" value={`${fmtAny(summary.stability?.plateau)} / ${fmtAny(summary.stability?.marginal)}`} sub="plateau / marginal" />
+                    <Metric
+                      label="平台性 / 边际"
+                      value={`${fmtAny(summary.stability?.plateau)} / ${summary.stability?.marginal ? `${Object.keys(summary.stability.marginal).length} 参数` : '—'}`}
+                      sub="plateau / marginal"
+                    />
                   </MetricGrid>
 
                   <div className="flex flex-col gap-2">
@@ -1526,14 +1530,14 @@ export default function OptimizePage() {
                               <TableHead>测试区间</TableHead>
                               <TableHead>IS 得分</TableHead>
                               <TableHead>OOS 得分</TableHead>
-                              <TableHead>衰减</TableHead>
+                              <TableHead>OOS/IS</TableHead>
                               <TableHead>最佳参数</TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
                             {summary.folds.map((fold) => {
-                              const decay = typeof fold.is_score === 'number' && typeof fold.oos_score === 'number'
-                                ? fold.is_score - fold.oos_score
+                              const decay = typeof fold.is_score === 'number' && typeof fold.oos_score === 'number' && fold.is_score !== 0
+                                ? fold.oos_score / fold.is_score
                                 : null;
                               return (
                                 <TableRow key={fold.fold}>

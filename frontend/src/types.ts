@@ -1944,7 +1944,7 @@ export interface OptimizationIsOos {
 export interface OptimizationStability {
   neighbor_mean_ratio?: number | null;
   plateau?: number | null;
-  marginal?: number | null;
+  marginal?: Record<string, Record<string, number>> | null;
   [key: string]: unknown;
 }
 
