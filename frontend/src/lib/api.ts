@@ -29,6 +29,10 @@ import type {
   MarketQuote,
   MarketSourceStatus,
   Order,
+  OptimizationCreateRequest,
+  OptimizationJob,
+  OptimizationParamSchema,
+  OptimizationTrial,
   Paginated,
   PaperBetaResponse,
   PaperMetricsResponse,
@@ -514,6 +518,86 @@ export async function downloadBacktestCsv(id: string, kind: 'trades' | 'orders' 
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = `layerlab-${id}-${kind}.csv`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+/* ==========================================================================
+ * 参数优化与过拟合防护（/api/optimizations）
+ * ========================================================================== */
+
+/** 可优化参数元数据（字段分组 / 类型 / 默认值 / 上下限 / 选项）。 */
+export function optimizationParamSchema(): Promise<OptimizationParamSchema> {
+  return request<OptimizationParamSchema>('/optimizations/param-schema');
+}
+
+/** 创建优化任务（立即返回 job 视图，后台异步执行）。 */
+export function createOptimization(payload: OptimizationCreateRequest): Promise<OptimizationJob> {
+  return request<OptimizationJob>('/optimizations', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+/** 优化任务列表（后台分页）。 */
+export function optimizations(params: { page?: number; pageSize?: number } = {}): Promise<Paginated<OptimizationJob>> {
+  return request<Paginated<OptimizationJob>>(
+    `/optimizations${query({
+      page: params.page === undefined ? undefined : String(params.page),
+      page_size: params.pageSize === undefined ? undefined : String(clampPageSize(params.pageSize)),
+    })}`,
+  );
+}
+
+/** 优化任务详情（summary 为对象）。 */
+export function optimization(id: string): Promise<OptimizationJob> {
+  return request<OptimizationJob>(`/optimizations/${encodeURIComponent(id)}`);
+}
+
+/** 试验记录分页（可按 fold_index 过滤）。 */
+export function optimizationTrials(
+  id: string,
+  params: { page?: number; pageSize?: number; foldIndex?: number } = {},
+): Promise<Paginated<OptimizationTrial>> {
+  return request<Paginated<OptimizationTrial>>(
+    `/optimizations/${encodeURIComponent(id)}/trials${query({
+      page: params.page === undefined ? undefined : String(params.page),
+      page_size: params.pageSize === undefined ? undefined : String(clampPageSize(params.pageSize)),
+      fold_index: params.foldIndex === undefined ? undefined : String(params.foldIndex),
+    })}`,
+  );
+}
+
+/** 取消运行中的优化任务。 */
+export function cancelOptimization(id: string): Promise<OptimizationJob> {
+  return request<OptimizationJob>(`/optimizations/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+}
+
+/** 删除优化任务（及其试验记录）。 */
+export function deleteOptimization(id: string): Promise<{ deleted: boolean; id: string }> {
+  return request<{ deleted: boolean; id: string }>(`/optimizations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** 导出优化任务结果文件（csv / json），触发浏览器下载。 */
+export async function exportOptimization(id: string, format: 'csv' | 'json' = 'csv'): Promise<void> {
+  let response: Response;
+  try {
+    const token = currentToken;
+    response = await fetch(`${API_BASE}/optimizations/${encodeURIComponent(id)}/export?format=${format}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch {
+    throw new ApiError(`导出失败：无法连接 ${API_BASE}，请检查后端服务。`, 0, true);
+  }
+  if (response.status === 401) {
+    clearAuthToken();
+    emitUnauthorized();
+  }
+  if (!response.ok) throw new ApiError(await parseError(response), response.status);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `layerlab-optimization-${id}.${format}`;
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
