@@ -234,6 +234,28 @@ class SQLiteStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_perf_logs_backtest ON backtest_perf_logs(backtest_id, total_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_perf_logs_total    ON backtest_perf_logs(total_ms DESC);
+                -- 参数优化：一次优化任务一行。base_params 存请求基线（方法/评分/基线配置/
+                -- 参数空间/方法配置 + 服务端注入的 _total_trials 供进度换算），
+                -- summary 存 summarize() 产出的结论 JSON（完成后写入）。
+                CREATE TABLE IF NOT EXISTS optimization_jobs (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
+                    method TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    base_params TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0,
+                    summary TEXT, error TEXT
+                );
+                -- 参数优化：每个 trial 一行（只落 metrics 摘要 + 收益统计 + 日收益，
+                -- 不落完整 equity_curve）。is_oos 标记该行是 OOS 验证跑（holdout /
+                -- walk_forward 的 test 段），与同 fold 的 IS 行区分。
+                CREATE TABLE IF NOT EXISTS optimization_trials (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+                    fold_index INTEGER NOT NULL, trial_index INTEGER NOT NULL,
+                    params TEXT NOT NULL, metrics TEXT NOT NULL,
+                    returns_stats TEXT NOT NULL, daily_returns TEXT NOT NULL,
+                    score REAL, is_oos INTEGER NOT NULL DEFAULT 0, error TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_opt_trials_job
+                    ON optimization_trials(job_id, fold_index, trial_index);
                 -- 回测配置预设：用户命名的「策略参数 + 费率 + 选股阈值」快照。
                 -- config_json 不含 6 个费率键（费率单独存 fees_json，界面口径「万分之」）；
                 -- initial_cash / 日期 / 账户 / 实验名属于「一次实验」，不进预设。
@@ -1148,6 +1170,135 @@ class SQLiteStorage:
         with self._lock, self._connect() as connection:
             connection.execute("DELETE FROM backtest_jobs WHERE id=?", (job_id,))
             connection.execute("DELETE FROM backtest_perf_logs WHERE backtest_id=?", (job_id,))
+
+    # -- 参数优化：任务与 trial ---------------------------------------------
+
+    def save_optimization_job(self, job: dict[str, Any]) -> None:
+        """写入一条优化任务（INSERT OR REPLACE，同 id 幂等覆盖）。"""
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO optimization_jobs(id,name,status,method,created_at,"
+                "updated_at,base_params,progress,summary,error) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    job["id"], job["name"], job["status"], job["method"],
+                    job["created_at"], job["updated_at"],
+                    json.dumps(job.get("base_params") or {}, ensure_ascii=False),
+                    float(job.get("progress") or 0.0),
+                    json.dumps(job["summary"], ensure_ascii=False) if job.get("summary") else None,
+                    job.get("error"),
+                ),
+            )
+
+    def update_optimization_job(
+        self, job_id: str, *, status: str | None = None, progress: float | None = None,
+        summary: dict[str, Any] | None = None, error: str | None = None,
+    ) -> None:
+        """更新优化任务（None = 未传跳过；error 例外：始终写入，支持显式清空）。"""
+        fields = ["updated_at"]
+        values: list[Any] = [utc_now()]
+        for column, value in (("status", status), ("progress", progress)):
+            if value is not None:
+                fields.append(column)
+                values.append(value)
+        if summary is not None:
+            fields.append("summary")
+            values.append(json.dumps(summary, ensure_ascii=False))
+        fields.append("error")
+        values.append(error)
+        placeholders = ", ".join(f"{name}=?" for name in fields)
+        values.append(job_id)
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                f"UPDATE optimization_jobs SET {placeholders} WHERE id=?", values,
+            )
+
+    def get_optimization_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM optimization_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        return self._optimization_job_from_row(row) if row else None
+
+    def list_optimization_jobs(self) -> list[dict[str, Any]]:
+        """全部优化任务（新建在前）；分页由端点统一走 paginate。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM optimization_jobs ORDER BY created_at DESC, id DESC"
+            ).fetchall()
+        return [self._optimization_job_from_row(row) for row in rows]
+
+    def list_optimization_jobs_by_status(self, status: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM optimization_jobs WHERE status=? ORDER BY created_at DESC, id DESC",
+                (status,),
+            ).fetchall()
+        return [self._optimization_job_from_row(row) for row in rows]
+
+    @staticmethod
+    def _optimization_job_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        raw_summary = row["summary"]
+        return {
+            "id": row["id"], "name": row["name"], "status": row["status"],
+            "method": row["method"], "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "base_params": json.loads(row["base_params"]) if row["base_params"] else {},
+            "progress": row["progress"],
+            "summary": json.loads(raw_summary) if raw_summary else None,
+            "error": row["error"],
+        }
+
+    def save_optimization_trial(self, trial: dict[str, Any]) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO optimization_trials(id,job_id,fold_index,trial_index,"
+                "params,metrics,returns_stats,daily_returns,score,is_oos,error,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    trial["id"], trial["job_id"], int(trial["fold_index"]),
+                    int(trial["trial_index"]),
+                    json.dumps(trial.get("params") or {}, ensure_ascii=False),
+                    json.dumps(trial.get("metrics") or {}, ensure_ascii=False),
+                    json.dumps(trial.get("returns_stats") or {}, ensure_ascii=False),
+                    json.dumps(trial.get("daily_returns") or [], ensure_ascii=False),
+                    trial.get("score"), 1 if trial.get("is_oos") else 0,
+                    trial.get("error"), trial["created_at"],
+                ),
+            )
+
+    def list_optimization_trials(
+        self, job_id: str, fold_index: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """按 (fold_index, trial_index) 升序取某任务的 trial（可选只取某折）。"""
+        sql = "SELECT * FROM optimization_trials WHERE job_id=?"
+        params: list[Any] = [job_id]
+        if fold_index is not None:
+            sql += " AND fold_index=?"
+            params.append(int(fold_index))
+        sql += " ORDER BY fold_index ASC, trial_index ASC"
+        with self._connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return [self._optimization_trial_from_row(row) for row in rows]
+
+    @staticmethod
+    def _optimization_trial_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"], "job_id": row["job_id"],
+            "fold_index": row["fold_index"], "trial_index": row["trial_index"],
+            "params": json.loads(row["params"]) if row["params"] else {},
+            "metrics": json.loads(row["metrics"]) if row["metrics"] else {},
+            "returns_stats": json.loads(row["returns_stats"]) if row["returns_stats"] else {},
+            "daily_returns": json.loads(row["daily_returns"]) if row["daily_returns"] else [],
+            "score": row["score"], "is_oos": bool(row["is_oos"]),
+            "error": row["error"], "created_at": row["created_at"],
+        }
+
+    def delete_optimization_job(self, job_id: str) -> bool:
+        """删除优化任务及其全部 trial（trial 随任务一起删，避免孤儿行）。"""
+        with self._lock, self._connect() as connection:
+            connection.execute("DELETE FROM optimization_trials WHERE job_id=?", (job_id,))
+            cursor = connection.execute("DELETE FROM optimization_jobs WHERE id=?", (job_id,))
+        return cursor.rowcount > 0
 
     def find_paper_by_order(self, order_id: str, account_id: str) -> dict[str, Any] | None:
         """按 (account_id, order_id) 精确定位账户。

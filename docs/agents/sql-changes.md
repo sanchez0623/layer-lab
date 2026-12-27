@@ -67,6 +67,8 @@
 | `sessions` | `token` | 登录会话 |
 | `backtest_perf_logs` | `id`（`UNIQUE(backtest_id,operation)`） | 回测耗时日志聚合 |
 | `backtest_config_presets` | `id`（`name` UNIQUE COLLATE NOCASE） | 策略参数+费率+选股阈值预设 |
+| `optimization_jobs` | `id` | 参数优化任务（`base_params` / `progress` / `summary` / `error`） |
+| `optimization_trials` | `id` | 参数优化 trial（metrics 摘要 / 收益统计 / 日收益 / `score` / `is_oos`） |
 
 `backtests` 的**物理列序**（重要，见第 6 节陷阱）：
 
@@ -89,6 +91,7 @@
 | `idx_perf_logs_backtest` | `backtest_perf_logs(backtest_id, total_ms DESC)` | 单报告耗时明细 |
 | `idx_perf_logs_total` | `backtest_perf_logs(total_ms DESC)` | 全局耗时排行 |
 | `idx_backtests_list_v2` | `backtests(created_at DESC, id, name, status, annualized_return, total_return, rolling_3y_return, daily_source)` | **列表覆盖索引**（v4.0.4，8 列；取代 v4.0.1 的 `idx_backtests_list`） |
+| `idx_opt_trials_job` | `optimization_trials(job_id, fold_index, trial_index)` | 优化任务按任务/按折分页取 trial |
 
 > 另有各表 PRIMARY KEY / UNIQUE 产生的 `sqlite_autoindex_*`，属 SQLite 内部索引，不在此登记。
 
@@ -119,6 +122,7 @@
 | 2026-12-14 | 3.19.4 | `backtests` | 加列 `rolling_3y_return REAL` | 列表显示「当前滚动 3 年收益」(TWR) | 同上 | 保留无害 |
 | 2026-12-17 | 4.0.1 | `backtests` | 新增覆盖索引 `idx_backtests_list`（7 列） | 列表查询不再读 payload：存储层 1518ms → 3.3ms | `CREATE INDEX IF NOT EXISTS`，**放在补列循环之后** | `DROP INDEX idx_backtests_list;`（零数据损失，仅列表变慢） |
 | 2026-12-18 | 4.0.4 | `backtests` | 加列 `daily_source TEXT` + 换覆盖索引 `idx_backtests_list_v2`（8 列） | 报告与列表显示真实日线源（ths/quan），修 provider 恒为 `quan_parquet` 的误导 | `ALTER TABLE ADD COLUMN` 幂等 + `CREATE INDEX IF NOT EXISTS`（先 `DROP` 旧索引）+ 旧行按页惰性回填（无记录写 `''` 哨兵） | `DROP INDEX idx_backtests_list_v2;` 并重建旧索引；新列保留无害 |
+| 2026-12-27 | 4.5.0 | app.db | 新增 `optimization_jobs`、`optimization_trials` + `idx_opt_trials_job` | 参数优化与过拟合防护：任务/进度/结论 + 每 trial 摘要（metrics 摘要 + 收益统计 + 日收益，不落完整 equity_curve） | `CREATE TABLE/INDEX IF NOT EXISTS`（`_initialize` 幂等重放） | `DROP TABLE optimization_trials; DROP TABLE optimization_jobs;`（丢优化记录，不影响回测报告/模拟盘）；旧代码不读这两张表，保留无害 |
 
 ## 5. 怎么查真实结构（排错第一手段）
 
