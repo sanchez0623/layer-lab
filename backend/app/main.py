@@ -60,6 +60,8 @@ from .quan_data import QuanRefresher, QuanStore, quan_data_dir
 from .report_source import resolve_daily_source
 from .rotation import (
     rescreen_and_advance, should_rescreen, _current_symbol, NOTE_STALE_DATA,
+    NOTE_BLOCKED_STOP_REENTRY, NOTE_STALE_QUOTE, blocked_by_stop_reentry,
+    classify_exit_kind,
     set_from_run as set_rotation_from_run, set_pool as set_rotation_pool,
 )
 from .rotation_trail import (
@@ -601,6 +603,15 @@ class AccountConfigRequest(BaseModel):
     risk_volume_caliber: str | None = None
     # 缩量阈值：折算后的当日量能低于「前 5 日全天均量 × 本比例」即视为缩量（0~1 小数）。
     risk_volume_ratio: float | None = Field(default=None, gt=0, le=1)
+    # 实时重筛（模拟盘换轮次口径修复）：True = 重筛叠加实时快照并按实时价重判 L1；
+    # False = 回退纯 T-1 日线重筛（一键回滚）。默认 True（见 StrategyConfig 同名字段）。
+    realtime_rescreen: bool | None = None
+    # 止损/时间止损当日不重入（同一标的当日止损后不在同一交易日重选回来）。
+    block_same_day_stop_reentry: bool | None = None
+    # 盘中 L3 当日额口径：avg_only=只判 20 日均额 / prorate_after_tail=14:30 后按进度折算。
+    l3_intraday_mode: str | None = Field(
+        default=None, pattern=r"^(avg_only|prorate_after_tail)$",
+    )
     # 滑点模型：fixed=固定 slippage_bps（默认，旧行为）/ impact=平方根冲击成本模型。
     # impact_coefficient 为冲击系数 k（>=0），impact 模式下 rate = k * sqrt(本笔量/bar.volume)。
     # 合并进 StrategyConfig 后由 __post_init__ 校验 model ∈ {fixed,impact} 且 k >= 0，非法值 400。
@@ -1024,46 +1035,121 @@ def _facet_counts(
     return {"purpose": purpose_counts, "side": side_counts, "reason": reason_counts}
 
 
+def _parse_snapshot_dt(value) -> "datetime | None":
+    """把快照时间戳（datetime / ISO 串）解析为 datetime；失败返回 None。"""
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+# 实时快照新鲜度硬门槛：快照必须是「今天」且距 now ≤ 10 分钟（设计 §2.5）。
+SNAPSHOT_MAX_AGE_SECONDS = 600.0
+
+
+def _snapshot_quote_fresh(
+    snapshot_time,
+    *,
+    now: "datetime | None" = None,
+    max_age_seconds: float = SNAPSHOT_MAX_AGE_SECONDS,
+) -> bool:
+    """实时快照是否新鲜：日期 == now 当天 且 |now - 快照时间| ≤ max_age_seconds。
+
+    纯函数（now 可注入便于单测）。非今天 / 超龄 / 无法解析 → False（不重筛、
+    保留 pending、note 说明，见 NOTE_STALE_QUOTE）。
+    """
+    ts = _parse_snapshot_dt(snapshot_time)
+    if ts is None:
+        return False
+    reference = now or datetime.now()
+    if ts.date() != reference.date():
+        return False
+    return abs((reference - ts).total_seconds()) <= float(max_age_seconds)
+
+
+def _rotation_data_lag(
+    bar_date: str,
+    *,
+    store: "QuanStore | None",
+    calendar: "FuyaoCalendar | None",
+) -> int | None:
+    """行情日线落后 ``bar_date`` 的交易日数（0 = 已到最新；None = 无法判定/无数据/异常）。
+
+    判定优先级：fuyao 交易日历（逐日 next_trading_day 前推，最权威）→ store 本地日历
+    （``trade_days(latest, bar_date)`` 内严格大于 latest 的天数）→ 无法判定返回 None
+    （调用方按自然日启发式兜底）。
+    """
+    try:
+        latest = store.latest_trade_date() if store is not None else None
+    except Exception:  # noqa: BLE001 - 数据源异常按「无数据」处理
+        return None
+    if latest is None:
+        return None
+    if latest >= bar_date:
+        return 0
+    if calendar is not None and getattr(calendar, "enabled", False):
+        try:
+            current = latest
+            lag = 0
+            for _ in range(12):  # 防御：异常日历（返回同日/回退）不无限循环
+                nxt = calendar.next_trading_day(current)
+                if not nxt or str(nxt) <= str(current):
+                    break
+                lag += 1
+                current = str(nxt)
+                if current >= bar_date:
+                    return lag
+        except Exception:  # noqa: BLE001 - 日历异常回落下一级
+            pass
+    if store is not None:
+        try:
+            days = store.trade_days(latest, bar_date)
+            if days:
+                return sum(1 for day in days if str(day) > str(latest))
+        except Exception:  # noqa: BLE001 - 日历异常回落启发式
+            pass
+    return None
+
+
+# 日线陈旧容忍上限（交易日）：≤5 交易日仍可选（降级为 warning），>5 才拦。
+ROTATION_DAILY_MAX_LAG_DAYS = 5
+# 无交易日历时退化为自然日粗判（5 交易日 ≈ 7 自然日，覆盖周末）。
+ROTATION_DAILY_MAX_LAG_CALENDAR_DAYS = 7
+
+
 def _rotation_data_fresh(
     bar_date: str,
     *,
     store: "QuanStore | None",
     calendar: "FuyaoCalendar | None",
 ) -> bool:
-    """重筛前数据新鲜度门槛（防御）：store 最新交易日须落在 ``bar_date`` 的 1 个交易日内。
+    """重筛前日线新鲜度门槛（实时口径下陈旧只降级为 warning）。
 
-    正常允许「昨日收盘数据」（盘中当日日线尚未入库）；落后 ≥2 个交易日 → 陈旧，
-    返回 False 表示行情未更新，本次不选股、保留 pending、等待数据刷新后重试。
+    实时重筛用实时价算 chg20d 的当日部分，日线陈旧只影响基线（52 周高 / 均额 / base），
+    因此把阈值从「落后 ≥2 交易日即拦」放宽为 **落后 >5 交易日才拦**；落后 1~5 个交易日
+    由调用方降级为 warning（见 ``_rotation_data_lag``）。
 
     判定优先级：fuyao 交易日历（含未来日期，最权威）→ store 本地日历 →
     自然日启发式（覆盖周末，保守宁可多等勿误判）。``store``/``calendar`` 可注入便于单测。
     """
+    lag = _rotation_data_lag(bar_date, store=store, calendar=calendar)
+    if lag is not None:
+        return lag <= ROTATION_DAILY_MAX_LAG_DAYS
+    # 无法给出交易日滞后（无日历）：自然日粗判。数据缺失/异常也走这里 → 保守拦截。
     try:
         latest = store.latest_trade_date() if store is not None else None
-    except Exception:  # noqa: BLE001 - 数据源异常按「不新鲜」处理，等待重试
-        return False
-    if latest is None:
-        return False
-    if latest >= bar_date:
-        return True
-    # latest < bar_date：最多允许 1 个交易日的滞后。
-    if calendar is not None and getattr(calendar, "enabled", False):
-        try:
-            nxt = calendar.next_trading_day(latest)
-            if nxt is not None:
-                return nxt >= bar_date
-        except Exception:  # noqa: BLE001 - 日历异常回落下一级
-            pass
-    if store is not None:
-        try:
-            days = store.trade_days(latest, bar_date)
-            if days is not None and days:
-                # [latest, bar_date] 内 ≤2 个交易日 → 相邻或同一天 → 新鲜。
-                return len(days) <= 2
-        except Exception:  # noqa: BLE001 - 日历异常回落启发式
-            pass
-    try:
-        return (date.fromisoformat(bar_date) - date.fromisoformat(latest)).days <= 4
+        if latest is None:
+            return False
+        if latest >= bar_date:
+            return True
+        return (
+            date.fromisoformat(bar_date) - date.fromisoformat(latest)
+        ).days <= ROTATION_DAILY_MAX_LAG_CALENDAR_DAYS
     except Exception:  # noqa: BLE001 - 日期解析异常按「不新鲜」处理
         return False
 
@@ -1639,13 +1725,20 @@ def create_app() -> FastAPI:
         except (ValueError, TypeError):
             return None
 
-    def maybe_advance_rotation(account: BrokerAccount, bar: Bar) -> dict | None:
+    def maybe_advance_rotation(
+        account: BrokerAccount, bar: Bar, *, now: datetime | None = None,
+    ) -> dict | None:
         """live-tick 轮动接线：清仓后重新运行五层选股，取当时第一名。
 
         只有「刚结束一轮」（apply_bar 里清仓归零时置 rotation_pending_advance）
         且空仓、tick 的正好是当前轮动标的时处理，每个交易日最多重筛一次。
-        重筛前做数据新鲜度门槛：行情数据未更新到最新交易日时不选股、保留
-        pending、返回「等待」事件（见 ``_rotation_data_fresh``）。
+        重筛前依次过三道闸（实时重筛设计 §2.5/§2.6）：
+        1. 止损当日不重入（``block_same_day_stop_reentry``）——当日止损/强平的同标的
+           不重筛、保留 pending，次日正常重筛；
+        2. 日线新鲜度（落后 >5 交易日才拦，≤5 降级为 warning）；
+        3. 实时快照新鲜度（当日 tick 的快照必须是今天且 ≤10 分钟）——过期则不重筛、
+           保留 pending、note=NOTE_STALE_QUOTE，快照刷新后当日可重试。
+        ``now`` 可注入便于单测（默认 ``datetime.now()``）。
         """
         if not (account.auto_strategy and account.rotation_enabled):
             return None
@@ -1655,14 +1748,35 @@ def create_app() -> FastAPI:
         # （门禁在 rotation.should_rescreen，与回测 backtest.py:3205 一致）。
         config = rotation_screener_config(account)
         is_close = is_daily_close_bar(bar)
+        reference_now = now or datetime.now()
+        # 重筛口径由配置开关控制（PR1：include_realtime=False → True）。
+        realtime_enabled = bool(account.config.realtime_rescreen)
+        # 预检闸门只在「今天的 tick」启用（历史日期 tick 由测试/补跑构造，不按墙钟误判；
+        # 真正的硬门槛是 runner 之后的 accept 复核，见下）。
+        tick_is_today = bar.date == reference_now.date().isoformat()
+        daily_lag: int | None = None
 
-        # A：数据新鲜度门槛——重筛前检查行情数据是否已更新到最新交易日。
-        # 陈旧（落后 ≥2 个交易日）则不选股、保留 rotation_pending_advance、返回
-        # 「等待」事件，且不计入当天已尝试（数据更新后同一天可重试）。
-        # 只有真正会触发重筛（should_rescreen 成立）时才检查，避免空仓/未到
-        # 当前标的时误报等待。
+        # A：闸门——只在真正会触发重筛（should_rescreen 成立）时检查。
         if should_rescreen(account, today=bar.date, current_symbol=bar.symbol, is_close=is_close):
+            # PR3 止损当日不重入：同一标的当日止损/时间止损平仓后不重筛回来（次日允许）。
+            if blocked_by_stop_reentry(
+                account, today=bar.date, current_symbol=bar.symbol,
+                enabled=bool(account.config.block_same_day_stop_reentry),
+            ):
+                account.rotation_waiting = True
+                account.rotation_note = NOTE_BLOCKED_STOP_REENTRY
+                return {
+                    "rescreened": False, "advanced": False, "waiting": True,
+                    "blocked": "same_day_stop_reentry",
+                    "symbol": _current_symbol(account), "run_id": None,
+                    "note": account.rotation_note,
+                }
             store = screener_service().store
+            daily_lag = _rotation_data_lag(
+                bar.date,
+                store=store,
+                calendar=application.state.fuyao_calendar,
+            )
             if not _rotation_data_fresh(
                 bar.date,
                 store=store,
@@ -1681,16 +1795,62 @@ def create_app() -> FastAPI:
                     "symbol": _current_symbol(account), "run_id": None,
                     "note": account.rotation_note,
                 }
+            # 实时快照新鲜度硬门槛：当日 tick 的快照必须今天且 ≤10 分钟，否则不重筛
+            # （快照过期时用旧价重筛会选出错的票；保留 pending 等下一次刷新）。
+            if realtime_enabled and tick_is_today and not _snapshot_quote_fresh(bar.timestamp, now=reference_now):
+                account.rotation_waiting = True
+                account.rotation_note = NOTE_STALE_QUOTE.format(
+                    time=bar.timestamp.strftime("%H:%M")
+                )
+                return {
+                    "rescreened": False, "advanced": False, "waiting": True,
+                    "stale_quote": True, "snapshot_time": bar.timestamp.isoformat(timespec="seconds"),
+                    "symbol": _current_symbol(account), "run_id": None,
+                    "note": account.rotation_note,
+                }
+
+        # 日线陈旧降级为 warning：落后 1~5 个交易日仍可选（实时价补当日部分），
+        # 写进本次 run 的 warnings 便于复盘，并打一条日志。
+        stale_warning: str | None = None
+        if daily_lag is not None and daily_lag > 1:
+            stale_warning = (
+                f"日线数据落后 {daily_lag} 个交易日（≤{ROTATION_DAILY_MAX_LAG_DAYS} 仍可选），"
+                "已用实时快照补当日部分"
+            )
+            print(f"[rotation-stale] {account.id[:8]}: {stale_warning}")
 
         def runner() -> dict:
-            # 重筛用最新日线（include_realtime=False），结果落库供历史回看。
-            result = screener_service().run(config=config, include_realtime=False)
+            # 重筛口径：实时重筛开启时叠加腾讯快照 + 实时重判 L1（PR1/PR2）；
+            # 关闭时回退旧行为（纯 T-1 日线）。结果落库供历史回看。
+            result = screener_service().run(
+                config=config,
+                include_realtime=realtime_enabled,
+                snapshot_time=bar.timestamp if realtime_enabled else None,
+                l3_intraday_mode=account.config.l3_intraday_mode,
+            )
             payload = result.to_dict()
+            if stale_warning:
+                payload.setdefault("warnings", []).insert(0, stale_warning)
             storage.save_screener_run(payload)
             return payload
 
+        def accept(run: dict) -> str | None:
+            """快照新鲜度复核：本次 run 实际用的快照若已过期 → 不采用（保留 pending）。"""
+            if not realtime_enabled:
+                return None
+            info = run.get("data_info") if isinstance(run.get("data_info"), dict) else {}
+            if not info.get("realtime"):
+                return None  # 快照失败已回落日线口径（runner 已带 warning），不拦
+            snapshot_raw = info.get("snapshot_time")
+            if snapshot_raw and _snapshot_quote_fresh(snapshot_raw, now=reference_now):
+                return None
+            parsed = _parse_snapshot_dt(snapshot_raw)
+            label = parsed.strftime("%H:%M") if parsed is not None else bar.timestamp.strftime("%H:%M")
+            return NOTE_STALE_QUOTE.format(time=label)
+
         event = rescreen_and_advance(
             account, runner, today=bar.date, current_symbol=bar.symbol, is_close=is_close,
+            accept=accept,
         )
         if event and event.get("advanced"):
             dataset_id = ensure_daily_dataset(event["symbol"])
@@ -1744,6 +1904,13 @@ def create_app() -> FastAPI:
             for fill in fills:
                 strategy.on_fill(fill, session_index)
             if position.total_qty == 0 and strategy.liquidating:
+                # 实时重筛「止损当日不重入」数据源：轮次归零时 close_reason 仍有效，
+                # 必须在 reset_round（会清空 close_reason）之前落账户四字段。
+                exit_reason = str(getattr(strategy, "close_reason", "") or "")
+                account.last_exit_symbol = bar.symbol
+                account.last_exit_date = bar.date
+                account.last_exit_reason = exit_reason
+                account.last_exit_kind = classify_exit_kind(exit_reason)
                 strategy.reset_round(account)
                 account.last_daily_signal_date = None
                 # 一轮刚结束：次日收盘重筛（§6.1），当日不重筛、不挂旧标的单。
@@ -1759,6 +1926,11 @@ def create_app() -> FastAPI:
                 # on_daily 的首仓条件（total_qty==0 AND sequence_index==0）永不满足，
                 # 账户再也建不起仓。这里在「确认空仓 + 无在途委托」时强制收尾一轮，
                 # 让序列归零、账户恢复建仓能力。不等 liquidating 是因为它可能永不到来。
+                # 该分支没有 close_reason（手动平仓/外部清仓）→ kind=other → 不拦当日重入。
+                account.last_exit_symbol = bar.symbol
+                account.last_exit_date = bar.date
+                account.last_exit_reason = ""
+                account.last_exit_kind = classify_exit_kind("")
                 strategy.reset_round(account)
                 account.last_daily_signal_date = None
                 account.rotation_pending_advance = True

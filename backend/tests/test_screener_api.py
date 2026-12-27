@@ -152,9 +152,10 @@ class FakeScreenerService:
             "coverage": {"codes": 12},
         }
 
-    def run(self, *, config=None, as_of=None, include_realtime=False):
+    def run(self, *, config=None, as_of=None, include_realtime=False, **kwargs):
         self.run_calls.append({
             "config": config, "as_of": as_of, "include_realtime": include_realtime,
+            **kwargs,
         })
         if self.run_error is not None:
             raise self.run_error
@@ -572,7 +573,7 @@ def test_live_tick_rescreens_and_switches_to_new_first(api, tmp_path, monkeypatc
     assert response.status_code == 200, response.text
     assert len(service.run_calls) == 1
     call = service.run_calls[0]
-    assert call["include_realtime"] is False
+    assert call["include_realtime"] is True  # PR1：重筛改实时口径（受 config.realtime_rescreen 控制）
     assert call["config"].to_dict()["chg20_max"] == -0.15
 
     state = response.json()

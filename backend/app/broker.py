@@ -199,6 +199,13 @@ class BrokerAccount:
         # §6.1 口径统一：清仓日。清仓当日不重筛，次日收盘才用最新已收盘日线重筛
         # （与回测 backtest.py:3205「清仓→次日收盘重筛」对齐）。
         self.rotation_pending_date: str = ""
+        # 上次离场快照（实时重筛「止损当日不重入」判定依据，见 realtime-rescreen-design §2.6）：
+        # 轮次归零时在 reset_round 之前落盘（strategy.close_reason 仍有效），随账户
+        # include_internal 持久化到 JSON payload——**无 SQL schema 变更**。
+        self.last_exit_symbol: str | None = None
+        self.last_exit_date: str = ""
+        self.last_exit_reason: str = ""
+        self.last_exit_kind: str = ""
         self._next_order_number = 1
         self._next_fill_number = 1
         # 盈利提现：已提取金额累计、明细记录、序号、上次已评估的月份（防跨月重复评估）。
@@ -954,6 +961,10 @@ class BrokerAccount:
                 "rotation_last_attempt_date": self.rotation_last_attempt_date,
                 "rotation_last_run_id": self.rotation_last_run_id,
                 "rotation_last_screen": self.rotation_last_screen,
+                "last_exit_symbol": self.last_exit_symbol,
+                "last_exit_date": self.last_exit_date,
+                "last_exit_reason": self.last_exit_reason,
+                "last_exit_kind": self.last_exit_kind,
             })
         return result
 
@@ -963,7 +974,7 @@ class BrokerAccount:
             initial_cash=data["initial_cash"], config=StrategyConfig.from_dict(data.get("config")),
             name=data["name"], account_id=data["id"], dataset_id=data.get("dataset_id"),
         )
-        for field in ("cash", "cursor", "status", "armed_state", "sequence_index", "realized_pnl", "total_fees", "t_net_profit", "reverse_t_net_profit", "current_date", "auto_strategy", "last_daily_signal_date", "total_withdrawn", "_last_month_eval", "repo_accrued_date"):
+        for field in ("cash", "cursor", "status", "armed_state", "sequence_index", "realized_pnl", "total_fees", "t_net_profit", "reverse_t_net_profit", "current_date", "auto_strategy", "last_daily_signal_date", "total_withdrawn", "_last_month_eval", "repo_accrued_date", "last_exit_symbol", "last_exit_date", "last_exit_reason", "last_exit_kind"):
             if field in data:
                 setattr(account, field, data[field])
         # created_at 兼容旧 payload：新字段缺失时用 payload 里的 updated_at（若有）或当前

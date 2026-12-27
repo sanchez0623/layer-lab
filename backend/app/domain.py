@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any, ClassVar, Literal
 
 
@@ -37,6 +37,54 @@ def price(value: float) -> float:
 
 def utc_now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+# A 股连续竞价时段（分钟数）：09:30–11:30 + 13:00–15:00 = 240 分钟。
+_SESSION_SEGMENTS: tuple[tuple[int, int], ...] = (
+    (9 * 60 + 30, 11 * 60 + 30),
+    (13 * 60, 15 * 60),
+)
+_SESSION_MINUTES = sum(end - start for start, end in _SESSION_SEGMENTS)
+
+
+def _clock_minutes(moment: "datetime | time | str | None") -> int | None:
+    """把 datetime/time/HH:MM/ISO 时间串统一成「当日分钟数」；无法解析返回 None。"""
+    if isinstance(moment, datetime):
+        return moment.hour * 60 + moment.minute
+    if isinstance(moment, time):
+        return moment.hour * 60 + moment.minute
+    text = str(moment or "").strip()
+    if not text:
+        return None
+    if ":" in text and "T" not in text and " " not in text:
+        parts = text.split(":")
+        try:
+            return int(parts[0]) * 60 + int(parts[1])
+        except (IndexError, ValueError):
+            return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.hour * 60 + parsed.minute
+
+
+def session_progress(moment: "datetime | time | str | None") -> float:
+    """交易时段进度 0~1（09:30–11:30 + 13:00–15:00，共 240 分钟）。
+
+    纯函数，盘中口径折算与复盘标注共用（单一真相源）：
+    09:30 → 0.0；11:30 / 13:00（午休）→ 0.5；14:30 → 0.875；15:00 及之后 → 1.0。
+    早于开盘夹到 0.0、晚于收盘夹到 1.0；入参无法解析返回 0.0（保守：按开盘计）。
+    """
+    clock = _clock_minutes(moment)
+    if clock is None:
+        return 0.0
+    elapsed = 0
+    for start, end in _SESSION_SEGMENTS:
+        if clock <= start:
+            break
+        elapsed += min(clock, end) - start
+    return round(min(elapsed, _SESSION_MINUTES) / float(_SESSION_MINUTES), 6)
 
 
 FEE_RATE_FIELDS = (
@@ -468,6 +516,21 @@ class StrategyConfig:
     # 逆T当日已实现亏损熔断线（None/0 = 关闭；负值 = 启用，如 -0.02）：当日逆T已实现亏损
     # 累计达此负值即停止新开逆T（_t_eligible_reverse 熔断闸）。校验见 __post_init__（[-1,0)）。
     reverse_t_daily_loss_cap: float | None = None
+    # ---- 实时重筛（换轮次口径修复，见 docs/agents/realtime-rescreen-design.md）----
+    # 模拟盘「清仓→重筛」是否叠加实时快照（腾讯批量）并按实时价重判 L1：
+    # True（默认）= 重筛用实时价，当日反弹出超跌带的票会被剔除（修「总是选出同一只」）；
+    # False = 回退旧行为（纯 T-1 日线重筛，一键回滚路径）。仅影响模拟盘实时路径，
+    # 回测始终 include_realtime=False，不受本开关影响（架构原则 1 的显式例外：回测无盘中价）。
+    realtime_rescreen: bool = True
+    # 止损/时间止损当日不重入：同一标的当日止损（或超期强平）平仓后，不在同一交易日
+    # 重选回来（次一交易日允许）。兜底 reset（无 close_reason，如手动卖/外部清仓）按 other
+    # 处理 → 不拦，避免误伤。判定数据见账户 last_exit_* 四字段（broker 持久化，无 SQL 变更）。
+    block_same_day_stop_reentry: bool = True
+    # 盘中 L3「当日成交额」口径（仅模拟盘实时路径）：
+    #   prorate_after_tail（默认）= 09:30–14:30 只判 20 日均额；14:30 后加判
+    #     amount/session_progress >= min_amount（尾盘折算误差小，建仓时点集中在此）。
+    #   avg_only = 盘中全天只判 20 日均额（完全忽略当日额，与回测口径差得最多）。
+    l3_intraday_mode: str = "prorate_after_tail"
 
     def __post_init__(self) -> None:
         # 16 笔加仓模式派生（v3.19）：显式指定 pattern 时，金额序列与 A3 严格度
@@ -760,6 +823,15 @@ class StrategyConfig:
         if not 0 < float(self.reverse_t_max_gap_ratio) <= 1:
             raise ValueError("reverse_t_max_gap_ratio 必须在 (0,1] 内（单次逆T缺口占可卖底仓比例上限）")
         self.reverse_t_max_gap_ratio = float(self.reverse_t_max_gap_ratio)
+        # ---- 实时重筛校验 ----------------------------------------------------
+        self.realtime_rescreen = bool(self.realtime_rescreen)
+        self.block_same_day_stop_reentry = bool(self.block_same_day_stop_reentry)
+        # 盘中 L3 当日额口径：两档枚举，拼错在源头 400（避免面板选了却悄悄退回默认）。
+        if self.l3_intraday_mode not in ("avg_only", "prorate_after_tail"):
+            raise ValueError(
+                "l3_intraday_mode 必须是 avg_only/prorate_after_tail 之一"
+                f"（实际 {self.l3_intraday_mode!r}）"
+            )
         # 当日已实现亏损熔断线：None/0 = 关闭；负值须在 [-1, 0) 内。
         if self.reverse_t_daily_loss_cap is not None:
             cap = float(self.reverse_t_daily_loss_cap)

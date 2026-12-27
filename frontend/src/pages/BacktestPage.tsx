@@ -175,6 +175,12 @@ const fallbackConfig: StrategyConfig = {
   reverse_t_daily_count: 1,
   reverse_t_max_gap_ratio: 0.5,
   reverse_t_daily_loss_cap: null,
+  // 实时重筛：清仓后重筛叠加实时快照 + 实时重判 L1（默认开；关 = 回退纯 T-1 日线）。
+  realtime_rescreen: true,
+  // 止损/时间止损当日不重入（同一标的当日止损平仓后不在同一交易日重选回来）。
+  block_same_day_stop_reentry: true,
+  // 盘中 L3 当日成交额口径：avg_only=只判 20 日均额 / prorate_after_tail=14:30 后按进度折算。
+  l3_intraday_mode: 'prorate_after_tail',
   // 指数 beta 腿默认开启（需求：空仓期默认用创业板 ETF 承接 beta，可手动关闭）。
   etf_beta_enabled: true,
   // beta 腿与个股「并存」（不互斥）：必须登记在 fallbackConfig 里，否则 mergeKnown
