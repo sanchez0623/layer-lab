@@ -202,6 +202,12 @@ export interface StrategyConfig {
   trailing_atr_adaptive?: boolean;
   /** ATR 自适应回撤阈值的 clamp 上限（小数，0.15 = 15%）；须大于 trailing_drawdown_pct */
   trailing_atr_cap?: number;
+  /** 实时重筛：清仓后重新选股时叠加实时快照（默认 true）；false = 回退纯日线口径 */
+  realtime_rescreen?: boolean;
+  /** 止损/时间止损当日不重入（默认 true）：同一标的当日止损平仓后，不在同一交易日重选回来（次一交易日允许） */
+  block_same_day_stop_reentry?: boolean;
+  /** 盘中 L3 当日成交额口径：avg_only=只判 20 日均额；prorate_after_tail=14:30 后折算当日额（默认，仅影响模拟盘实时路径） */
+  l3_intraday_mode?: 'avg_only' | 'prorate_after_tail';
 
   // ---- 以下字段前端不暴露 UI，但「带入回测 / 应用预设」必须原样带回 ----
   // 它们与后端 StrategyConfig 对齐；漏声明会让 mergeKnown 白名单丢弃报告快照里的值。
@@ -1596,6 +1602,14 @@ export interface ScreenerDataInfo {
   coverage?: ScreenerCoverage;
   realtime?: boolean;
   realtime_quotes?: number;
+  /** 选股口径：daily_close+realtime = 日线收盘 + 实时快照；缺省 = 纯日线口径（旧后端不返回） */
+  as_of_basis?: string | null;
+  /** 实时快照时间（HH:MM） */
+  snapshot_time?: string | null;
+  /** 交易日进度（0~1，09:30–11:30 + 13:00–15:00 共 240 分钟） */
+  session_progress?: number;
+  /** 盘中 L3 当日成交额口径：avg_only / prorate_after_tail */
+  l3_mode?: string | null;
   fundamental?: string;
   elapsed_seconds?: number;
   [key: string]: unknown;
@@ -1701,6 +1715,23 @@ export interface RotationScreenFirst {
   chg20d: number | null;
 }
 
+/** 重筛快照里的 data_info 摘要（实时重筛设计 §2.4 / §2.7）：旧后端不返回这些键，一律按可选处理。 */
+export interface RotationScreenDataInfo {
+  /** 选股口径：daily_close+realtime = 日线收盘 + 实时快照；缺省 = 纯日线口径 */
+  as_of_basis?: string | null;
+  /** 实时快照时间（HH:MM） */
+  snapshot_time?: string | null;
+  /** 本次重筛是否叠加实时快照 */
+  realtime?: boolean;
+  /** 交易日进度（0~1） */
+  session_progress?: number;
+  /** 盘中 L3 当日成交额口径：avg_only / prorate_after_tail */
+  l3_mode?: string | null;
+  /** 实时重判 L1 被剔除的候选数 */
+  l1_realtime_dropped?: number;
+  [key: string]: unknown;
+}
+
 /** 轮动 v2：清仓后重新跑五层选股的结果摘要（契约 rotation.last_screen）。 */
 export interface RotationLastScreen {
   run_id?: string | null;
@@ -1709,6 +1740,18 @@ export interface RotationLastScreen {
   eligible_count?: number;
   gate_open?: boolean;
   warnings?: string[];
+  /** 本次重筛是否叠加实时快照（实时口径）；旧后端不返回时按 false 处理。 */
+  realtime?: boolean;
+  /** 实时快照时间（HH:MM）；与 data_info.snapshot_time 同源，二选一兜底。 */
+  snapshot_time?: string | null;
+  /** 盘中 L3 当日成交额口径：avg_only / prorate_after_tail。 */
+  l3_mode?: string | null;
+  /** 实时重判 L1 被剔除的候选数（实时口径特有）。 */
+  l1_realtime_dropped?: number;
+  /** 重筛时刻的交易日进度（0~1）。 */
+  session_progress?: number;
+  /** 选股 data_info 摘要（as_of_basis / snapshot_time 等）；旧后端不返回时为 null。 */
+  data_info?: RotationScreenDataInfo | null;
 }
 
 /** 账户池内轮动状态（契约 §5.2 rotation，v2 语义：清仓后重新选股取第一名）。 */

@@ -82,6 +82,9 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   a3_require_new_low: 'A3 档3 要求破新低',
   installment_pattern: '16 笔加仓模式',
   max_stock_position_amount: '最大个股持仓金额',
+  realtime_rescreen: '实时重筛',
+  block_same_day_stop_reentry: '止损当日不重入',
+  l3_intraday_mode: '盘中 L3 成交额口径',
 };
 
 /** 把「字段 + 文案」拼成一句可读提示：`深跌幅当日做T：须为大于 0 且不超过 100% 的小数…`。 */
@@ -394,6 +397,13 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
   const maxStockPos = config.max_stock_position_amount;
   if (maxStockPos !== undefined && maxStockPos !== null && !(isNum(maxStockPos) && maxStockPos >= 0)) {
     issue('max_stock_position_amount', '须为 ≥ 0 的金额（元，0 = 不限）');
+  }
+
+  // ---- 实时重筛（换轮次口径修复）---------------------------------------------
+  // 盘中 L3 当日成交额口径：avg_only / prorate_after_tail 二选一（与后端 __post_init__ 同口径）。
+  const l3Mode = config.l3_intraday_mode;
+  if (l3Mode !== undefined && l3Mode !== null && !['avg_only', 'prorate_after_tail'].includes(l3Mode)) {
+    issue('l3_intraday_mode', '须为 avg_only / prorate_after_tail 之一');
   }
 
   // ---- 方案A 两段式止盈（达标转 Trailing）------------------------------------

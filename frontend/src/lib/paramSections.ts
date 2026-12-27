@@ -248,9 +248,9 @@ export const SECTION_META: Record<SectionId, SectionMeta> = {
     title: '选股漏斗',
     icon: Filter,
     defaultCollapsed: false,
-    // 非 StrategyConfig 组：字段来自 ScreenerConfig，由 ScreenerConfigPanel 渲染，
-    // 因此 fields 留空、errorCount 恒为 0（不走 validateStrategyConfig）。
-    fields: [],
+    // 主字段来自 ScreenerConfig，由 ScreenerConfigPanel 渲染（非 StrategyConfig，不计入 errorCount 之外的口径）；
+    // 末尾三个 StrategyConfig 字段（实时重筛口径）由 BacktestPage 在本组 body 末尾额外渲染，errorCount 照常按 fields 统计。
+    fields: ['realtime_rescreen', 'block_same_day_stop_reentry', 'l3_intraday_mode'],
   },
   accounts: {
     id: 'accounts',

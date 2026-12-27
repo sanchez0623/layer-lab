@@ -238,6 +238,11 @@ const fallbackConfig: StrategyConfig = {
   // 同样必须登记在 fallbackConfig（与后端 domain.py 默认值一致）。
   trailing_atr_adaptive: true,
   trailing_atr_cap: 0.15,
+  // 实时重筛（换轮次口径修复）：清仓后重筛叠加实时快照（默认开）/ 止损当日不重入 / 盘中 L3 成交额口径。
+  // 必须登记在 fallbackConfig，否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值（值须与后端默认一致）。
+  realtime_rescreen: true,
+  block_same_day_stop_reentry: true,
+  l3_intraday_mode: 'prorate_after_tail',
 
   // ---- 以下字段前端不暴露 UI（高级/内部参数），但必须登记在 fallbackConfig ----
   // 否则 mergeKnown 的「只拷 base 已有键」会把报告快照/预设里的这些值静默丢弃，
@@ -2111,7 +2116,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
       ? '提现关闭'
       : `${withdrawMode === 'monthly' ? '每月提现' : '每笔提现'} · ${config.withdraw_method === 'fixed' ? `固定 ${config.withdraw_fixed_amount ?? 5000} 元` : percent(config.withdraw_ratio ?? 0.2, 0)}`,
     friction: `佣金万${Number(fees.commission_rate.toFixed(3))} · 滑点 ${config.slippage_bps}bps${config.slippage_model === 'impact' ? '（冲击模型）' : ''}`,
-    screener: `板块 ${screener.boards.join(' / ') || '未选'} · 排除 ST ${screener.exclude_st ? '是' : '否'}`,
+    screener: `板块 ${screener.boards.join(' / ') || '未选'} · 排除 ST ${screener.exclude_st ? '是' : '否'} · 实时重筛 ${config.realtime_rescreen === false ? '关' : '开'} · L3 ${config.l3_intraday_mode === 'avg_only' ? '仅均额' : '尾盘折算'}`,
     accounts: `${accounts.length}/${MAX_ACCOUNTS} 个账户 · ${accounts.map((account) => account.name || '未命名').join(' / ')}`,
   };
 
@@ -2761,6 +2766,34 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <span>漏斗轮动回测：<strong className="text-foreground">不再锁定单一标的</strong>，每次清仓后按下方选股漏斗（L0→L4）重跑、按各账户设定的名次换票；行情取自本地 universe.db 缓存（双创日线），为日线口径。</span>
                     </div>
                     <ScreenerConfigPanel value={screener} onChange={setScreener} fundamentalLockedOff bare />
+                    {/* 重筛实时口径（StrategyConfig 字段）：只在漏斗轮动模式可见，与上方选股漏斗同属「选股漏斗」组。 */}
+                    <FormGrid className="mt-3">
+                      <Field
+                        label="实时重筛"
+                        hint="清仓后重筛时叠加实时快照（默认开启）；关闭 = 回退纯日线口径"
+                        action={<InlineSwitch checked={Boolean(config.realtime_rescreen ?? true)} onCheckedChange={(checked) => updateConfig('realtime_rescreen', checked)} label="实时" title="实时重筛：清仓后重新选股时叠加实时快照并重判 L1（默认开）；关闭 = 回退纯日线口径" />}
+                      />
+                      <Field
+                        label="止损当日不重入"
+                        hint="同一标的当日止损/时间止损平仓后，不在同一交易日重选回来（次一交易日允许）"
+                        action={<InlineSwitch checked={Boolean(config.block_same_day_stop_reentry ?? true)} onCheckedChange={(checked) => updateConfig('block_same_day_stop_reentry', checked)} label="拦截" title="止损当日不重入（默认开）：同一标的当日止损/时间止损平仓后，不在同一交易日重选回来；次一交易日允许重入" />}
+                      />
+                      <Field
+                        label="盘中 L3 成交额口径"
+                        hint="avg_only=只判 20 日均额；prorate_after_tail=14:30 后折算当日额（默认）；仅影响模拟盘实时路径"
+                        error={configIssues.l3_intraday_mode}
+                      >
+                        <SelectField
+                          value={config.l3_intraday_mode ?? 'prorate_after_tail'}
+                          onValueChange={(value) => updateConfig('l3_intraday_mode', value as StrategyConfig['l3_intraday_mode'])}
+                          options={[
+                            { value: 'prorate_after_tail', label: '14:30 后折算当日额（默认）' },
+                            { value: 'avg_only', label: '仅判 20 日均额' },
+                          ]}
+                          ariaLabel="盘中 L3 成交额口径"
+                        />
+                      </Field>
+                    </FormGrid>
                   </ParamSection>
                 )}
 
