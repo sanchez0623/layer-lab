@@ -18,6 +18,16 @@
    - 新增大功能：minor +1，如 `1.0.0 → 1.1.0`
    - 重构级/不兼容改动：major +1，如 `1.2.3 → 2.0.0`
    - **拿不准属于哪级就先问我**，别自己拍。
+5. **版本 tag（GitHub Release）**：每次版本号 bump 并合入 `main` 后，**在该 release 提交上打
+   annotated tag 并推送到 `origin`**，tag 名与版本号一致（`v<版本>`，如 `v4.4.1`）：
+   ```bash
+   git tag -a v4.4.1 -m "v4.4.1 — 一句话说明本次变更"
+   git push origin v4.4.1
+   git ls-remote origin 'refs/tags/*'   # 验证远端已有该 tag
+   ```
+   - **必须在合回 `main` 之后**再打 tag（tag 打在 `main` 的发布提交上，不是功能分支）。
+   - 一次发版一个 tag，别在中间提交上打。
+   - 历史版本若当时没打 tag 不强行回补（找不准发布提交），从下一个版本起严格执行。
 
 ## 分支策略（开发 / 改 UI / 修 bug 一律开新分支）
 
