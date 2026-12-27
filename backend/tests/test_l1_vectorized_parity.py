@@ -882,6 +882,8 @@ def test_real_quan_data_parity(monkeypatch, no_fundamental_network):
     """
     if _REAL_DATA_DIR is None:
         pytest.skip(f"真实 quan 数据目录不存在（{quan_data.DEFAULT_QUAN_DATA_DIR}），跳过")
+    # 本用例只验证 quan daily.parquet 的 parity：显式钉 quan 源（默认已切 ths）。
+    monkeypatch.setenv("WB_DAILY_SOURCE", "quan")
     try:
         store = QuanStore(_REAL_DATA_DIR)
     except Exception as exc:  # noqa: BLE001 - 数据目录损坏/缺文件
