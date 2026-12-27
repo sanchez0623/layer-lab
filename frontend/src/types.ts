@@ -1,4 +1,4 @@
-export type PageKey = 'backtest' | 'paper' | 'data' | 'strategy' | 'screener';
+export type PageKey = 'backtest' | 'paper' | 'data' | 'strategy' | 'screener' | 'optimize';
 export type Timeframe = 'daily' | 'tick' | '1m' | '5m';
 export type OrderSide = 'buy' | 'sell';
 export type OrderType = 'market' | 'limit';
@@ -1835,4 +1835,181 @@ export interface PerfLog {
 export interface PerfLogsResponse {
   logs: PerfLog[];
   total_ms: number;
+}
+
+/* ==========================================================================
+ * 参数优化与过拟合防护（/api/optimizations）
+ * ========================================================================== */
+
+/** 优化方法：grid=网格穷举 / random=随机采样 / holdout=留出验证 / walk_forward=滚动前向验证。 */
+export type OptimizationMethod = 'grid' | 'random' | 'holdout' | 'walk_forward';
+/** 优化目标得分口径。 */
+export type OptimizationScore = 'sharpe_ratio' | 'calmar_ratio' | 'annualized_return' | 'total_return';
+/** 优化任务状态（后端可能返回大写枚举，前端比较前统一 lower）。 */
+export type OptimizationJobStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'FAILED' | 'INTERRUPTED' | string;
+
+/** 可优化参数元数据（GET /optimizations/param-schema 的 fields 元素）。 */
+export interface OptimizationParamField {
+  name: string;
+  label: string;
+  group: string;
+  type: 'float' | 'int' | 'bool' | 'choice';
+  default: unknown;
+  options?: string[];
+  min?: number;
+  max?: number;
+}
+
+/** GET /optimizations/param-schema 响应。 */
+export interface OptimizationParamSchema {
+  fields: OptimizationParamField[];
+  groups: string[];
+}
+
+/** 单个参数的搜索空间：values 枚举值 或 range+step 等距网格。 */
+export interface ParamSpaceSpec {
+  values?: unknown[];
+  range?: [number, number];
+  step?: number;
+}
+
+export type ParamSpace = Record<string, ParamSpaceSpec>;
+
+/** 方法配置（不同方法用其中不同字段）。 */
+export interface MethodConfig {
+  max_trials?: number;
+  seed?: number;
+  train_days?: number;
+  test_days?: number;
+  window?: 'rolling' | 'expanding';
+  folds?: number;
+  split_date?: string | null;
+}
+
+/** 优化基准配置（与回测作业 base 对齐）。 */
+export interface OptimizationBaseConfig {
+  mode: 'funnel' | 'manual' | 'random';
+  initial_cash: number;
+  start_date?: string | null;
+  end_date?: string | null;
+  config: Partial<StrategyConfig>;
+  fees?: FeeConfig;
+  screener?: Partial<ScreenerConfig>;
+  symbols?: string[];
+  boards?: string[];
+  index_gate?: BacktestIndexGate;
+  first_day_entry?: boolean;
+}
+
+/** POST /optimizations 请求体。 */
+export interface OptimizationCreateRequest {
+  name: string;
+  method: OptimizationMethod;
+  score: OptimizationScore;
+  base: OptimizationBaseConfig;
+  param_space: ParamSpace;
+  method_config: MethodConfig;
+}
+
+/** 单次试验的关键指标（后端 metrics 对象，字段按可选处理）。 */
+export interface OptimizationMetrics {
+  sharpe_ratio?: number | null;
+  calmar_ratio?: number | null;
+  annualized_return?: number | null;
+  total_return?: number | null;
+  max_drawdown?: number | null;
+  win_rate?: number | null;
+  final_equity?: number | null;
+  [key: string]: number | null | undefined;
+}
+
+/** 最佳试验摘要。 */
+export interface OptimizationBest {
+  trial_index: number;
+  params: Record<string, unknown>;
+  score: number | null;
+  metrics: OptimizationMetrics;
+}
+
+/** 样本内 / 样本外对比。 */
+export interface OptimizationIsOos {
+  is_sharpe?: number | null;
+  oos_sharpe?: number | null;
+  /** 衰减 = (IS − OOS) / |IS|，小数。 */
+  decay?: number | null;
+  [key: string]: unknown;
+}
+
+/** 参数邻域稳定性。 */
+export interface OptimizationStability {
+  neighbor_mean_ratio?: number | null;
+  plateau?: number | null;
+  marginal?: number | null;
+  [key: string]: unknown;
+}
+
+/** 稳健性判定阈值（后端下发，仅用于展示）。 */
+export interface OptimizationThresholds {
+  [key: string]: unknown;
+}
+
+/** OOS 净值曲线点（后端可能给 {date,equity} / [date,equity] / {date,value} 多种形状，前端归一化）。 */
+export type OptimizationEquityPoint = { date?: string | null; equity?: number | null; value?: number | null } | [string, number] | [number, number];
+
+/** walk-forward 单个 fold 的结果。 */
+export interface OptimizationFold {
+  fold: number;
+  train: [string, string];
+  test: [string, string];
+  best_params: Record<string, unknown>;
+  is_score: number | null;
+  oos_score: number | null;
+  /** 可选：该 fold 测试段的净值曲线。 */
+  oos_equity?: OptimizationEquityPoint[] | null;
+  /** 可选：该 fold 测试段净值（别名）。 */
+  test_equity?: OptimizationEquityPoint[] | null;
+  [key: string]: unknown;
+}
+
+/** 优化任务汇总（summary 为对象）。 */
+export interface OptimizationSummary {
+  method: OptimizationMethod | string;
+  score: OptimizationScore | string;
+  n_trials: number;
+  best: OptimizationBest;
+  verdict: 'robust' | 'fragile' | 'overfit' | 'unknown' | string;
+  verdict_reasons: string[];
+  is_oos: OptimizationIsOos;
+  dsr?: number | null;
+  pbo?: number | null;
+  stability?: OptimizationStability | null;
+  thresholds?: OptimizationThresholds | null;
+  folds?: OptimizationFold[] | null;
+  /** 可选：整体 OOS 净值曲线。 */
+  oos_equity?: OptimizationEquityPoint[] | null;
+}
+
+/** 优化任务视图（列表 / 详情 / 创建 / 取消 统一返回此形状）。 */
+export interface OptimizationJob {
+  id: string;
+  name: string;
+  status: OptimizationJobStatus;
+  method: OptimizationMethod | string;
+  progress: number;
+  cursor: number | string | null;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+  summary: OptimizationSummary | null;
+}
+
+/** 单条试验记录（GET /optimizations/{id}/trials 的 items 元素）。 */
+export interface OptimizationTrial {
+  id: string | number;
+  fold_index: number;
+  trial_index: number;
+  params: Record<string, unknown>;
+  metrics: OptimizationMetrics;
+  score: number | null;
+  created_at?: string;
 }

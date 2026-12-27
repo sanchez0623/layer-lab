@@ -10,11 +10,12 @@ import type { PageKey } from './types';
 const BacktestPage = lazy(() => import('./pages/BacktestPage'));
 const BacktestPerfPage = lazy(() => import('./pages/BacktestPerfPage'));
 const DataPage = lazy(() => import('./pages/DataPage'));
+const OptimizePage = lazy(() => import('./pages/OptimizePage'));
 const PaperPage = lazy(() => import('./pages/PaperPage'));
 const ScreenerPage = lazy(() => import('./pages/ScreenerPage'));
 const StrategyPage = lazy(() => import('./pages/StrategyPage'));
 
-const validPages: PageKey[] = ['backtest', 'paper', 'data', 'strategy', 'screener'];
+const validPages: PageKey[] = ['backtest', 'paper', 'data', 'strategy', 'screener', 'optimize'];
 
 /** hash 路由解析：
  *  #/backtest = 列表；#/backtest/<reportId> = 该报告详情；
@@ -96,6 +97,7 @@ function AuthGate() {
           {page === 'paper' && <PaperPage />}
           {page === 'data' && <DataPage />}
           {page === 'strategy' && <StrategyPage />}
+          {page === 'optimize' && <OptimizePage />}
         </Suspense>
       </Layout>
       <Toaster position="top-right" richColors closeButton />

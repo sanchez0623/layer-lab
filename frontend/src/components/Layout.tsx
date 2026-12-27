@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   Activity, BarChart3, BookOpenCheck, ChevronRight, Database, Filter, Layers3, LogOut, Menu,
-  MonitorDot, Wifi, WifiOff,
+  MonitorDot, Sparkles, Wifi, WifiOff,
 } from 'lucide-react';
 import { API_BASE, api } from '../lib/api';
 import type { PageKey } from '../types';
@@ -15,13 +15,14 @@ import { cn } from '@/lib/utils';
 const navigation: Array<{ key: PageKey; label: string; caption: string; icon: typeof BarChart3 }> = [
   { key: 'screener', label: '选股漏斗', caption: '五层筛选', icon: Filter },
   { key: 'backtest', label: '回测工作台', caption: '策略验证', icon: BarChart3 },
+  { key: 'optimize', label: '参数优化', caption: '过拟合防护', icon: Sparkles },
   { key: 'paper', label: '模拟交易', caption: '逐根撮合', icon: Activity },
   { key: 'data', label: '数据中心', caption: '行情管理', icon: Database },
   { key: 'strategy', label: '策略规则', caption: '规则说明书', icon: BookOpenCheck },
 ];
 
 const titles: Record<PageKey, string> = {
-  screener: '选股漏斗', backtest: '回测工作台', paper: '模拟交易', data: '数据中心', strategy: '策略规则',
+  screener: '选股漏斗', backtest: '回测工作台', optimize: '参数优化', paper: '模拟交易', data: '数据中心', strategy: '策略规则',
 };
 
 function SidebarContent({ page, onNavigate, username, onLogout }: { page: PageKey; onNavigate: (page: PageKey) => void; username: string; onLogout: () => void }) {
