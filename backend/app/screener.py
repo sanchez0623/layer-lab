@@ -19,11 +19,11 @@ import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-from .domain import Bar, utc_now
+from .domain import Bar, session_progress as _session_progress, utc_now
 from .market import BAOSTOCK_LOCK, MarketDataService, normalize_symbol
 from .universe import (
     BOARD_GEM,
@@ -67,6 +67,111 @@ def _opt_float(value: Any) -> float | None:
 
 def _check(layer: str, rule: str, status: str, detail: str = "") -> dict:
     return {"layer": layer, "rule": rule, "status": status, "detail": detail}
+
+
+# 盘中 L3 当日成交额开始按进度折算的时刻（14:30）：session_progress = 210/240 = 0.875。
+# 选此分界：真实建仓时点集中在 14:30–14:50 尾盘与次日开盘，14:30 后 progress≈0.83~0.875
+# 折算误差小；早盘累计额天然偏低，直接折算会把几乎所有票杀掉（设计 §2.3 方案 B）。
+L3_PRORATE_PROGRESS = 0.875
+
+
+def _parse_snapshot_time(value: Any) -> datetime | None:
+    """解析快照时间戳（datetime / ISO 串）；解析失败返回 None。"""
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _realtime_l1_metrics(
+    bars: Sequence[Bar],
+    price_now: float,
+    *,
+    snapshot_date: str | None,
+    cfg: ScreenerConfig,
+    week52_high: float,
+) -> dict:
+    """按实时价重算 L1 指标（纯函数，与逐 Bar L1 路径同口径）。
+
+    - ``chg20d`` = ``price_now / bars[-chg_need].close - 1``（与 L1 原路径同一 base）；
+    - ``drawdown_ok`` = ``price_now < week52_high * (1 - week52_drawdown)``（逐字同原判定式）；
+    - ``ma20`` = 最近 19 根历史 close + 实时价合成（快照日 == 末根日线时取 bars[-20:-1]，
+      否则 bars[-19:]；与逐 Bar 路径 ``sum(bars[-20:].close)/20`` 在「快照价=当日收盘价」时
+      逐位一致：同一批浮点数、同一累加顺序）；
+    - ``recent_low`` = 近 N 日最低（不含当日，与 L1 企稳口径同切片）。
+
+    仅在配置要求时才计算 ma20 / recent_low（与 L1 原路径「只在开启时计算」一致，避免
+    无谓开销）；但**独立于原路径**计算，不复用原 ma20（设计 §2.2 注）。
+    """
+    chg_need = int(cfg.chg_window_days) + 1
+    out: dict[str, Any] = {
+        "chg20d": None, "drawdown": None, "drawdown_ok": None,
+        "ma20": None, "recent_low": None,
+    }
+    if not bars or len(bars) < chg_need:
+        return out
+    base_close = bars[-chg_need].close
+    if base_close <= 0 or price_now <= 0:
+        return out
+    out["chg20d"] = price_now / base_close - 1
+    if week52_high > 0:
+        out["drawdown"] = 1 - price_now / week52_high
+        out["drawdown_ok"] = bool(price_now < week52_high * (1 - cfg.week52_drawdown))
+    if cfg.l1_above_ma20:
+        if snapshot_date and bars[-1].date >= snapshot_date:
+            # 日线已含快照日：用实时价替换末根，历史取前 19 根（逐 Bar 口径的同一批值）。
+            window = [bar.close for bar in bars[-20:-1]]
+        else:
+            window = [bar.close for bar in bars[-19:]]
+        if len(window) >= 19:
+            values = window[-19:] + [price_now]
+            out["ma20"] = sum(values) / len(values)
+    if cfg.l1_stabilize_days > 0:
+        hist = bars[-cfg.l1_stabilize_days - 1:-1]
+        if hist:
+            out["recent_low"] = min(bar.low for bar in hist)
+    return out
+
+
+def _realtime_l1_vetoes(metrics: dict, price_now: float, cfg: ScreenerConfig) -> list[str]:
+    """实时重判 L1：返回不通过项（空列表 = 通过）。指标缺失时该项不否决（无法判定）。"""
+    vetoes: list[str] = []
+    chg20d = metrics.get("chg20d")
+    if chg20d is None:
+        return vetoes
+    if chg20d >= float(cfg.chg20_max):
+        vetoes.append("chg20d 出超跌带")
+    elif cfg.chg20_min is not None and chg20d <= float(cfg.chg20_min):
+        vetoes.append("chg20d 低于下限")
+    if metrics.get("drawdown_ok") is False:
+        vetoes.append("52周回撤不足")
+    recent_low = metrics.get("recent_low")
+    if cfg.l1_stabilize_days > 0 and recent_low is not None and price_now <= recent_low:
+        vetoes.append("未企稳")
+    ma20 = metrics.get("ma20")
+    if cfg.l1_above_ma20 and ma20 is not None and price_now <= ma20:
+        vetoes.append("未站上ma20")
+    if cfg.l1_min_rebound is not None and chg20d <= float(cfg.l1_min_rebound):
+        vetoes.append("反弹不足")
+    return vetoes
+
+
+def _realtime_l1_detail(metrics: dict) -> str:
+    parts: list[str] = []
+    if metrics.get("chg20d") is not None:
+        parts.append(f"chg20d={metrics['chg20d']:.2%}")
+    if metrics.get("drawdown") is not None:
+        parts.append(f"回撤={metrics['drawdown']:.2%}")
+    if metrics.get("ma20") is not None:
+        parts.append(f"ma20={metrics['ma20']:.4f}")
+    if metrics.get("recent_low") is not None:
+        parts.append(f"recent_low={metrics['recent_low']:.3f}")
+    return " ".join(parts)
 
 
 def _bar_window(bars: Sequence[Bar], as_of: str) -> list[Bar]:
@@ -250,9 +355,12 @@ class ScreeningResult:
     warnings: list[str]
     data_info: dict
     elapsed_seconds: float
+    # 实时重判 L1 被剔除的候选（含 _check("L1","实时重判","veto",...) 便于复盘）。
+    # 仅实时路径可能有值；非实时路径为空且 to_dict 不输出该键（保证回测逐字节一致）。
+    realtime_dropped: list[Candidate] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "id": self.id,
             "created_at": self.created_at,
             "as_of": self.as_of,
@@ -266,6 +374,9 @@ class ScreeningResult:
             "data_info": dict(self.data_info),
             "elapsed_seconds": _num(self.elapsed_seconds, 3),
         }
+        if self.realtime_dropped:
+            payload["realtime_dropped"] = [item.to_dict() for item in self.realtime_dropped]
+        return payload
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +651,9 @@ class ScreenerService:
         config: ScreenerConfig | None = None,
         as_of: str | None = None,
         include_realtime: bool = False,
+        snapshot_time: datetime | str | None = None,
+        session_progress: float | None = None,
+        l3_intraday_mode: str = "prorate_after_tail",
     ) -> ScreeningResult:
         return run_screener(
             self.store,
@@ -547,6 +661,9 @@ class ScreenerService:
             config,
             as_of=as_of,
             include_realtime=include_realtime,
+            snapshot_time=snapshot_time,
+            session_progress=session_progress,
+            l3_intraday_mode=l3_intraday_mode,
         )
 
 
@@ -697,11 +814,25 @@ def run_screener(
     *,
     as_of: str | None = None,
     include_realtime: bool = False,
+    snapshot_time: datetime | str | None = None,
+    session_progress: float | None = None,
+    l3_intraday_mode: str = "prorate_after_tail",
     index_history: dict[str, list[Bar]] | None = None,
     daily_panel: Any | None = None,
     metrics_frame: Any | None = None,
 ) -> ScreeningResult:
-    """``index_history``：按板块名预加载的指数日线（升序，截至最新交易日）。
+    """``snapshot_time`` / ``session_progress`` / ``l3_intraday_mode``：实时口径入参。
+
+    - ``snapshot_time``：本次实时快照的时点（datetime / ISO 串）。用于 L3 两段式判定
+      「是否已过 14:30」与 ``data_info.snapshot_time`` 标注；缺省时取本批快照里最大的
+      ``timestamp`` 字段。**仅影响 ``include_realtime=True`` 的路径**，非实时路径不读取。
+    - ``session_progress``：显式指定交易时段进度 0~1（缺省由 ``snapshot_time`` 经
+      ``domain.session_progress`` 现算）。测试可直接注入 09:40 / 14:35 等时点。
+    - ``l3_intraday_mode``：盘中 L3 当日额口径（``avg_only`` / ``prorate_after_tail``，
+      与 ``StrategyConfig.l3_intraday_mode`` 同枚举）。仅实时路径生效；非实时路径
+      （回测 / 仅日线选股）仍按「当日额 + 20 日均额」双判，输出与旧版逐字节一致。
+
+    ``index_history``：按板块名预加载的指数日线（升序，截至最新交易日）。
 
     回测时间旅行场景必须传入：store.load_index(max_rows=260) 只回「截至最新日」
     的最近 260 根，回测 early as_of 一切窗口就不足 21 根（误报 L0 降级）。
@@ -958,13 +1089,32 @@ def run_screener(
     # -- 实时快照叠加（仅对通过 L1 的票） --------------------------------
     realtime_applied = False
     realtime_quotes = 0
+    realtime_dropped: list[Candidate] = []
+    effective_snapshot = _parse_snapshot_time(snapshot_time)
+    progress: float | None = session_progress
+    # L3 实际使用的当日额口径："daily"（非实时）/ "avg_only" / "prorate_after_tail"
+    l3_mode_used = "daily"
     if include_realtime and candidates and market is not None:
         try:
             quotes = market.fetch_quotes_batch([candidate.code for candidate in candidates])
         except Exception as exc:  # noqa: BLE001 - 快照失败整体降级
             quotes = {}
             warnings.append(f"实时快照拉取失败，已回落到日线口径: {exc}")
+        # 快照时点：显式入参优先；否则取本批快照里最大的 timestamp（腾讯每只都带）。
+        if effective_snapshot is None:
+            quote_times = [
+                parsed
+                for parsed in (
+                    _parse_snapshot_time((quote or {}).get("timestamp"))
+                    for quote in quotes.values()
+                )
+                if parsed is not None
+            ]
+            if quote_times:
+                effective_snapshot = max(quote_times)
+        snapshot_date = effective_snapshot.date().isoformat() if effective_snapshot else None
         matched = 0
+        overlaid: set[str] = set()
         for candidate in candidates:
             quote = quotes.get(candidate.code)
             if not quote:
@@ -993,6 +1143,7 @@ def run_screener(
             candidate.checks.append(
                 _check("L1", "实时快照", "pass", f"用腾讯快照 price={price_now:.3f} 重算")
             )
+            overlaid.add(candidate.code)
             matched += 1
         if quotes:
             realtime_applied = True
@@ -1001,6 +1152,58 @@ def run_screener(
                 warnings.append("实时快照无有效价格，已回落到日线口径")
         elif not any("实时快照拉取失败" in item for item in warnings):
             warnings.append("实时快照无返回，已回落到日线口径")
+
+        # -- 实时重判 L1（设计 §2.2）-----------------------------------
+        # 只改排序不改集合会让实时价永远踢不掉票；这里按实时值重跑 chg20d / 52 周回撤 /
+        # 企稳 / ma20 / min_rebound，不通过者移出候选集，并在其 checks 留 veto 供复盘。
+        if realtime_applied and overlaid:
+            kept: list[Candidate] = []
+            for candidate in candidates:
+                if candidate.code not in overlaid:
+                    kept.append(candidate)
+                    continue
+                metrics = _realtime_l1_metrics(
+                    bars_by_code.get(candidate.code, []),
+                    candidate.close,
+                    snapshot_date=snapshot_date,
+                    cfg=cfg,
+                    week52_high=candidate.week52_high,
+                )
+                vetoes = _realtime_l1_vetoes(metrics, candidate.close, cfg)
+                detail = _realtime_l1_detail(metrics)
+                if vetoes:
+                    candidate.checks.append(
+                        _check("L1", "实时重判", "veto", f"{'、'.join(vetoes)}（{detail}）")
+                    )
+                    candidate.vetoed_by = f"L1 实时重判：{vetoes[0]}"
+                    realtime_dropped.append(candidate)
+                else:
+                    candidate.checks.append(_check("L1", "实时重判", "pass", detail))
+                    kept.append(candidate)
+            candidates = kept
+            if realtime_dropped:
+                warnings.append(
+                    f"实时重判剔除 {len(realtime_dropped)} 只"
+                    "（实时价已不在超跌带 / 回撤不足 / 未企稳）"
+                )
+        if include_realtime:
+            funnel["l1_realtime_dropped"] = len(realtime_dropped)
+        # L3 当日额口径：14:30 后才按进度折算（早盘累计额天然偏低，直接折算会误杀）。
+        if realtime_applied:
+            if progress is None and effective_snapshot is not None:
+                progress = _session_progress(effective_snapshot)
+            mode = (
+                l3_intraday_mode
+                if l3_intraday_mode in ("avg_only", "prorate_after_tail")
+                else "prorate_after_tail"
+            )
+            if mode == "prorate_after_tail" and progress is not None and progress >= L3_PRORATE_PROGRESS:
+                l3_mode_used = "prorate_after_tail"
+            else:
+                l3_mode_used = "avg_only"
+    if include_realtime:
+        # 候选为空 / 未注入 market 时也保留该计数键（默认 0），便于前端/复盘统一读取。
+        funnel.setdefault("l1_realtime_dropped", len(realtime_dropped))
 
     # -- L2 一票否决（快筛） --------------------------------------------
     blacklist = _normalize_blacklist(cfg.blacklist)
@@ -1070,19 +1273,46 @@ def run_screener(
     funnel["after_l2"] = len(l2_pass)
 
     # -- L3 容量 ---------------------------------------------------------
+    # 非实时路径（daily）：当日额 + 20 日均额双判（旧口径，逐字节不变）。
+    # 实时路径（l3_mode_used）：avg_only 只判均额；prorate_after_tail 且已过 14:30 时
+    # 加判 amount / session_progress >= min_amount（早盘/午盘不判当日额）。
     pool: list[Candidate] = []
     for candidate in l2_pass:
         checks = candidate.checks
-        amount_ok = candidate.amount >= cfg.min_amount
-        avg_ok = candidate.avg_amount_20d >= cfg.min_avg_amount_20d
-        checks.append(
-            _check(
-                "L3",
-                f"当日成交额≥{cfg.min_amount / 1e8:.1f}亿",
-                "pass" if amount_ok else "veto",
-                f"{candidate.amount / 1e8:.2f}亿",
+        amount_rule = f"当日成交额≥{cfg.min_amount / 1e8:.1f}亿"
+        if l3_mode_used == "prorate_after_tail" and progress:
+            effective_amount = candidate.amount / max(float(progress), 1e-9)
+            amount_ok = effective_amount >= cfg.min_amount
+            checks.append(
+                _check(
+                    "L3",
+                    amount_rule,
+                    "pass" if amount_ok else "veto",
+                    f"{effective_amount / 1e8:.2f}亿（按进度{progress:.0%}折算）",
+                )
             )
-        )
+        elif l3_mode_used == "avg_only":
+            # 盘中不判当日额（累计额天然偏低）：只留痕，不否决。
+            amount_ok = True
+            checks.append(
+                _check(
+                    "L3",
+                    amount_rule,
+                    "unknown",
+                    f"盘中仅判20日均额（l3_mode={l3_intraday_mode}）",
+                )
+            )
+        else:
+            amount_ok = candidate.amount >= cfg.min_amount
+            checks.append(
+                _check(
+                    "L3",
+                    amount_rule,
+                    "pass" if amount_ok else "veto",
+                    f"{candidate.amount / 1e8:.2f}亿",
+                )
+            )
+        avg_ok = candidate.avg_amount_20d >= cfg.min_avg_amount_20d
         checks.append(
             _check(
                 "L3",
@@ -1171,6 +1401,27 @@ def run_screener(
     funnel["eligible"] = len(eligible)
 
     elapsed = round(time.perf_counter() - started, 3)
+    data_info = {
+        "universe_db": str(getattr(store, "path", "")),
+        "coverage": store.coverage(),
+        "realtime": bool(realtime_applied),
+        "realtime_quotes": int(realtime_quotes),
+        "fundamental": fundamental_status,
+        "elapsed_seconds": elapsed,
+    }
+    if include_realtime:
+        # 实时口径标注（设计 §2.4）：as_of 仍为日线最新交易日（窗口口径不变），
+        # 另以 as_of_basis 显式区分「纯日线」与「日线收盘+实时快照」，不假装可复现。
+        data_info.update({
+            "as_of_basis": "daily_close+realtime" if realtime_applied else "daily_close",
+            "snapshot_time": (
+                effective_snapshot.isoformat(timespec="seconds")
+                if realtime_applied and effective_snapshot is not None
+                else None
+            ),
+            "session_progress": _num(progress, 4) if realtime_applied and progress is not None else None,
+            "l3_mode": l3_mode_used if realtime_applied else "daily",
+        })
     return ScreeningResult(
         id="run_" + uuid.uuid4().hex[:12],
         created_at=utc_now(),
@@ -1182,13 +1433,7 @@ def run_screener(
         eligible=eligible,
         first=first,
         warnings=warnings,
-        data_info={
-            "universe_db": str(getattr(store, "path", "")),
-            "coverage": store.coverage(),
-            "realtime": bool(realtime_applied),
-            "realtime_quotes": int(realtime_quotes),
-            "fundamental": fundamental_status,
-            "elapsed_seconds": elapsed,
-        },
+        data_info=data_info,
         elapsed_seconds=elapsed,
+        realtime_dropped=realtime_dropped,
     )
