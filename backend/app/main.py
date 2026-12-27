@@ -42,6 +42,12 @@ from .market import (
     normalize_symbol,
 )
 from .notifier import ENV_SIGN_SECRET_KEY, ENV_WEBHOOK_KEY, FeishuNotifier
+from .optimization import param_schema as optimization_param_schema
+from .optimization import validate_param_space
+from .optimization_jobs import (
+    OptimizationBusyError, OptimizationJobManager, build_optimization_engine,
+    run_optimization_trial_child,
+)
 from .pagination import paginate, page_params
 from .paper_analytics import (
     paper_account_metrics,
@@ -364,6 +370,23 @@ class BacktestJobRequest(BaseModel):
     random_seed: int | None = None
     index_gate: Literal["auto", "off"] = "auto"
     first_day_entry: bool = True
+
+
+class OptimizationRequest(BaseModel):
+    """POST /api/optimizations：参数优化任务请求。
+
+    ``base`` 与回测作业同口径（mode/initial_cash/start_date/end_date/config/fees/
+    screener/symbols/boards/index_gate/first_day_entry），每个 trial = 该基线配置
+    打上本 trial 的参数组合后跑一次完整回测。
+    ``param_space`` 字段必须在白名单内（见 ``optimization.OPTIMIZABLE_FIELDS``）。
+    """
+
+    name: str = "参数优化"
+    method: Literal["grid", "random", "holdout", "walk_forward"] = "grid"
+    score: Literal["sharpe_ratio", "calmar_ratio", "annualized_return", "total_return"] = "sharpe_ratio"
+    base: dict = Field(default_factory=dict)
+    param_space: dict = Field(default_factory=dict)
+    method_config: dict = Field(default_factory=dict)
 
 
 class BacktestConfigDraftRequest(BaseModel):
@@ -1304,6 +1327,35 @@ def create_app() -> FastAPI:
 
     backtest_jobs = BacktestJobManager(storage, build_backtest_execution)
     application.state.backtest_jobs = backtest_jobs
+
+    def build_optimization_trial(base, config, hooks, context):
+        """参数优化单 trial 工厂：复用同一套漏斗回测引擎（架构原则 1/3）。
+
+        每个 trial 用「基线配置 + 本 trial 参数」构造一份独立的 ``StrategyConfig`` 快照，
+        在独立引擎上跑完整回测；优化层不做任何交易判定，只负责调度与汇总。
+        """
+        screener = ScreenerConfig.from_dict({
+            **(base.get("screener") or {}), "enable_fundamental_veto": False,
+        })
+        engine = build_optimization_engine(
+            screener_service().store, application.state.market_service, screener, config,
+            base, getattr(application.state, "quan_store", None),
+            screen_cache=(context or {}).get("screen_cache"),
+            l1_metrics_slot=(context or {}).get("l1_metrics_slot"),
+            start_date=base.get("start_date"), end_date=base.get("end_date"),
+        )
+        engine.hooks = hooks
+        return engine.run()
+
+    optimization_jobs = OptimizationJobManager(
+        storage, build_optimization_trial,
+        # 作业级共享缓存：同一作业的 trial 共用一份按日选股缓存 / L1 指标表
+        # （逐 trial 重建会白做一遍数据准备；生命周期随作业结束释放）。
+        context_factory=lambda: {"screen_cache": ScreenCache(), "l1_metrics_slot": L1MetricsCacheSlot()},
+        # 进程级并行入口（仅当 LAYERLAB_BACKTEST_PROCESS_POOL 打开时启用，默认顺序跑）。
+        trial_runner=run_optimization_trial_child,
+    )
+    application.state.optimization_jobs = optimization_jobs
     application.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -2235,6 +2287,8 @@ def create_app() -> FastAPI:
     def start_paper_scheduler() -> None:
         # 进程启动：把上次遗留的 RUNNING 回测标记为 INTERRUPTED（容器重启=被打断），可续传。
         backtest_jobs.recover_interrupted()
+        # 参数优化同理：RUNNING → INTERRUPTED（续传会跳过已落库 trial）。
+        optimization_jobs.recover_interrupted()
         if not scheduler_enabled or scheduler_state["running"]:
             return
         threading.Thread(target=scheduler_loop, name="paper-scheduler", daemon=True).start()
@@ -3065,6 +3119,172 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    # -- 参数优化与过拟合防护（优化任务 / trial / 导出） ----------------------
+
+    def optimization_jobs_service() -> OptimizationJobManager:
+        """优化任务管理器句柄；测试可直接替换 ``application.state.optimization_jobs``。"""
+        return application.state.optimization_jobs
+
+    def _optimization_trial_view(trial: dict[str, Any], include_returns: bool = False) -> dict:
+        """trial 出站视图：列表默认不带 daily_returns（体量大，仅导出/分析需要）。"""
+        view = {
+            "id": trial["id"], "fold_index": trial["fold_index"],
+            "trial_index": trial["trial_index"], "params": trial["params"],
+            "metrics": trial["metrics"], "returns_stats": trial["returns_stats"],
+            "score": trial["score"], "is_oos": trial["is_oos"], "error": trial["error"],
+        }
+        if include_returns:
+            view["daily_returns"] = trial["daily_returns"]
+        return view
+
+    @application.get("/api/optimizations/param-schema")
+    def optimization_schema():
+        """可优化字段清单（分组 / 类型 / 默认值 / 可选值与范围），供前端参数面板渲染。"""
+        return optimization_param_schema()
+
+    @application.post("/api/optimizations", status_code=202)
+    def create_optimization(request: OptimizationRequest):
+        """提交参数优化任务（异步），立即返回 job 视图；忙时 409，参数非法 400。"""
+        base = dict(request.base or {})
+        mode = str(base.get("mode") or "funnel")
+        if mode == "manual":
+            base["symbols"] = normalize_manual_symbols(base.get("symbols") or [])
+        elif mode == "random":
+            if base.get("symbols"):
+                raise HTTPException(
+                    status_code=400, detail="随机选股模式不支持手工指定标的（symbols 必须为空）。",
+                )
+            base["symbols"] = []
+            resolve_random_universe_or_400(base.get("boards"))  # 非法板块/空池 → 400
+        else:
+            if base.get("symbols"):
+                raise HTTPException(
+                    status_code=400, detail="漏斗轮动模式不支持手工指定标的（symbols 必须为空）。",
+                )
+            base["symbols"] = []
+            if not (base.get("screener") or {}).get("boards"):
+                raise HTTPException(status_code=400, detail="漏斗轮动模式必须至少选择一个板块。")
+        if not base.get("start_date") or not base.get("end_date"):
+            raise HTTPException(status_code=400, detail="base.start_date / base.end_date 必填（优化区间）。")
+        # 基线配置按回测同口径解析：全局费率打底 → 请求 fees 覆盖 → 显式 config 最高优先。
+        resolved = resolve_config(base.get("config") or {}, base.get("fees"))
+        base["config"] = resolved.to_dict()
+        base["fees"] = None
+        # 进程池并行时子进程要靠它重建 store/market（服务端注入，不接受客户端指定）。
+        base["data_dir"] = str(application.state.data_dir)
+        max_trials = int((request.method_config or {}).get("max_trials") or 2000)
+        # 提交前完整校验：字段白名单 + 组合数上限 + 每个候选值都能构造合法 StrategyConfig。
+        validate_param_space(request.param_space, base["config"], max_trials)
+        params = {
+            "method": request.method, "score": request.score, "base": base,
+            "param_space": request.param_space, "method_config": request.method_config or {},
+        }
+        try:
+            return optimization_jobs_service().submit(params, request.name)
+        except OptimizationBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @application.get("/api/optimizations")
+    def list_optimizations(params: tuple[int, int] = Depends(page_params)):
+        """优化任务列表（分页信封，新建在前）。"""
+        page, page_size = params
+        return paginate(optimization_jobs_service().list(), page, page_size)
+
+    @application.get("/api/optimizations/{job_id}")
+    def optimization_detail(job_id: str):
+        job = optimization_jobs_service().get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="优化任务不存在")
+        return job
+
+    @application.get("/api/optimizations/{job_id}/trials")
+    def optimization_trials(
+        job_id: str,
+        fold_index: int | None = Query(None, description="只看某一折（可选）"),
+        params: tuple[int, int] = Depends(page_params),
+    ):
+        if storage.get_optimization_job(job_id) is None:
+            raise HTTPException(status_code=404, detail="优化任务不存在")
+        page, page_size = params
+        rows = storage.list_optimization_trials(job_id, fold_index=fold_index)
+        return paginate([_optimization_trial_view(row) for row in rows], page, page_size)
+
+    @application.post("/api/optimizations/{job_id}/cancel")
+    def cancel_optimization(job_id: str):
+        try:
+            return optimization_jobs_service().cancel(job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="优化任务不存在")
+
+    @application.post("/api/optimizations/{job_id}/resume", status_code=202)
+    def resume_optimization(job_id: str):
+        try:
+            return optimization_jobs_service().resume(job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="优化任务不存在")
+        except OptimizationBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @application.delete("/api/optimizations/{job_id}")
+    def delete_optimization(job_id: str):
+        try:
+            return optimization_jobs_service().delete(job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="优化任务不存在")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @application.get("/api/optimizations/{job_id}/export")
+    def export_optimization(
+        job_id: str,
+        format: Literal["csv", "json"] = "csv",
+    ):
+        """导出某任务的 trial 明细：csv（一行一 trial）/ json（任务 + 全量 trial）。"""
+        job = optimization_jobs_service().get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="优化任务不存在")
+        rows = storage.list_optimization_trials(job_id)
+        if format == "json":
+            payload = {
+                "job": job,
+                "trials": [_optimization_trial_view(row, include_returns=True) for row in rows],
+            }
+            return JSONResponse(
+                content=payload,
+                headers={
+                    "Content-Disposition": f'attachment; filename="optimization_{job_id}.json"',
+                },
+            )
+        fields = [
+            "fold_index", "trial_index", "is_oos", "score", "params", "sharpe_ratio",
+            "calmar_ratio", "annualized_return", "total_return", "max_drawdown",
+            "win_rate", "profit_factor", "returns_n", "returns_mean", "returns_std",
+            "error",
+        ]
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            metrics = row.get("metrics") or {}
+            stats = row.get("returns_stats") or {}
+            writer.writerow({
+                "fold_index": row["fold_index"], "trial_index": row["trial_index"],
+                "is_oos": int(bool(row["is_oos"])), "score": row["score"],
+                "params": json.dumps(row["params"], ensure_ascii=False),
+                **{key: metrics.get(key) for key in (
+                    "sharpe_ratio", "calmar_ratio", "annualized_return", "total_return",
+                    "max_drawdown", "win_rate", "profit_factor",
+                )},
+                "returns_n": stats.get("n"), "returns_mean": stats.get("mean"),
+                "returns_std": stats.get("std"), "error": row.get("error") or "",
+            })
+        return Response(
+            content=output.getvalue().encode("utf-8-sig"), media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="optimization_{job_id}.csv"'},
+        )
 
     @application.get("/api/backtests")
     def backtests(
