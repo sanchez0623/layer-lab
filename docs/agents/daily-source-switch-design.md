@@ -4,6 +4,8 @@
 
 **配套文档**：复权因子源切换见 `docs/agents/factor-source-switch-design.md`（与日线共用一个 `WB_DAILY_SOURCE` 开关，一起切、一起切回）。
 
+> **2026-12-27 变更**：代码默认源由 `quan` 改为 `ths`（`WB_DAILY_SOURCE` 未设时走 ths；显式 `quan` 或 ths dump 缺失时回落 quan）。下方 §3.1 的「默认 quan」表述为设计初稿，**现以实现为准**（`backend/app/quan_data.py` 默认 `ths`）。
+
 ## 1. 为什么能收敛到一个点
 
 `QuanStore`（`backend/app/quan_data.py`）是全系统唯一的日线只读数据层：`main.py:1062` / `backtest_process.py:64` 各实例化一次，`backtest.py` 通过 `DailyPanel` 逐日切片，`screener.py` 走 `load_history`。**所有日线读取都经过 `self.daily_path` 这一个属性**（16 处引用：load_bars / load_daily_panel / daily_summary / coverage / latest_trade_date / _recent_cutoff / chg20d_asof …），minute5/index/calendar/turnover 走各自路径、与日线解耦。
@@ -25,15 +27,16 @@
 
 ## 3. 配置设计（切回只改配置）
 
-### 3.1 环境变量（默认 quan，零行为变化）
+### 3.1 环境变量（默认 ths，可显式切回 quan）
 
 | 变量 | 取值 | 作用 |
 |---|---|---|
-| `WB_DAILY_SOURCE` | `quan`（默认）/ `ths` | 选择日线主源 |
+| `WB_DAILY_SOURCE` | `ths`（默认）/ `quan` | 选择日线主源 |
 | `WB_THS_DAILY_PATH` | 绝对路径 | ths dump 位置；默认 `<quan_data_dir>/ths_daily_k_full.parquet`（用户已放此处） |
 | `WB_QUAN_DATA_DIR` | 路径 | 保持原义；thm 模式下仍提供 `adj_factor`/`stock_basic`/`index`/`minute5`/`turnover` |
 
-- 未设 `WB_DAILY_SOURCE` 或设为 `quan`：`daily_path` 仍指向 `daily.parquet`，全部行为与现在逐字节一致。
+- 未设 `WB_DAILY_SOURCE` 或设为 `ths`：走 ths dump；dump 不存在时静默回落 `daily.parquet`。
+- 设为 `quan`：`daily_path` 指向 `daily.parquet`，行为与切换前逐字节一致。
 - 设为 `ths`：只在 `QuanStore.__init__` 把 `self.daily_path` 换成 dump 路径，并置 `self._daily_schema = "ths"`；`_daily_lazy()` 按 schema 决定是否套映射。
 - 切回：`WB_DAILY_SOURCE=quan`（或删掉该变量）+ 重启进程。本地重启 uvicorn；**服务器必须重建容器**（见 3.3）。配置在启动时读取，符合"配置定格"，运行中改环境变量不影响本次回测/模拟盘。
 

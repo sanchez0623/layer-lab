@@ -166,11 +166,11 @@ class QuanStore:
         self.daily_path = self.path / "daily.parquet"
         if not self.daily_path.exists():
             raise ValueError(f"quan 数据目录缺少 daily.parquet: {self.path}")
-        # 日线/因子源切换（v4.0）：WB_DAILY_SOURCE=ths 时共用同花顺 dump + 事件流。
-        # 默认 quan 时下面字段全部回到原路径，零行为变化；dump 不存在时静默回落。
+        # 日线/因子源切换：WB_DAILY_SOURCE=ths 时共用同花顺 dump + 事件流。
+        # 默认 ths（2026-12-27 起）；dump 不存在时静默回落 quan；显式 quan 走旧路径。
         self._daily_schema = "quan"
         self.event_path = self.path / "ths_adjustment_factors.parquet"
-        raw_source = str(os.environ.get("WB_DAILY_SOURCE", "quan") or "quan").strip().lower()
+        raw_source = str(os.environ.get("WB_DAILY_SOURCE", "ths") or "ths").strip().lower()
         if raw_source == "ths":
             ths_raw = str(os.environ.get("WB_THS_DAILY_PATH", "") or "").strip()
             ths_daily = Path(ths_raw) if ths_raw else self.path / "ths_daily_k_full.parquet"
@@ -215,7 +215,7 @@ class QuanStore:
 
     @property
     def daily_source(self) -> str:
-        """日线数据源标识：``quan``（默认）或 ``ths``（WB_DAILY_SOURCE=ths 且 dump 存在）。
+        """日线数据源标识：``ths``（默认）或 ``quan``（显式 WB_DAILY_SOURCE=quan 或 dump 缺失回落）。
 
         与 ``provider``（``quan_parquet``，表示适配层）不同：provider 在 ths 模式下不变，
         所以报告的数据血缘必须读这里（见 ``daily_source_of``）。

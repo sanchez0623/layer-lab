@@ -139,6 +139,10 @@ def main() -> int:
 
     history_dir = Path(args.history_dir)
     m5_dir = history_dir / "minute5"
+    # 状态文件跟随 --history-dir（服务器上 history_dir.parent == /srv/data/quan，与原常量一致）
+    cursor = history_dir.parent / ".ll_quan_minute5_cursor.json"
+    pending = history_dir.parent / ".minute5_pending.json"
+    state = history_dir.parent / ".ll_quan_minute5_state.json"
     open_days = ensure_trade_calendar(
         history_dir / "trade_calendar.parquet", data_dir=history_dir.parent)
     target_end = args.target_end or resolve_target_end(open_days)
@@ -160,25 +164,25 @@ def main() -> int:
     log(f"target_end={target_end}（日历覆盖 {span}）codes={len(codes)} gaps={len(gaps)}")
     if args.dry_run:
         return 0
-    if STATE.exists() and not CURSOR.exists():
+    if state.exists() and not cursor.exists():
         try:
-            if json.loads(STATE.read_text(encoding="utf-8")).get("target_end") == target_end:
+            if json.loads(state.read_text(encoding="utf-8")).get("target_end") == target_end:
                 log("同目标日已补齐，跳过（不连 baostock）")
                 return 0
         except (OSError, ValueError):
             pass
 
     start_at = 0
-    if args.resume and CURSOR.exists():
+    if args.resume and cursor.exists():
         try:
-            start_at = int(json.loads(CURSOR.read_text(encoding="utf-8")).get("processed", 0))
+            start_at = int(json.loads(cursor.read_text(encoding="utf-8")).get("processed", 0))
         except (OSError, ValueError, TypeError):
             start_at = 0
 
     import baostock as bs  # noqa: PLC0415
     lg = bs.login()
     if lg.error_code != "0":
-        PENDING.write_text(json.dumps({"reason": "login_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
+        pending.write_text(json.dumps({"reason": "login_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
         raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
 
     t0 = time.perf_counter()
@@ -207,7 +211,7 @@ def main() -> int:
                 inc = pl.DataFrame(rows, schema=M5_SCHEMA)
                 added += merge_code_file(m5_dir / f"{code}.parquet", inc)
             if processed % 50 == 0 or processed == len(gaps):
-                publish_json(CURSOR, {"processed": processed, "total": len(gaps),
+                publish_json(cursor, {"processed": processed, "total": len(gaps),
                                       "added": added, "target_end": target_end,
                                       "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
                 log(f"processed={processed}/{len(gaps)} added={added} failed={failed} "
@@ -215,9 +219,9 @@ def main() -> int:
     finally:
         bs.logout()
 
-    CURSOR.unlink(missing_ok=True)
-    PENDING.unlink(missing_ok=True)
-    publish_json(STATE, {
+    cursor.unlink(missing_ok=True)
+    pending.unlink(missing_ok=True)
+    publish_json(state, {
         "target_end": target_end, "codes": len(codes), "gaps": len(gaps),
         "added": added, "failed": failed,
         "elapsed_s": round(time.perf_counter() - t0, 1),
