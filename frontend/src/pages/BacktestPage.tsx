@@ -238,11 +238,6 @@ const fallbackConfig: StrategyConfig = {
   // 同样必须登记在 fallbackConfig（与后端 domain.py 默认值一致）。
   trailing_atr_adaptive: true,
   trailing_atr_cap: 0.15,
-  // 实时重筛（换轮次口径修复）：清仓后重筛叠加实时快照（默认开）/ 止损当日不重入 / 盘中 L3 成交额口径。
-  // 必须登记在 fallbackConfig，否则 mergeKnown 在「带入回测」时会静默丢弃报告快照里的值（值须与后端默认一致）。
-  realtime_rescreen: true,
-  block_same_day_stop_reentry: true,
-  l3_intraday_mode: 'prorate_after_tail',
 
   // ---- 以下字段前端不暴露 UI（高级/内部参数），但必须登记在 fallbackConfig ----
   // 否则 mergeKnown 的「只拷 base 已有键」会把报告快照/预设里的这些值静默丢弃，

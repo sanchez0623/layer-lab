@@ -126,12 +126,6 @@ export interface StrategyConfig {
   reverse_t_max_gap_ratio?: number;
   /** 当日逆T亏损熔断线（小数；null = 关闭，负值如 -0.02 = -2%）；校验 null 或 -1 <= x < 0 */
   reverse_t_daily_loss_cap?: number | null;
-  /** 实时重筛：清仓后重筛是否叠加实时快照并按实时价重判 L1（默认 true；false = 回退纯 T-1 日线） */
-  realtime_rescreen?: boolean;
-  /** 止损/时间止损当日不重入：同一标的当日止损平仓后不在同一交易日重选回来（默认 true） */
-  block_same_day_stop_reentry?: boolean;
-  /** 盘中 L3 当日成交额口径：avg_only=只判 20 日均额 / prorate_after_tail=14:30 后按进度折算 */
-  l3_intraday_mode?: string;
   /** 指数 beta 腿：空仓期间持有创业板 ETF，选到个股后卖出换股 */
   etf_beta_enabled?: boolean;
   etf_symbol?: string;
