@@ -189,6 +189,7 @@ def main() -> int:
     processed = 0
     added = 0
     failed = 0
+    consecutive_failures = 0
     try:
         for code, bs_code, start, end in gaps:
             processed += 1
@@ -200,7 +201,20 @@ def main() -> int:
             )
             if rs.error_code != "0":
                 failed += 1
+                consecutive_failures += 1
+                if consecutive_failures >= 5:
+                    log(f"连续 {consecutive_failures} 次查询失败（{rs.error_msg}），重新登录 baostock")
+                    try:
+                        bs.logout()
+                    except Exception:  # noqa: BLE001 - 旧会话可能已失效
+                        pass
+                    lg = bs.login()
+                    if lg.error_code != "0":
+                        pending.write_text(json.dumps({"reason": "relogin_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
+                        raise RuntimeError(f"baostock 重新登录失败: {lg.error_msg}")
+                    consecutive_failures = 0
                 continue
+            consecutive_failures = 0
             fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
             rows = []
             while rs.next():
@@ -219,15 +233,26 @@ def main() -> int:
     finally:
         bs.logout()
 
-    cursor.unlink(missing_ok=True)
-    pending.unlink(missing_ok=True)
-    publish_json(state, {
-        "target_end": target_end, "codes": len(codes), "gaps": len(gaps),
-        "added": added, "failed": failed,
-        "elapsed_s": round(time.perf_counter() - t0, 1),
-        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-    log(f"DONE added={added} failed={failed} elapsed={time.perf_counter() - t0:.0f}s")
+    if failed == 0:
+        cursor.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
+        publish_json(state, {
+            "target_end": target_end, "codes": len(codes), "gaps": len(gaps),
+            "added": added, "failed": failed,
+            "elapsed_s": round(time.perf_counter() - t0, 1),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        log(f"DONE added={added} failed={failed} elapsed={time.perf_counter() - t0:.0f}s")
+    else:
+        # 有失败：不写完成态（下次自动重跑）；保留 cursor 供 --resume 续跑
+        publish_json(cursor, {"processed": processed, "total": len(gaps), "added": added,
+                              "failed": failed, "target_end": target_end,
+                              "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        pending.write_text(json.dumps({"reason": "query_failed", "failed": failed,
+                                       "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                                      ensure_ascii=False), encoding="utf-8")
+        log(f"INCOMPLETE added={added} failed={failed} elapsed={time.perf_counter() - t0:.0f}s（未写完成态，下次重跑）")
+        return 1
     return 0
 
 
