@@ -299,6 +299,8 @@ export default function PaperPage() {
       setDatasets(datasetResult);
       const defaultConfigFromApi = defaults.config || defaults;
       setConfig((current) => ({ ...current, ...defaultConfigFromApi }));
+      // 模拟交易页的费用面板是「账户级」的：编辑的是当前模拟账户自己的费率（与回测/选股那边
+      // 的全局费率分开）。没有账户时（待创建）才回落到全局默认，作为新建账户的初始值。
       setFees(defaults.fees || strategyToFeeConfig(defaultConfigFromApi));
       const daily = datasetResult.find((item) => item.timeframe === 'daily') || datasetResult[0];
       if (daily) { setDatasetId((current) => current || daily.id); }
@@ -455,6 +457,14 @@ export default function PaperPage() {
 
   // 策略开关：只读账户 config 快照（架构原则 3），配置更新后刷新。
   const configSnapshotKey = account ? JSON.stringify(account.config) : '';
+  // 模拟交易页费用面板 = 账户级费率：跟随账户 config 快照同步（账户切换 / 回测导入覆盖 / 重置都会变）。
+  const accountFeesKey = account ? JSON.stringify(strategyToFeeConfig(account.config)) : '';
+  useEffect(() => {
+    if (!account) return;
+    setFees(strategyToFeeConfig(account.config));
+    // 依赖只用 fee 快照：其它配置变化不重置正在编辑的费用输入。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountFeesKey]);
   useEffect(() => {
     if (!derivedAccountId) { setSwitches(null); return; }
     let cancelled = false;
@@ -2706,13 +2716,13 @@ export default function PaperPage() {
               id="friction"
               title={SECTION_META.friction.title}
               icon={<SectionIcon id="friction" />}
-              description="按万分之自定义五项费率与最低佣金，可保存为全局默认或应用到当前模拟账户；另含滑点模型与冲击系数。"
+              description="当前模拟账户自己的费率（与回测/选股那边的全局费率分开）：按万分之自定义五项费率与最低佣金，仅对此后的成交生效；另含滑点模型与冲击系数。"
               summary={sectionSummaries.friction}
               errorCount={sectionErrorCount('friction')}
               open={sections.isOpen('friction')}
               onOpenChange={(next) => sections.setOpen('friction', next)}
             >
-              <FeeConfigPanel value={fees} onChange={setFees} accountId={account?.id} onAccountUpdated={(state) => { setAccount(state); toast.success('当前账户的费用配置已更新。'); }} bare />
+              <FeeConfigPanel scope="account" value={fees} onChange={setFees} accountId={account?.id} onAccountUpdated={(state) => { setAccount(state); toast.success('当前账户的费用配置已更新。'); }} bare />
               {/* 滑点模型 / 冲击系数旧属做 T 面板：随 auto_strategy 同一门控（费用字段始终渲染）。 */}
               {account.auto_strategy && (
                 <ParamGrid cols={PAPER_GRID_COLS} className="mt-1.5">
