@@ -82,6 +82,72 @@ def test_apply_config_preserves_unspecified_fields(client, account_id):
     assert after["installment_amounts"] == before["installment_amounts"]
 
 
+def test_apply_config_does_not_reset_account_config_to_strategy_defaults(client, account_id):
+    """局部 apply-config 不得把账户既有配置重置成 StrategyConfig() 默认（回归：曾整体 from_dict 覆盖）。
+
+    先把账户的 enable_t / 滑点模型 / 参与度 / 加仓间隔改成非默认值，再只提交一个字段，
+    断言这些非默认值全部保留（旧实现会把它们打回 enable_t=True / fixed / 0.2 / 1 等默认值）。
+    """
+    resp = client.post(f"/api/paper/accounts/{account_id}/apply-config", json={
+        "config": {
+            "enable_t": False,
+            "slippage_model": "impact",
+            "impact_coefficient": 0.0123,
+            "volume_participation": 0.15,
+            "min_add_gap_days": 5,
+        },
+    })
+    assert resp.status_code == 200, resp.text
+    before = resp.json()["config"]
+    assert before["enable_t"] is False
+    assert before["slippage_model"] == "impact"
+    assert before["impact_coefficient"] == pytest.approx(0.0123)
+    assert before["volume_participation"] == pytest.approx(0.15)
+    assert before["min_add_gap_days"] == 5
+
+    # 只改一个字段
+    resp2 = client.post(f"/api/paper/accounts/{account_id}/apply-config", json={
+        "config": {"t_target_net_spread": 0.03},
+    })
+    assert resp2.status_code == 200, resp2.text
+    after = resp2.json()["config"]
+    assert after["t_target_net_spread"] == 0.03
+    assert after["enable_t"] is False
+    assert after["slippage_model"] == "impact"
+    assert after["impact_coefficient"] == pytest.approx(0.0123)
+    assert after["volume_participation"] == pytest.approx(0.15)
+    assert after["min_add_gap_days"] == 5
+
+
+def test_apply_config_fees_override_and_keep_other_fees(client, account_id):
+    """回测配置带入 fees 会覆盖账户费率；未提交的费率项保留账户原值（不是全局默认）。"""
+    # 账户自己的费率先设成非全局值
+    setup = client.post(f"/api/paper/accounts/{account_id}/fees", json={"fees": {
+        "commission_rate": 2.0, "min_commission": 3.0, "stamp_tax_rate": 9.0,
+        "handling_fee_rate": 0.4, "regulatory_fee_rate": 0.3, "transfer_fee_rate": 0.2,
+    }})
+    assert setup.status_code == 200, setup.text
+    assert setup.json()["config"]["commission_rate"] == pytest.approx(0.0002)
+
+    # 模拟「回测配置带入」：只覆盖部分费率项
+    resp = client.post(f"/api/paper/accounts/{account_id}/apply-config", json={
+        "config": {"t_target_net_spread": 0.04},
+        "fees": {"commission_rate": 0.313, "min_commission": 1.0},
+    })
+    assert resp.status_code == 200, resp.text
+    cfg = resp.json()["config"]
+    # 提交的费率项被覆盖
+    assert cfg["commission_rate"] == pytest.approx(0.0000313)
+    assert cfg["min_commission"] == 1.0
+    # 未提交的费率项保留账户原值（而非全局默认万0.5/5元）
+    assert cfg["stamp_tax_rate"] == pytest.approx(0.0009)
+    assert cfg["handling_fee_rate"] == pytest.approx(0.00004)
+    assert cfg["regulatory_fee_rate"] == pytest.approx(0.00003)
+    assert cfg["transfer_fee_rate"] == pytest.approx(0.00002)
+    # 策略字段仍生效
+    assert cfg["t_target_net_spread"] == 0.04
+
+
 def test_apply_config_etf_entry_guard_fields(client, account_id):
     """ETF 入场保护（不追高上限 / 清仓冷却）可整套应用到模拟账户并持久化。"""
     resp = client.post(f"/api/paper/accounts/{account_id}/apply-config", json={

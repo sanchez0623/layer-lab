@@ -1214,7 +1214,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.6.1",
+        version="4.7.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2919,7 +2919,9 @@ def create_app() -> FastAPI:
         account = BrokerAccount(
             initial_cash=previous.initial_cash if previous else 4_000_000.0,
             name=previous.name if previous else "选股带入模拟盘",
-            config=previous.config if previous else None,
+            # 无旧账户时用「全局费率 + StrategyConfig 默认」打底（resolve_config({}, None)），
+            # 不再落到 StrategyConfig() 硬编码默认（万0.5 / 5元）——新建账户默认费率 = 全局费率。
+            config=previous.config if previous else resolve_config({}, None),
             account_id=previous.id if previous else None,
             dataset_id=saved["daily"]["id"],
         )
@@ -3981,14 +3983,22 @@ def create_app() -> FastAPI:
         一致：config（策略字段，前端已 strip 费率）+ fees（万分之）。两者合并成完整
         StrategyConfig 整体覆盖账户 config；不追溯历史记账，与既有 config/fees 端点
         口径一致。空 config 且空 fees → 400。
+
+        合并基准是「账户当前 config」，不是 StrategyConfig() 硬编码默认：未提交的字段
+        保留账户原值（否则 enable_t / 滑点模型 / 序列金额等会被悄悄重置成默认值）。
+        费率在账户当前费率上覆盖本次 fees（万分之 → 小数比例），缺省项保留账户原值。
         """
         account = get_paper(account_id)
         if not request.config and not request.fees:
             raise HTTPException(status_code=400, detail="没有要应用的配置字段")
-        # 费率走 merge_fees 统一口径（全局打底 + 本次 fees 覆盖，万分之 → 小数比例）。
-        fee_patch = merge_fees(request.fees).to_strategy_patch() if request.fees else {}
-        # 策略字段打底，费率最高优先级（与回测「fees 单独覆盖费率」口径一致）。
-        merged = {**request.config, **fee_patch}
+        base = account.config.to_dict()
+        fee_patch: dict = {}
+        if request.fees:
+            current_fees = FeeConfig.from_strategy(account.config).to_dict()
+            current_fees.update(request.fees)
+            fee_patch = FeeConfig.from_dict(current_fees).to_strategy_patch()
+        # 账户当前配置打底 → 本次策略字段覆盖 → 本次费率最高优先级（与回测「fees 单独覆盖费率」一致）。
+        merged = {**base, **request.config, **fee_patch}
         try:
             updated = StrategyConfig.from_dict(merged)
         except ValueError as exc:

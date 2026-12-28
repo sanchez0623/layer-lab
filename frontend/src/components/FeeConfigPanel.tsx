@@ -17,11 +17,17 @@ interface Props {
   onAccountUpdated?: (state: AccountState) => void;
   /** 嵌入统一外壳（ParamSection）时置 true：不渲染自带 rounded-xl border bg-muted/25 p-3 外壳。 */
   bare?: boolean;
+  /**
+   * 'global'（默认，回测/选股页）：编辑全局默认费率，可保存为全局默认 / 恢复默认；
+   * 'account'（模拟交易页）：只编辑当前模拟账户自己的费率，不碰全局默认，也不提供全局保存/恢复。
+   */
+  scope?: 'global' | 'account';
 }
 
-export default function FeeConfigPanel({ value, onChange, accountId, onAccountUpdated, bare = false }: Props) {
+export default function FeeConfigPanel({ value, onChange, accountId, onAccountUpdated, bare = false, scope = 'global' }: Props) {
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState('');
+  const accountScoped = scope === 'account';
 
   const update = (key: keyof FeeConfig, raw: string) => {
     if (raw.trim() === '') return;
@@ -87,18 +93,29 @@ export default function FeeConfigPanel({ value, onChange, accountId, onAccountUp
         </aside>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button type="button" size="sm" className="h-8" onClick={() => void run('save')} disabled={busy !== null}>
-          {busy === 'save' ? <Loader2 className="animate-spin" /> : <Save />}保存为全局默认
-        </Button>
-        <Button type="button" variant="outline" size="sm" className="h-8" onClick={() => void run('reset')} disabled={busy !== null}>
-          <RotateCcw />恢复默认
-        </Button>
-        {accountId && (
-          <Button type="button" variant="outline" size="sm" className="h-8" onClick={() => void run('apply')} disabled={busy !== null}>
-            <Settings2 />应用到当前账户
-          </Button>
+        {accountScoped ? (
+          <>
+            <Button type="button" size="sm" className="h-8" onClick={() => void run('apply')} disabled={busy !== null || !accountId}>
+              {busy === 'apply' ? <Loader2 className="animate-spin" /> : <Save />}保存到当前账户
+            </Button>
+            <span className="text-[10px] text-muted-foreground">只作用于当前模拟账户（与回测/选股那边的全局费率分开）；仅对此后的成交生效，不追溯历史记账。</span>
+          </>
+        ) : (
+          <>
+            <Button type="button" size="sm" className="h-8" onClick={() => void run('save')} disabled={busy !== null}>
+              {busy === 'save' ? <Loader2 className="animate-spin" /> : <Save />}保存为全局默认
+            </Button>
+            <Button type="button" variant="outline" size="sm" className="h-8" onClick={() => void run('reset')} disabled={busy !== null}>
+              <RotateCcw />恢复默认
+            </Button>
+            {accountId && (
+              <Button type="button" variant="outline" size="sm" className="h-8" onClick={() => void run('apply')} disabled={busy !== null}>
+                <Settings2 />应用到当前账户
+              </Button>
+            )}
+            <span className="text-[10px] text-muted-foreground">当前编辑值会直接用于本次回测 / 新建账户；已有账户需单独应用。</span>
+          </>
         )}
-        <span className="text-[10px] text-muted-foreground">当前编辑值会直接用于本次回测 / 新建账户；已有账户需单独应用。</span>
       </div>
       {error && <div className="mt-2 rounded-md border border-destructive/20 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive">{error}</div>}
     </div>

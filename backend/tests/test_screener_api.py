@@ -454,6 +454,32 @@ def test_prepare_paper_builds_rescreen_rotation_account(api, tmp_path, monkeypat
 # ---------------------------------------------------------------------------
 
 
+def test_prepare_new_paper_account_uses_global_fee_config(api, tmp_path, monkeypatch):
+    """一键带入新建（无旧账户）时，账户默认费率来自全局费率，而非 StrategyConfig 硬编码默认。
+
+    回归：旧实现 `config=None` → StrategyConfig() 默认（万0.5 / 5元），和全局费率（万0.313 / 1元）
+    不一致；修复为 `resolve_config({}, None)` 打底。
+    """
+    application, client, _ = api
+    updated = client.put("/api/fees", json={"commission_rate": 0.313, "min_commission": 1.0})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["fees"]["commission_rate"] == pytest.approx(0.313)
+
+    application.state.storage.save_screener_run(run_payload())
+    bundle = fake_bundle(tmp_path)
+    monkeypatch.setattr(
+        application.state.market_service, "fetch_history_bundle",
+        lambda symbol, **kwargs: bundle,
+    )
+    created = client.post("/api/screener/runs/run_0001/prepare", json={
+        "target": "paper", "auto_strategy": True,
+    })
+    assert created.status_code == 200, created.text
+    config = created.json()["account"]["config"]
+    assert config["commission_rate"] == pytest.approx(0.0000313)
+    assert config["min_commission"] == 1.0
+
+
 def test_set_rotation_from_run_records_config_snapshot_and_toggle(api):
     application, client, _ = api
     application.state.storage.save_screener_run(run_payload())

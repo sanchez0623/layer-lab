@@ -132,6 +132,9 @@
   `regulatory_fee_rate`、`transfer_fee_rate`、`slippage_bps`、`volume_participation`、
   `slippage_model`、`impact_coefficient`
 - **模拟盘差异**：本组在模拟盘 = 原「交易费用配置」面板 + 从做 T 面板拆出的滑点模型/冲击系数。
+  模拟盘页的 `FeeConfigPanel` 传 `scope="account"`（v4.7.0 起）：面板读写的是**当前模拟账户自己的**
+  费率（账户 config 快照，跟随账户切换 / 回测导入覆盖 / 重置同步），只有「保存到当前账户」按钮；
+  回测/选股页仍是 `scope="global"`（默认）的全局费率编辑 + 「保存为全局默认 / 恢复默认 / 应用到当前账户」。
 
 #### 1.2.12 `screener` — 选股漏斗
 
@@ -296,7 +299,9 @@ export interface SectionToolbarProps {
 
 ### 3.4 子面板 `bare` 化
 
-- `FeeConfigPanel`、`ScreenerConfigPanel` 新增可选 `bare?: boolean`：
+- `FeeConfigPanel`、`ScreenerConfigPanel` 新增可选 `bare?: boolean`；`FeeConfigPanel` 另有 `scope?: 'global' | 'account'`（v4.7.0）：
+  `account` 时隐藏全局保存/恢复按钮、只保留「保存到当前账户」，`global`（默认）行为不变。
+  `bare` 口径：
   - `bare !== true`（默认）：保持现状，渲染自带外壳 `rounded-xl border bg-muted/25 p-3`，调用点零改动。
   - `bare === true`：不渲染该外壳（只渲染内部栅格/按钮），由外层 `ParamSection` 提供外壳。
 - `ScreenerConfigPanel` 的板块 chips（`BOARD_OPTIONS` 按钮组）必须能被父级放进
@@ -354,8 +359,8 @@ export interface SectionToolbarProps {
 
 - 全页渲染的 `SaveInline` **恒为 28**（equity/fixed × 固定止损/ATR 止损 四种模式均一致；源码 `<SaveInline` JSX 29 处，
   含共享常量与条件分支，金额口径 fixed/equity、止损固定/ATR 各二选一，任一时刻实际渲染 28 个）。
-- 页面内含「保存」文案的按钮总数 = `SaveInline` 28 + `FeeConfigPanel` 的普通 `Button`「保存为全局默认」1 = **29**，
-  与改造前逐模式一致。
+- 页面内含「保存」文案的按钮总数 = `SaveInline` 28 + `FeeConfigPanel` 的普通 `Button`（模拟盘页 `scope="account"` 文案为
+  「保存到当前账户」，v4.7.0 起）1 = **29**，与改造前逐模式一致。
 - **禁止为凑数新增 `SaveInline`**；保存能力以既有 `save*` / `api.*` 调用为准，语义一一对应。
 
 **⑤ 参数区外独立卡片**
