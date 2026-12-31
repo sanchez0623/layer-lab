@@ -92,3 +92,44 @@ def test_cursor_and_state_atomic(tmp_path: Path):
     mod.write_cursor(cursor, 150, target_end="2026-12-22")
     assert mod.read_cursor(cursor) == 150
     assert json.loads(cursor.read_text(encoding="utf-8"))["target_end"] == "2026-12-22"
+
+
+def test_fuyao_items_to_rows_builds_ths_frame():
+    """fuyao 历史 K 线项（adjust=none）→ 复用 build_ths_frame 的列映射 → THS dump schema。"""
+    items = [
+        {"date_ms": sh_ms("2026-12-29"), "open_price": 69.0, "high_price": 74.17,
+         "low_price": 68.81, "close_price": 72.1, "volume": 10546223, "turnover": 760657291.81},
+    ]
+    rows = mod._fuyao_items_to_rows("688220.SH", items)
+    assert rows[0]["code"] == "688220.SH"
+    assert rows[0]["close"] == "72.1"
+    frame = mod.build_ths_chunk(rows)
+    assert frame["thscode"].to_list() == ["688220.SH"]
+    assert frame["currency"].to_list() == ["CNY"]
+    assert frame["interval"].to_list() == ["1d"]
+    assert frame["adjusted"].to_list() == ["none"]
+    assert frame["close_price"].to_list() == [72.1]
+    assert frame["date_ms"].to_list() == [sh_ms("2026-12-29")]
+
+
+def test_filter_gap_items_keeps_only_increment():
+    """批量窗口会取到缺口起点之前的已入库日期，_filter_gap_items 只留增量。"""
+    gap = mod.Gap("688220.SH", "sh.688220", "2026-12-29", "2026-12-30", "2026-12-28")
+    items = [
+        {"date_ms": sh_ms("2026-12-28"), "close_price": 68.6},   # 已入库，应剔除
+        {"date_ms": sh_ms("2026-12-29"), "close_price": 72.1},   # 增量
+        {"date_ms": sh_ms("2026-12-30"), "close_price": 72.41},  # 增量
+    ]
+    kept = mod._filter_gap_items(gap, items)
+    assert [it["date_ms"] for it in kept] == [sh_ms("2026-12-29"), sh_ms("2026-12-30")]
+
+
+def test_query_timeout_raises_on_slow_op():
+    """超时看门狗：超过阈值抛 TimeoutError（仅 Unix 主线程生效，Windows 退化为无超时）。"""
+    import signal as _signal
+
+    if not hasattr(_signal, "SIGALRM"):
+        pytest.skip("SIGALRM 仅 Unix；Windows 下 query_timeout 退化为无超时")
+    with pytest.raises(TimeoutError):
+        with mod.query_timeout(1):
+            mod.time.sleep(5)

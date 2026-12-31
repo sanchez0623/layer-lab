@@ -2,6 +2,16 @@
 
 > 何时读我：模拟盘/回测「日线不新鲜」「某标的日线停在 X 日」「新入池标的没数据」时。
 >
+> **当前线上生产路径（2026-12 起）**：宿主机 P0 cron（`0 21-23 * * 1-5`）跑
+> `deploy/ths_ingest_daily.sh` → `deploy/ths_ingest_daily.py`，写入
+> `/srv/data/quan/history/ths_daily_k_full.parquet` 并重建服务实读缓存
+> `ths_daily_quan.parquet`。2026-12-31 起日线抓取由 **baostock 改为 fuyao 行情 API**
+> （`/api/a-share/prices/historical-batch`，≤10 代码/请求，`adjust=none`，同
+> `X-api-key`），原因是 baostock 单票查询可无限挂起、占住 `/tmp/baostock.lock` 数天
+> （12-29 事故），而 fuyao 走 HTTPS + 显式超时、批量更快、且与既有 fuyao 交易日历
+> 同源。meta（index/stock_basic）仍用 baostock，但已加 `query_timeout` 看门狗；
+> `ths_ingest_daily.sh` 另有整轮 `timeout` 兜底（默认 50 分钟）。
+>
 > 事故：2026-12 阿里云 ECS 上，`/data/quan/history/daily.parquet` 里新入轮动池的 4 只票
 > （sh.688220 / sh.688766 / sz.301080 / sz.300750，均为 2026-12-02 选股新选入）日线**停在 12-03**，
 > 12-04 起缺失；而较早标的 sz.301205 日线完整到 12-10。依赖 `daily_history` 的策略加仓判定因此
