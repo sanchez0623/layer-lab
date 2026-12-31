@@ -383,12 +383,24 @@ def fetch_fuyao_batch(
     return out
 
 
+def _fuyao_window(gaps: Sequence[Gap]) -> tuple[int, int]:
+    """fuyao 闭区间窗口 ``[start, end]``（date_ms，含端点）。
+
+    fuyao 按 ``date_ms`` 闭区间精确匹配：``end`` 取缺口终点当天零点即可含当日 bar，
+    若再加 1 天跨到次日零点，fuyao 会返回 ``code=5003 Data source unavailable``
+    （2026-12-31 验证：end=sh_ms(12-31)+86400000 → 5003；end=sh_ms(12-31) → 成功）。
+    单票与批量共用，保证口径一致。
+    """
+    return min(sh_ms(g.start) for g in gaps), max(sh_ms(g.end) for g in gaps)
+
+
 def fetch_fuyao_single(gap: Gap) -> list[dict[str, Any]]:
     """单标的 fuyao 日线（批量失败时逐票降级）→ baostock-row 形状（复用 build_ths_frame）。"""
+    start_ms, end_ms = _fuyao_window([gap])
     url = FUYAO_HISTORICAL_URL.format(
         thscode=gap.thscode,
-        start=sh_ms(gap.start),
-        end=sh_ms(gap.end) + 86400000,
+        start=start_ms,
+        end=end_ms,
     )
     req = urllib.request.Request(url, headers=_fuyao_headers())
     with urllib.request.urlopen(req, timeout=FUYAO_HTTP_TIMEOUT) as resp:
@@ -634,8 +646,8 @@ def run_daily(args: argparse.Namespace) -> int:
             batch = chunk[j:j + FUYAO_BATCH_SIZE]
             # 批量共享窗口：各票缺口起点不同，取批内最小；逐票再按自身 gap.start 过滤，
             # 只保留真正增量（避免把已入库日期重复写入，破坏 (thscode,date_ms) 唯一）。
-            start_ms = min(sh_ms(g.start) for g in batch)
-            end_ms = max(sh_ms(g.end) for g in batch) + 86400000
+            # _fuyao_window 返回 fuyao 闭区间（end 不加 1 天，见函数注释）。
+            start_ms, end_ms = _fuyao_window(batch)
             try:
                 by_code = fetch_fuyao_batch([g.thscode for g in batch], start_ms, end_ms)
             except Exception as exc:  # noqa: BLE001 - 批失败逐票降级为单请求

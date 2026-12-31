@@ -124,6 +124,21 @@ def test_filter_gap_items_keeps_only_increment():
     assert [it["date_ms"] for it in kept] == [sh_ms("2026-12-29"), sh_ms("2026-12-30")]
 
 
+def test_fuyao_window_inclusive_end():
+    """fuyao 闭区间 [start,end]：end 取缺口终点当天零点（含当日 bar），不加 1 天。
+
+    回归：end=sh_ms(gap.end)+86400000 跨到次日零点，fuyao 返回 code=5003
+    Data source unavailable（2026-12-31 线上验证）。
+    """
+    gaps = [
+        mod.Gap("688220.SH", "sh.688220", "2026-12-29", "2026-12-31", "2026-12-28"),
+        mod.Gap("000001.SZ", "sz.000001", "2026-12-30", "2026-12-31", "2026-12-29"),
+    ]
+    start_ms, end_ms = mod._fuyao_window(gaps)
+    assert start_ms == sh_ms("2026-12-29")
+    assert end_ms == sh_ms("2026-12-31")  # 必须等于缺口终点零点，不得 +86400000
+
+
 def test_query_timeout_raises_on_slow_op():
     """超时看门狗：超过阈值抛 TimeoutError（仅 Unix 主线程生效，Windows 退化为无超时）。"""
     import signal as _signal
