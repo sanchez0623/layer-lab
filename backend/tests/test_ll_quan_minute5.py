@@ -5,6 +5,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 _SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "ll_quan_minute5.py"
 _spec = importlib.util.spec_from_file_location("ll_quan_minute5", _SCRIPT)
 assert _spec and _spec.loader
@@ -59,3 +61,17 @@ def test_merge_code_file_casts_old_int_volume(tmp_path):
     assert out.height == 2
     assert out["date"].to_list() == ["2026-12-03 15:00", "2026-12-17 15:00"]
     assert out["volume"].dtype == pl.Float64
+
+
+def test_query_timeout_raises_on_slow_op():
+    """超时看门狗：超过阈值抛 TimeoutError（仅 Unix 主线程生效，Windows 退化为无超时）。
+
+    回归：2026-12-31 事故——baostock 查询永久挂起、进程占锁数天。5m 槽同样需要看门狗。
+    """
+    import signal as _signal
+
+    if not hasattr(_signal, "SIGALRM"):
+        pytest.skip("SIGALRM 仅 Unix；Windows 下 query_timeout 退化为无超时")
+    with pytest.raises(TimeoutError):
+        with mod.query_timeout(1):
+            mod.time.sleep(5)

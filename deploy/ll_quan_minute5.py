@@ -17,8 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,6 +50,36 @@ M5_SCHEMA = {
 
 def log(msg: str) -> None:
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+# 单次 baostock 查询超时（秒），可用环境变量覆盖，默认 120s。
+# 2026-12-31 事故根因（与日线 ingest 相同漏洞）：某只票的查询永久挂起，进程占住
+# /tmp/baostock.lock 数天，日线与 5m 槽全部被挡。超时后抛 TimeoutError，进程退出
+# 释放锁（配合 .sh 的整轮 timeout 兜底，任何挂起最多占锁 RUN_TIMEOUT）。
+QUERY_TIMEOUT_SECONDS = int(os.environ.get("WB_QUAN5_QUERY_TIMEOUT", "120"))
+
+
+@contextmanager
+def query_timeout(seconds: int = QUERY_TIMEOUT_SECONDS):
+    """Linux 主线程超时守卫：``seconds`` 秒内未完成则抛 ``TimeoutError``。
+
+    仅在支持 ``SIGALRM`` 且处于主线程时启用；Windows / 子线程退化为无超时。
+    超时中断的是 baostock 的阻塞查询；调用方不捕获时异常向上传播、进程退出释放锁。
+    """
+    if not hasattr(signal, "SIGALRM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _on_timeout(signum, frame):  # noqa: ARG001
+        raise TimeoutError(f"baostock 查询超过 {seconds}s（疑似网络/服务端挂起）")
+
+    previous = signal.signal(signal.SIGALRM, _on_timeout)
+    try:
+        signal.alarm(seconds)
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def publish_json(path: Path, payload: dict[str, Any]) -> None:
@@ -195,10 +228,11 @@ def main() -> int:
             processed += 1
             if args.resume and processed <= start_at:
                 continue
-            rs = bs.query_history_k_data_plus(
-                bs_code, M5_FIELDS,
-                start_date=start, end_date=end, frequency="5", adjustflag="3",
-            )
+            with query_timeout():
+                rs = bs.query_history_k_data_plus(
+                    bs_code, M5_FIELDS,
+                    start_date=start, end_date=end, frequency="5", adjustflag="3",
+                )
             if rs.error_code != "0":
                 failed += 1
                 consecutive_failures += 1
