@@ -32,9 +32,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -60,7 +63,7 @@ from app.ths_schema import (  # noqa: E402
 _DEPLOY_DIR = Path(__file__).resolve().parent
 if str(_DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(_DEPLOY_DIR))
-from ingest_calendar import ensure_trade_calendar, resolve_target_end  # noqa: E402
+from ingest_calendar import ensure_trade_calendar, resolve_api_key, resolve_target_end  # noqa: E402
 
 HISTORY_DIR = Path("/srv/data/quan/history")
 DUMP = HISTORY_DIR / "ths_daily_k_full.parquet"
@@ -73,16 +76,67 @@ STOCK_BASIC = HISTORY_DIR / "stock_basic.parquet"
 INDEX_DAILY = HISTORY_DIR / "index_daily.parquet"
 CALENDAR = HISTORY_DIR / "trade_calendar.parquet"
 
-DAILY_FIELDS = "date,code,open,high,low,close,volume,amount"
 INDEX_FIELDS = "date,code,open,high,low,close,volume,amount"
 TENCENT_DAILY_URL = (
     "https://ifzq.gtimg.cn/appstock/app/fqkline/get"
     "?param={symbol},day,{start},{end},640,qfq"
 )
 
+# fuyao 行情 API（与 calendar_api / ingest_calendar 同一 key 源，见 resolve_api_key）。
+# 历史 K 线（单标的）与批量（≤10 代码）均走 HTTPS + 显式超时，adjust=none 与 THS
+# dump 的 adjusted=none 口径一致，不会像 baostock 那样阻塞挂起占锁（2026-12-31 事故）。
+FUYAO_HISTORICAL_URL = (
+    "https://fuyao.aicubes.cn/api/a-share/prices/historical"
+    "?thscode={thscode}&interval=1d&start={start}&end={end}&adjust=none"
+)
+FUYAO_BATCH_URL = (
+    "https://fuyao.aicubes.cn/api/a-share/prices/historical-batch"
+    "?thscodes={thscodes}&interval=1d&start={start}&end={end}&adjust=none"
+)
+FUYAO_HTTP_TIMEOUT = float(os.environ.get("WB_FUYAO_HTTP_TIMEOUT", "20"))
+FUYAO_BATCH_SIZE = 10  # fuyao 批量端点单次上限
+
+
+def _fuyao_headers() -> dict[str, str]:
+    key = resolve_api_key()
+    if not key:
+        raise RuntimeError("缺少 fuyao API Key（FUYAO_API_KEY / THS_API_KEY / fuyao_api_key 文件）")
+    return {"X-api-key": key}
+
 
 def log(msg: str) -> None:
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+# 单次 baostock 查询超时（秒），可用环境变量覆盖，默认 120s。
+# 2026-12-31 事故根因：某只票的查询永久挂起，整轮 ingest 卡死并占住 /tmp/baostock.lock
+# 数天，后续所有日线/5m 槽全部被挡（只打「会话锁被占」）。超时后抛 TimeoutError，
+# 主循环捕获、标记该票失败、重登并继续——单票挂起不再拖垮整轮、不再占锁数天。
+QUERY_TIMEOUT_SECONDS = int(os.environ.get("WB_THS_QUERY_TIMEOUT", "120"))
+
+
+@contextmanager
+def query_timeout(seconds: int = QUERY_TIMEOUT_SECONDS):
+    """Linux 主线程超时守卫：``seconds`` 秒内未完成则抛 ``TimeoutError``。
+
+    仅在支持 ``SIGALRM`` 且处于主线程时启用；Windows / 子线程退化为无超时，
+    不阻断脚本其它运行方式。超时中断的是 baostock 的阻塞查询（meta 路径仍用
+    baostock）；调用方不捕获时异常向上传播、进程退出释放锁，下一整点槽重试。
+    """
+    if not hasattr(signal, "SIGALRM") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _on_timeout(signum, frame):  # noqa: ARG001
+        raise TimeoutError(f"baostock 查询超过 {seconds}s（疑似网络/服务端挂起）")
+
+    previous = signal.signal(signal.SIGALRM, _on_timeout)
+    try:
+        signal.alarm(seconds)
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 @dataclass(frozen=True)
@@ -305,40 +359,97 @@ def bs_logout(bs) -> None:
         pass
 
 
-def fetch_gap(bs, gap: Gap) -> list[dict[str, Any]]:
-    """单票单会话串行拉取不复权日线（adjustflag=3，与 THS adjusted=none 逐字节一致）。"""
-    rs = bs.query_history_k_data_plus(
-        gap.bs_code, DAILY_FIELDS,
-        start_date=gap.start, end_date=gap.end,
-        frequency="d", adjustflag="3",
+def fetch_fuyao_batch(
+    thscodes: list[str], start_ms: int, end_ms: int,
+) -> dict[str, list[dict[str, Any]]]:
+    """fuyao 批量历史 K 线（≤10 代码，adjust=none 不复权）→ {thscode: [item]}。
+
+    HTTP 自带超时（``FUYAO_HTTP_TIMEOUT``），不会像 baostock 那样永久挂起占住会话锁
+    （2026-12-31 事故根因）；单组失败/无记录返回空列表，由调用方按缺口过滤。
+    """
+    url = FUYAO_BATCH_URL.format(
+        thscodes=",".join(thscodes), start=start_ms, end=end_ms,
     )
-    if rs.error_code != "0":
-        raise RuntimeError(f"baostock 查询 {gap.bs_code} 失败: {rs.error_msg}")
-    fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
+    req = urllib.request.Request(url, headers=_fuyao_headers())
+    with urllib.request.urlopen(req, timeout=FUYAO_HTTP_TIMEOUT) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if int(payload.get("code", -1)) != 0:
+        raise RuntimeError(
+            f"fuyao 批量历史 K 线失败: code={payload.get('code')} message={payload.get('message')}"
+        )
+    out: dict[str, list[dict[str, Any]]] = {}
+    for group in (payload.get("data") or {}).get("item") or []:
+        out[str(group.get("thscode"))] = list(group.get("item") or [])
+    return out
+
+
+def fetch_fuyao_single(gap: Gap) -> list[dict[str, Any]]:
+    """单标的 fuyao 日线（批量失败时逐票降级）→ baostock-row 形状（复用 build_ths_frame）。"""
+    url = FUYAO_HISTORICAL_URL.format(
+        thscode=gap.thscode,
+        start=sh_ms(gap.start),
+        end=sh_ms(gap.end) + 86400000,
+    )
+    req = urllib.request.Request(url, headers=_fuyao_headers())
+    with urllib.request.urlopen(req, timeout=FUYAO_HTTP_TIMEOUT) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if int(payload.get("code", -1)) != 0:
+        raise RuntimeError(
+            f"fuyao 历史 K 线 {gap.thscode} 失败: code={payload.get('code')} message={payload.get('message')}"
+        )
+    items = (payload.get("data") or {}).get("item") or []
+    return _fuyao_items_to_rows(gap.thscode, items)
+
+
+def _filter_gap_items(gap: Gap, items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """只保留 ``gap.start`` 起（含）的增量行。
+
+    批量端点共享窗口会取到各票缺口起点之前（已入库）的日期；这里按自身缺口起点过滤，
+    避免把已入库日期重复写入，破坏 ``(thscode, date_ms)`` 唯一与行数守恒校验。
+    """
+    start_ms = sh_ms(gap.start)
+    return [it for it in items if int(it["date_ms"]) >= start_ms]
+
+
+def _fuyao_items_to_rows(thscode: str, items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """fuyao K 线项（date_ms/open_price/...）→ baostock-row 形状。
+
+    复用 ``build_ths_frame``（quan schema → THS schema），保证与 baostock 增量走同一
+    列映射（架构原则 1）；``adjust=none`` 与 THS dump ``adjusted=none`` 口径一致。
+    """
     rows: list[dict[str, Any]] = []
-    while rs.next():
-        row = dict(zip(fields, rs.get_row_data()))
-        if not row.get("close") or float(row["close"]) <= 0:
+    for it in items:
+        if not it.get("close_price") or float(it["close_price"]) <= 0:
             continue
-        rows.append(row)
+        rows.append({
+            "code": thscode,
+            "date": ms_to_day(int(it["date_ms"])),
+            "open": str(it.get("open_price") or 0),
+            "high": str(it.get("high_price") or 0),
+            "low": str(it.get("low_price") or 0),
+            "close": str(it.get("close_price") or 0),
+            "volume": str(it.get("volume") or 0),
+            "amount": str(it.get("turnover") or 0),
+        })
     return rows
 
 
 def fetch_index_baostock(bs, standard: str, start: str, end: str) -> list[dict[str, Any]]:
-    rs = bs.query_history_k_data_plus(
-        standard, INDEX_FIELDS,
-        start_date=start, end_date=end, frequency="d", adjustflag="3",
-    )
-    if rs.error_code != "0":
-        raise RuntimeError(f"baostock 指数 {standard} 失败: {rs.error_msg}")
-    fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
-    rows: list[dict[str, Any]] = []
-    while rs.next():
-        row = dict(zip(fields, rs.get_row_data()))
-        if not row.get("close") or float(row["close"]) <= 0:
-            continue
-        rows.append(row)
-    return rows
+    with query_timeout():
+        rs = bs.query_history_k_data_plus(
+            standard, INDEX_FIELDS,
+            start_date=start, end_date=end, frequency="d", adjustflag="3",
+        )
+        if rs.error_code != "0":
+            raise RuntimeError(f"baostock 指数 {standard} 失败: {rs.error_msg}")
+        fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
+        rows: list[dict[str, Any]] = []
+        while rs.next():
+            row = dict(zip(fields, rs.get_row_data()))
+            if not row.get("close") or float(row["close"]) <= 0:
+                continue
+            rows.append(row)
+        return rows
 
 
 def fetch_index_tencent(symbol: str, start: str, end: str) -> list[list[Any]]:
@@ -398,7 +509,8 @@ def update_stock_basic(bs, history_dir: Path, target_end: str) -> dict[str, Any]
     """刷新 stock_basic：query_all_stock 在市快照 → 保留 list_date、刷新 name/st、标 delisted。"""
     path = history_dir / "stock_basic.parquet"
     old = pl.read_parquet(path)
-    rs = bs.query_all_stock(day=target_end)
+    with query_timeout():
+        rs = bs.query_all_stock(day=target_end)
     if rs.error_code != "0":
         raise RuntimeError(f"baostock query_all_stock 失败: {rs.error_msg}")
     rows = []
@@ -510,36 +622,50 @@ def run_daily(args: argparse.Namespace) -> int:
     if start_at:
         log(f"从游标续跑，跳过前 {start_at} 只")
 
-    bs = bs_login()
     parts: list[Path] = []
     added_rows = 0
     processed = 0
     failed = 0
     t0 = time.perf_counter()
-    try:
-        for idx in range(0, len(gaps), args.chunk):
-            chunk = gaps[idx:idx + args.chunk]
-            rows: list[dict[str, Any]] = []
-            for gap in chunk:
+    for idx in range(0, len(gaps), args.chunk):
+        chunk = gaps[idx:idx + args.chunk]
+        rows: list[dict[str, Any]] = []
+        for j in range(0, len(chunk), FUYAO_BATCH_SIZE):
+            batch = chunk[j:j + FUYAO_BATCH_SIZE]
+            # 批量共享窗口：各票缺口起点不同，取批内最小；逐票再按自身 gap.start 过滤，
+            # 只保留真正增量（避免把已入库日期重复写入，破坏 (thscode,date_ms) 唯一）。
+            start_ms = min(sh_ms(g.start) for g in batch)
+            end_ms = max(sh_ms(g.end) for g in batch) + 86400000
+            try:
+                by_code = fetch_fuyao_batch([g.thscode for g in batch], start_ms, end_ms)
+            except Exception as exc:  # noqa: BLE001 - 批失败逐票降级为单请求
+                if failed <= 10:
+                    log(f"WARN fuyao 批量失败（{len(batch)} 票）: {exc}，降级逐票")
+                for gap in batch:
+                    processed += 1
+                    if args.resume and processed <= start_at:
+                        continue
+                    try:
+                        rows.extend(fetch_fuyao_single(gap))
+                    except Exception as exc2:  # noqa: BLE001 - 单票失败不拖垮整轮
+                        failed += 1
+                        if failed <= 10:
+                            log(f"WARN 拉取失败 {gap.thscode}: {exc2}")
+                continue
+            for gap in batch:
                 processed += 1
                 if args.resume and processed <= start_at:
                     continue
-                try:
-                    rows.extend(fetch_gap(bs, gap))
-                except Exception as exc:  # noqa: BLE001 - 单票失败不拖垮整轮
-                    failed += 1
-                    if failed <= 10:
-                        log(f"WARN 拉取失败 {gap.bs_code}: {exc}")
-            frame = build_ths_chunk(rows)
-            part = write_chunk_part(frame, append_dir, idx // args.chunk)
-            if part is not None:
-                parts.append(part)
-                added_rows += frame.height
-            write_cursor(Path(args.cursor), processed, target_end=target_end, added_rows=added_rows)
-            log(f"chunk {idx // args.chunk + 1}/{(len(gaps) + args.chunk - 1) // args.chunk}: "
-                f"processed={processed}/{len(gaps)} added={added_rows} elapsed={time.perf_counter() - t0:.0f}s")
-    finally:
-        bs_logout(bs)
+                items = _filter_gap_items(gap, by_code.get(gap.thscode, []))
+                rows.extend(_fuyao_items_to_rows(gap.thscode, items))
+        frame = build_ths_chunk(rows)
+        part = write_chunk_part(frame, append_dir, idx // args.chunk)
+        if part is not None:
+            parts.append(part)
+            added_rows += frame.height
+        write_cursor(Path(args.cursor), processed, target_end=target_end, added_rows=added_rows)
+        log(f"chunk {idx // args.chunk + 1}/{(len(gaps) + args.chunk - 1) // args.chunk}: "
+            f"processed={processed}/{len(gaps)} added={added_rows} elapsed={time.perf_counter() - t0:.0f}s")
 
     if failed:
         log(f"WARN 共 {failed} 票拉取失败（停牌/退市/接口瞬断），已跳过")
