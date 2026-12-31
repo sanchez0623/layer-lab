@@ -306,6 +306,22 @@ def main() -> int:
         except (OSError, ValueError, TypeError):
             start_at = 0
 
+    # baostock 一次性可用性探测：深缺口需要 baostock，但 baostock 反复连接/挂起会被临时
+    # 封 IP（实测「黑名单用户」），且单次 login 失败可耗时 ~70s。若探测失败，本轮深缺口
+    # 全部快速跳过并计入 failed（→ INCOMPLETE，保留待 baostock 恢复），避免 58 个深缺口
+    # 逐个慢登录拖垮/撞上整轮超时。
+    has_baostock_gaps = any(not tencent_covers(s, e, open_days) for _, _, s, e in gaps)
+    baostock_ok = True
+    if has_baostock_gaps:
+        try:
+            with query_timeout(60):
+                _probe = _baostock_login(pending)
+            _probe.logout()
+            log("baostock 可用，深缺口走 baostock")
+        except Exception as exc:  # noqa: BLE001 - 探测失败即不可用
+            baostock_ok = False
+            log(f"baostock 不可用（{exc}），本轮深缺口全部跳过（保留待 baostock 恢复）")
+
     t0 = time.perf_counter()
     processed = 0
     added = 0
@@ -331,6 +347,9 @@ def main() -> int:
                     log(f"腾讯 {code} 拉取失败: {exc}")
                     continue
             else:
+                if not baostock_ok:
+                    failed += 1
+                    continue  # 探测已确认 baostock 不可用：快速跳过（计入 failed，保留待恢复）
                 # 深缺口（>6 个交易日）：仍走 baostock（一次性深度历史回填）。
                 # query_timeout 超时直接向上抛 → 进程退出，释放 /tmp/baostock.lock；
                 # 登录失败/会话异常只记数（baostock 被封时不拖垮腾讯增量部分）。
