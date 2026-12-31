@@ -297,7 +297,12 @@ def main() -> int:
     start_at = 0
     if args.resume and cursor.exists():
         try:
-            start_at = int(json.loads(cursor.read_text(encoding="utf-8")).get("processed", 0))
+            cur = json.loads(cursor.read_text(encoding="utf-8"))
+            # 仅当缺口列表未变（同一轮中断续跑）才按位置跳过；跨轮 gaps 已按最新
+            # max_dates 重算（已补齐的票不再是缺口），此时从 0 起，否则会把上一轮
+            # INCOMPLETE 的剩余缺口全部误跳过（永久丢失）。
+            if cur.get("total") == len(gaps):
+                start_at = int(cur.get("processed", 0))
         except (OSError, ValueError, TypeError):
             start_at = 0
 
@@ -327,14 +332,23 @@ def main() -> int:
                     continue
             else:
                 # 深缺口（>6 个交易日）：仍走 baostock（一次性深度历史回填）。
-                # query_timeout 超时直接向上抛 → 进程退出，释放 /tmp/baostock.lock。
-                if bs is None:
-                    bs = _baostock_login(pending)
-                with query_timeout():
-                    rs = bs.query_history_k_data_plus(
-                        bs_code, M5_FIELDS,
-                        start_date=start, end_date=end, frequency="5", adjustflag="3",
-                    )
+                # query_timeout 超时直接向上抛 → 进程退出，释放 /tmp/baostock.lock；
+                # 登录失败/会话异常只记数（baostock 被封时不拖垮腾讯增量部分）。
+                try:
+                    if bs is None:
+                        with query_timeout():
+                            bs = _baostock_login(pending)
+                    with query_timeout():
+                        rs = bs.query_history_k_data_plus(
+                            bs_code, M5_FIELDS,
+                            start_date=start, end_date=end, frequency="5", adjustflag="3",
+                        )
+                except TimeoutError:
+                    raise  # 挂起：进程退出释放锁，下一整点槽自动重试
+                except Exception as exc:  # noqa: BLE001 - 登录失败/会话失效只计数
+                    failed += 1
+                    log(f"baostock {code} 查询失败: {exc}")
+                    continue
                 if rs.error_code != "0":
                     failed += 1
                     consecutive_failures += 1
