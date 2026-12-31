@@ -751,19 +751,22 @@ def run_meta(args: argparse.Namespace) -> int:
     open_days = getattr(args, "open_days", None) or ensure_trade_calendar(
         history_dir / "trade_calendar.parquet", data_dir=history_dir.parent)
     target_end = args.target_end or resolve_target_end(open_days)
-    bs = bs_login()
+    bs = None
     try:
         # meta 仍走 baostock（fuyao 的 stock-basics 端点在「敬请期待」）；baostock 在
         # 当日收盘后可能尚未发布全市场快照（实测 query_all_stock(当日)=0 行、前一日
-        # 挂起），导致整轮 rc=1。daily 数据已独立发布，这里把 index/stock_basic 的
-        # 刷新失败降级为 WARN（保留旧数据），不让 baostock 不稳拖垮整轮。
+        # 挂起），且反复连接会被临时封 IP（实测「黑名单用户」），导致整轮 rc=1。
+        # daily 数据已独立发布，这里把 login/index/stock_basic 的失败降级为 WARN
+        # （保留上次数据），不让 baostock 不稳拖垮整轮。
+        bs = bs_login()
         idx = update_index_daily(bs, history_dir, target_end)
         basic = update_stock_basic(bs, history_dir, target_end)
     except Exception as exc:  # noqa: BLE001 - meta 失败不拖垮 daily
-        log(f"WARN meta（index/stock_basic）刷新失败，保留上次数据: {exc}")
+        log(f"WARN meta（login/index/stock_basic）刷新失败，保留上次数据: {exc}")
         return 0
     finally:
-        bs_logout(bs)
+        if bs is not None:
+            bs_logout(bs)
     factors = check_factors(history_dir, Path(args.factors_source) if args.factors_source else None, target_end)
     state_path = Path(args.state)
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
