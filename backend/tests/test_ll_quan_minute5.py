@@ -39,6 +39,43 @@ def test_to_bs_code():
     assert mod.to_bs_code("430047") is None
 
 
+def test_tencent_symbol():
+    assert mod.tencent_symbol("688220") == "sh688220"
+    assert mod.tencent_symbol("000001") == "sz000001"
+    assert mod.tencent_symbol("430047") is None
+
+
+def test_parse_tencent_row():
+    row = ["202612291500", "71.91", "72.10", "72.10", "71.91", "95826"]
+    got = mod.parse_tencent_row(row, "688220")
+    assert got == {
+        "code": "688220", "date": "2026-12-29 15:00",
+        "open": 71.91, "high": 72.10, "low": 71.91, "close": 72.10,
+        "volume": 95826.0, "amount": 72.10 * 95826,
+    }
+
+
+def test_parse_tencent_row_skips_invalid():
+    # 坏时间戳 → None
+    assert mod.parse_tencent_row(["20261229150000", "1", "2", "3", "4", "5"], "688220") is None
+    # 非正价格（停牌/无效）→ None
+    assert mod.parse_tencent_row(["202612291500", "0", "0", "0", "0", "0"], "688220") is None
+    # 行太短 → None
+    assert mod.parse_tencent_row(["202612291500", "1", "2"], "688220") is None
+
+
+def test_tencent_covers_window():
+    open_days = ["2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28",
+                 "2026-12-29", "2026-12-30", "2026-12-31"]
+    # 3 个交易日（144 根）≤ 320 → 腾讯
+    assert mod.tencent_covers("2026-12-29", "2026-12-31", open_days) is True
+    # 6 个交易日（288 根）≤ 320 → 腾讯
+    assert mod.tencent_covers("2026-12-24", "2026-12-31", open_days) is True
+    # 7 个交易日（336 根）> 320 → 回落 baostock
+    assert mod.tencent_covers("2026-12-23", "2026-12-31", open_days) is False
+    assert mod.gap_bar_count("2026-12-29", "2026-12-31", open_days) == 144
+
+
 def test_merge_code_file_casts_old_int_volume(tmp_path):
     """旧 5m 文件 volume/amount 为 Int64，新增 baostock 行是 Float64，合并须兼容。"""
     import polars as pl

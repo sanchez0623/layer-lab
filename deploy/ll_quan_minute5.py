@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""5 分钟线 baostock 增量补齐（独立「5m 夜」槽，宿主机 python3.11）。
+"""5 分钟线增量补齐（独立「5m 夜」槽，宿主机 python3.11）。
 
-与 ``deploy/ths_ingest_daily.py``（日线 THS 主链）解耦：两槽各自独立 flock 防重入，
-不共用长会话锁；若同窗重叠则由后启动者快速退出并写 pending 文件，次日优先补。
-baostock 本身禁止并发 login，故本脚本内部仍全程单会话串行。
+增量缺口（≤6 个交易日）走**腾讯 mkline m5**（显式 15s 超时、不依赖 baostock、
+不会挂起/被封 IP）；超深缺口（>6 个交易日）仍回落 baostock（一次性深度历史回填，
+包 query_timeout 看门狗）。两槽各自独立 flock 防重入，不共用长会话锁；若同窗重叠
+则由后启动者快速退出并写 pending 文件，次日优先补。
 
 单 parquet 文件 ``minute5/{code}.parquet`` 的 schema：
     code,date("YYYY-MM-DD HH:mm"),open,high,low,close,volume,amount
+（腾讯无成交额，amount 按实时路径同口径 close*volume；bar 按结束时刻标注，
+首根 09:35/末根 15:00，与 baostock 标签约定一致。）
 
 用法：
     /usr/bin/python3.11 deploy/ll_quan_minute5.py --dry-run
@@ -22,7 +25,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,14 @@ M5_SCHEMA = {
     "open": pl.Float64, "high": pl.Float64, "low": pl.Float64, "close": pl.Float64,
     "volume": pl.Float64, "amount": pl.Float64,
 }
+
+# 腾讯 mkline m5：单次最多返回 320 根（≈6 个交易日），无起始参数；bar 按结束时刻标注
+# （首根 09:35、末根 15:00，与 baostock 标签约定一致，实测核对过）。
+# 增量缺口（≤6 个交易日）走腾讯，彻底摆脱 baostock 挂起/拉黑；深缺口仍回落 baostock。
+TENCENT_M5_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m5,,{count}"
+TENCENT_M5_TIMEOUT = float(os.environ.get("WB_TENCENT_M5_TIMEOUT", "15"))
+TENCENT_M5_MAX_BARS = 320
+BARS_PER_DAY = 48  # 09:35..11:30 + 13:05..15:00
 
 
 def log(msg: str) -> None:
@@ -161,6 +172,82 @@ def to_bs_code(code6: str) -> str | None:
     return "sz." + code6
 
 
+def tencent_symbol(code6: str) -> str | None:
+    """6 位代码 → 腾讯 symbol（sh688220 / sz000001）；北交所不支持返回 None。"""
+    bs_code = to_bs_code(code6)
+    return bs_code.replace(".", "") if bs_code else None
+
+
+def parse_tencent_row(row: list, code6: str) -> dict[str, Any] | None:
+    """腾讯 mkline m5 行 → 单文件 schema。
+
+    腾讯行约定：row[0]=时间"YYYYMMDDHHMM"（结束时刻，首根 09:35/末根 15:00）、
+    row[1]=open、row[2]=close、row[3]=high、row[4]=low、row[5]=volume。
+    无成交额，按实时路径同口径 amount=close*volume（backend/app/market.py:647）。
+    """
+    try:
+        ts = datetime.strptime(str(row[0]), "%Y%m%d%H%M")
+    except ValueError:
+        return None
+    try:
+        open_ = float(row[1]); close = float(row[2])
+        high = float(row[3]); low = float(row[4]); volume = float(row[5])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if min(open_, high, low, close) <= 0:
+        return None
+    return {
+        "code": code6, "date": ts.strftime("%Y-%m-%d %H:%M"),
+        "open": open_, "high": high, "low": low, "close": close,
+        "volume": volume, "amount": close * volume,
+    }
+
+
+def fetch_tencent_5m(code6: str) -> list[dict[str, Any]]:
+    """拉最近 320 根 5m（腾讯 mkline m5，显式 15s 超时不挂），解析为单文件 schema。"""
+    import urllib.request
+    symbol = tencent_symbol(code6)
+    if symbol is None:
+        raise ValueError(f"腾讯 5m 不支持 {code6}")
+    url = TENCENT_M5_URL.format(symbol=symbol, count=TENCENT_M5_MAX_BARS)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=TENCENT_M5_TIMEOUT) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if payload.get("code") != 0:
+        raise ValueError(f"腾讯5分钟K线返回错误: {payload.get('msg')}")
+    rows = payload.get("data", {}).get(symbol, {}).get("m5", [])
+    out = []
+    for row in rows:
+        parsed = parse_tencent_row(row, code6)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def gap_bar_count(start: str, end: str, open_days: list[str]) -> int:
+    """缺口覆盖的 5 分钟 bar 数（交易日 × 48 根粗算，判腾讯窗口够不够）。"""
+    return sum(1 for d in open_days if start <= d <= end) * BARS_PER_DAY
+
+
+def tencent_covers(start: str, end: str, open_days: list[str]) -> bool:
+    """增量缺口是否落在腾讯 320 根窗口内（≤6 个交易日）；深缺口回落 baostock。
+
+    前提：``end`` 为最近已收盘交易日（resolve_target_end），故 [start,end] ≤6 个
+    交易日必然落在腾讯返回的「最近 320 根」内。
+    """
+    return gap_bar_count(start, end, open_days) <= TENCENT_M5_MAX_BARS
+
+
+def _baostock_login(pending: Path):
+    """登录 baostock；失败写 pending 并抛错（仅深缺口才需要，纯腾讯增量完全不碰）。"""
+    import baostock as bs
+    lg = bs.login()
+    if lg.error_code != "0":
+        pending.write_text(json.dumps({"reason": "login_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
+        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
+    return bs
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="5 分钟线 baostock 增量补齐")
     p.add_argument("--history-dir", default=str(HISTORY_DIR))
@@ -196,6 +283,8 @@ def main() -> int:
     span = f"{open_days[0]}..{open_days[-1]}" if open_days else "空"
     log(f"target_end={target_end}（日历覆盖 {span}）codes={len(codes)} gaps={len(gaps)}")
     if args.dry_run:
+        tc = sum(1 for _, _, s, e in gaps if tencent_covers(s, e, open_days))
+        log(f"dry-run: gaps={len(gaps)} tencent(增量≤6日)={tc} baostock(深缺口)={len(gaps) - tc}")
         return 0
     if state.exists() and not cursor.exists():
         try:
@@ -212,49 +301,59 @@ def main() -> int:
         except (OSError, ValueError, TypeError):
             start_at = 0
 
-    import baostock as bs  # noqa: PLC0415
-    lg = bs.login()
-    if lg.error_code != "0":
-        pending.write_text(json.dumps({"reason": "login_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
-        raise RuntimeError(f"baostock 登录失败: {lg.error_msg}")
-
     t0 = time.perf_counter()
     processed = 0
     added = 0
     failed = 0
     consecutive_failures = 0
+    tencent_used = 0
+    baostock_used = 0
+    bs = None  # 懒登录：仅当有需要 baostock 的深缺口才登录（纯增量缺口全走腾讯时完全不碰 baostock）
     try:
         for code, bs_code, start, end in gaps:
             processed += 1
             if args.resume and processed <= start_at:
                 continue
-            with query_timeout():
-                rs = bs.query_history_k_data_plus(
-                    bs_code, M5_FIELDS,
-                    start_date=start, end_date=end, frequency="5", adjustflag="3",
-                )
-            if rs.error_code != "0":
-                failed += 1
-                consecutive_failures += 1
-                if consecutive_failures >= 5:
-                    log(f"连续 {consecutive_failures} 次查询失败（{rs.error_msg}），重新登录 baostock")
-                    try:
-                        bs.logout()
-                    except Exception:  # noqa: BLE001 - 旧会话可能已失效
-                        pass
-                    lg = bs.login()
-                    if lg.error_code != "0":
-                        pending.write_text(json.dumps({"reason": "relogin_failed", "error": lg.error_msg}, ensure_ascii=False), encoding="utf-8")
-                        raise RuntimeError(f"baostock 重新登录失败: {lg.error_msg}")
-                    consecutive_failures = 0
-                continue
-            consecutive_failures = 0
-            fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
-            rows = []
-            while rs.next():
-                parsed = parse_baostock_row(dict(zip(fields, rs.get_row_data())))
-                if parsed is not None:
-                    rows.append(parsed)
+            use_tencent = tencent_covers(start, end, open_days)
+            rows: list[dict[str, Any]] = []
+            if use_tencent:
+                # 增量缺口（≤6 个交易日）：腾讯 mkline m5，显式 15s 超时不挂，不依赖 baostock。
+                try:
+                    rows = [r for r in fetch_tencent_5m(code) if start <= r["date"][:10] <= end]
+                    tencent_used += 1
+                except Exception as exc:  # noqa: BLE001 - 腾讯单票失败只计数；保留 cursor 供 --resume 重试
+                    failed += 1
+                    log(f"腾讯 {code} 拉取失败: {exc}")
+                    continue
+            else:
+                # 深缺口（>6 个交易日）：仍走 baostock（一次性深度历史回填）。
+                # query_timeout 超时直接向上抛 → 进程退出，释放 /tmp/baostock.lock。
+                if bs is None:
+                    bs = _baostock_login(pending)
+                with query_timeout():
+                    rs = bs.query_history_k_data_plus(
+                        bs_code, M5_FIELDS,
+                        start_date=start, end_date=end, frequency="5", adjustflag="3",
+                    )
+                if rs.error_code != "0":
+                    failed += 1
+                    consecutive_failures += 1
+                    if consecutive_failures >= 5:
+                        log(f"连续 {consecutive_failures} 次查询失败（{rs.error_msg}），重新登录 baostock")
+                        try:
+                            bs.logout()
+                        except Exception:  # noqa: BLE001 - 旧会话可能已失效
+                            pass
+                        bs = _baostock_login(pending)
+                        consecutive_failures = 0
+                    continue  # 保留 cursor → --resume 重试
+                consecutive_failures = 0
+                baostock_used += 1
+                fields = rs.fields.split(",") if isinstance(rs.fields, str) else list(rs.fields)
+                while rs.next():
+                    parsed = parse_baostock_row(dict(zip(fields, rs.get_row_data())))
+                    if parsed is not None:
+                        rows.append(parsed)
             if rows:
                 inc = pl.DataFrame(rows, schema=M5_SCHEMA)
                 added += merge_code_file(m5_dir / f"{code}.parquet", inc)
@@ -263,9 +362,10 @@ def main() -> int:
                                       "added": added, "target_end": target_end,
                                       "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")})
                 log(f"processed={processed}/{len(gaps)} added={added} failed={failed} "
-                    f"elapsed={time.perf_counter() - t0:.0f}s")
+                    f"elapsed={time.perf_counter() - t0:.0f}s (tencent={tencent_used} baostock={baostock_used})")
     finally:
-        bs.logout()
+        if bs is not None:
+            bs.logout()
 
     if failed == 0:
         cursor.unlink(missing_ok=True)
