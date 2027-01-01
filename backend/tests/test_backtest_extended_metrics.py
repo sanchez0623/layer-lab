@@ -7,7 +7,10 @@
   从未水下、期末仍处水下、空曲线兜底；
 - ``performance_metrics`` 三个新键一并返回：``xirr_annualized`` / ``robustness`` /
   ``underwater``，稳健性版本同时剔除「最大 3 笔盈利」+「最大 3 笔亏损」轮次后重算；
-- 旧报告（metrics 缺三键）GET 详情时按权益曲线补算；robustness 一律按当前口径重算刷新。
+- XIRR 提现口径回归：有逐笔提现明细时期末现金流用剩余权益 final_equity（提现只按
+  提现日计一次）；无逐笔明细但 total_withdrawn>0 时用 adjusted_final 兜底；无提现不变；
+- 旧报告（metrics 缺三键）GET 详情时按权益曲线补算；xirr_annualized 与 robustness
+  一律按当前口径重算刷新。
 """
 
 from __future__ import annotations
@@ -73,6 +76,82 @@ def test_xirr_negative_return_is_negative():
     """亏损账户：期末回流低于投入，XIRR 为负。"""
     flows = [("2025-01-01", -1_000_000.0), ("2026-01-01", 800_000.0)]
     assert xirr_annualized(flows) == pytest.approx(-0.20, abs=1e-6)
+
+
+# ------------------------------------------- XIRR 提现口径回归 ----
+
+def test_performance_metrics_xirr_with_withdrawals_uses_final_equity():
+    """有逐笔提现明细：XIRR 期末用剩余权益 final_equity，提现只按提现日计一次。
+
+    期初 100 万，半年后提现 20 万（盈利出金），年末剩余权益 90 万。
+    新口径现金流 = [(-100 万, 期初), (+20 万, 提现日), (+90 万, 期末)]；
+    旧口径期末误用 adjusted_final=110 万（已把提现加回），同一笔 20 万被计两次。
+    """
+    curve = [
+        _point("2025-01-01", 1_000_000.0),
+        _point("2025-07-01", 1_000_000.0),
+        _point("2026-01-01", 900_000.0),
+    ]
+    withdrawals = [{"date": "2025-07-01", "amount": 200_000.0, "period_profit": 200_000.0}]
+    metrics = performance_metrics(
+        curve, 1_000_000.0, [], [], total_fees=0.0, t_net_profit=0.0,
+        max_invested=1_000_000.0, max_float_loss=0.0, buy_hold_return=0.0,
+        total_withdrawn=200_000.0, withdrawn_count=1, withdrawals=withdrawals,
+    )
+    expected_new = xirr_annualized([
+        ("2025-01-01", -1_000_000.0),
+        ("2025-07-01", 200_000.0),
+        ("2026-01-01", 900_000.0),
+    ])
+    old_double_counted = xirr_annualized([
+        ("2025-01-01", -1_000_000.0),
+        ("2025-07-01", 200_000.0),
+        ("2026-01-01", 1_100_000.0),
+    ])
+    assert metrics["xirr_annualized"] == pytest.approx(expected_new)
+    assert metrics["xirr_annualized"] != pytest.approx(old_double_counted)
+    # 提现被计两次会把 XIRR 抬高，新口径必须严格低于旧口径。
+    assert metrics["xirr_annualized"] < old_double_counted
+    # 顶层收益口径仍把盈利出金加回（钱已落袋），不受 XIRR 口径影响。
+    assert metrics["profit_withdrawn"] == pytest.approx(200_000.0)
+    assert metrics["net_profit"] == pytest.approx(100_000.0)
+
+
+@pytest.mark.parametrize("withdrawals", [None, []])
+def test_performance_metrics_xirr_falls_back_to_adjusted_final_without_details(withdrawals):
+    """无逐笔提现明细但 total_withdrawn>0：期末用 adjusted_final 兜底，提现不丢失。
+
+    期初 100 万，年末剩余权益 90 万，另有 20 万提现无日期可入流。
+    只能并入期末：[-100 万, +110 万] → 年化 10%；若误用 final_equity 会变成 -10%。
+    """
+    curve = [_point("2025-01-01", 1_000_000.0), _point("2026-01-01", 900_000.0)]
+    metrics = performance_metrics(
+        curve, 1_000_000.0, [], [], total_fees=0.0, t_net_profit=0.0,
+        max_invested=1_000_000.0, max_float_loss=0.0, buy_hold_return=0.0,
+        total_withdrawn=200_000.0, withdrawn_count=1, withdrawals=withdrawals,
+    )
+    assert metrics["xirr_annualized"] == pytest.approx(
+        xirr_annualized([("2025-01-01", -1_000_000.0), ("2026-01-01", 1_100_000.0)])
+    )
+    assert metrics["xirr_annualized"] == pytest.approx(0.10, abs=1e-6)
+    # 若兜底误用 final_equity（90 万），XIRR 会变成 -10%，提现就被丢了。
+    assert metrics["xirr_annualized"] != pytest.approx(-0.10, abs=1e-6)
+
+
+def test_performance_metrics_xirr_unchanged_without_withdrawals():
+    """无提现：XIRR 仍为期初 -initial_cash 与期末 +final_equity 两点年化，与修复前一致。"""
+    curve = [
+        _point("2025-01-01", 1_000_000.0),
+        _point("2025-07-01", 1_050_000.0),
+        _point("2026-01-01", 1_100_000.0),
+    ]
+    metrics = _metrics(curve, [])
+    assert metrics["xirr_annualized"] == pytest.approx(
+        xirr_annualized([("2025-01-01", -1_000_000.0), ("2026-01-01", 1_100_000.0)])
+    )
+    assert metrics["xirr_annualized"] == pytest.approx(0.10, abs=1e-6)
+    # 无出金时 XIRR 与时间加权两点年化相同。
+    assert metrics["xirr_annualized"] == pytest.approx(metrics["annualized_return"], abs=1e-9)
 
 
 # -------------------------------------------------------- underwater ----
@@ -259,8 +338,8 @@ def test_old_report_backfills_extended_metrics_on_read(api):
     assert body["metrics"]["underwater"]["currently_underwater"] is True
 
 
-def test_new_report_keeps_persisted_extended_metrics(api):
-    """读取端点对 xirr/underwater 等用 setdefault 不覆盖；robustness 一律按当前口径重算。"""
+def test_new_report_refreshes_stale_xirr_and_robustness_on_read(api):
+    """读取端点：xirr / robustness 一律按当前口径重算整体替换；underwater 等仍 setdefault。"""
     application, client = api
     report = {
         "id": "bt-new", "name": "新报告", "status": "COMPLETED",
@@ -268,6 +347,8 @@ def test_new_report_keeps_persisted_extended_metrics(api):
         "metrics": {
             "initial_cash": 1_000_000.0, "total_fees": 0.0, "t_net_profit": 0.0,
             "max_invested": 1_000_000.0, "max_float_loss": 0.0, "buy_hold_return": 0.0,
+            # 存一个「旧口径」的 xirr（随便写的陈旧值），读取时应被当前口径重算刷新，
+            # 而不是原样保留。
             "xirr_annualized": 0.42,
             # 存一个「陈旧口径」的 robustness（缺 excluded_top3_loss_pnl），读取时
             # 应被当前口径（剔 top3 盈利+亏损）重算刷新，而不是原样保留。
@@ -281,13 +362,58 @@ def test_new_report_keeps_persisted_extended_metrics(api):
     application.state.storage.save_backtest(report)
 
     body = client.get("/api/backtests/bt-new").json()
-    assert body["metrics"]["xirr_annualized"] == 0.42  # setdefault：未被覆盖
+    # xirr 一律重算：无提现 → 期初 -100 万、期末 +120 万两点年化，覆盖陈旧的 0.42。
+    expected_xirr = xirr_annualized([("2025-01-02", -1_000_000.0), ("2025-12-31", 1_200_000.0)])
+    assert body["metrics"]["xirr_annualized"] == pytest.approx(expected_xirr)
+    assert body["metrics"]["xirr_annualized"] != pytest.approx(0.42)
     assert body["metrics"]["underwater"] == {"longest_underwater_days": 7}  # setdefault
     # robustness 一律重算：无轮次 → 无盈利/亏损可剔 → 净利 = 完整净利 20 万。
     rb = body["metrics"]["robustness"]
     assert rb["excluded_top3_win_pnl"] == 0.0
     assert rb["excluded_top3_loss_pnl"] == 0.0
     assert rb["net_profit"] == pytest.approx(200_000.0)
+
+
+def test_old_report_with_withdrawals_refreshes_xirr_to_new_caliber(api):
+    """存量报告带逐笔提现、metrics 存着旧口径 XIRR：读取时刷新为「期末用剩余权益」的新值。"""
+    application, client = api
+    curve = [
+        _point("2025-01-01", 1_000_000.0),
+        _point("2025-07-01", 1_000_000.0),
+        _point("2026-01-01", 900_000.0),
+    ]
+    withdrawals = [{"date": "2025-07-01", "amount": 200_000.0, "period_profit": 200_000.0}]
+    old_xirr = xirr_annualized([
+        ("2025-01-01", -1_000_000.0),
+        ("2025-07-01", 200_000.0),
+        ("2026-01-01", 1_100_000.0),  # 旧口径：期末误用 adjusted_final
+    ])
+    new_xirr = xirr_annualized([
+        ("2025-01-01", -1_000_000.0),
+        ("2025-07-01", 200_000.0),
+        ("2026-01-01", 900_000.0),  # 新口径：期末用剩余权益 final_equity
+    ])
+    assert old_xirr is not None and new_xirr is not None
+    report = {
+        "id": "bt-old-xirr", "name": "旧口径 XIRR", "status": "COMPLETED",
+        "created_at": "2026-01-01T00:00:00", "config": {"initial_cash": 1_000_000.0},
+        "metrics": {
+            "initial_cash": 1_000_000.0, "total_fees": 0.0, "t_net_profit": 0.0,
+            "max_invested": 1_000_000.0, "max_float_loss": 0.0, "buy_hold_return": 0.0,
+            "total_withdrawn": 200_000.0, "withdrawn_count": 1,
+            "xirr_annualized": old_xirr,
+            "robustness": {}, "underwater": {},
+        },
+        "equity_curve": curve, "trades": [], "orders": [], "rounds": [],
+        "events": [], "warnings": [], "withdrawals": withdrawals,
+        "data_info": {"mode": "funnel_rotation"},
+    }
+    application.state.storage.save_backtest(report)
+
+    body = client.get("/api/backtests/bt-old-xirr").json()
+    assert body["metrics"]["xirr_annualized"] == pytest.approx(new_xirr)
+    assert body["metrics"]["xirr_annualized"] != pytest.approx(old_xirr)
+    assert body["metrics"]["xirr_annualized"] < old_xirr
 
 
 def test_old_report_robustness_recomputed_to_current(api):

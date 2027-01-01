@@ -307,7 +307,9 @@ def xirr_annualized(
     与 ``annualized_return``（期初期末两点的时间加权口径）互补：XIRR 把中途的
     盈利提现（真实资金离场）也当成现金流，反映「这笔钱实际什么时候进出」，对
     有出金的账户更贴近真实回报。口径：投入为负（-initial_cash），出金与期末权益
-    为正（出金虽离开账户但属赚到的钱回流）。
+    为正（出金虽离开账户但属赚到的钱回流）。期末那一笔必须是「尚未提走的剩余
+    权益」（逐笔提现已按日期单独入流时），否则同一笔提现会在期末现金流里被再计
+    一次——具体口径由 ``performance_metrics`` 负责组装。
 
     解法用二分法（不依赖 scipy，符号变化时必然收敛）：NPV 对 r 单调递减，
     ``[lower, upper]`` 两端 NPV 异号则必有唯一根；无符号变化（全正/全负现金流）
@@ -714,12 +716,22 @@ def performance_metrics(
         for item in equity_curve
     )
     # 资金加权年化（XIRR）：把盈利出金当成回流现金流，与时间加权 annualized 互补。
+    # 期末现金流口径必须与「逐笔提现」互补、不能重复计入同一笔钱：
+    # - 有逐笔提现明细（withdrawals 非空）：提现已按提现日作为正现金流逐笔入流，
+    #   期末只计剩余权益 final_equity。若期末用 adjusted_final（= final_equity +
+    #   profit_withdrawn，已把提现加回），同一笔提现会被计两次，XIRR 偏高。
+    # - 无逐笔明细但 total_withdrawn > 0：无法按日期入流，只能把提现并入期末，
+    #   用 adjusted_final 兜底，避免提现直接丢失；此时没有逐笔正现金流，不会重复。
+    if withdrawals:
+        xirr_final = final_equity
+    else:
+        xirr_final = adjusted_final
     xirr_flows: list[tuple[str, float]] = [(str(equity_curve[0]["date"]), -float(initial_cash))]
     for withdrawal in withdrawals or []:
         amount = float(withdrawal.get("amount", 0.0) or 0.0)
         if amount:
             xirr_flows.append((str(withdrawal.get("date") or ""), amount))
-    xirr_flows.append((str(equity_curve[-1]["date"]), adjusted_final))
+    xirr_flows.append((str(equity_curve[-1]["date"]), xirr_final))
     xirr = xirr_annualized(xirr_flows)
     # 现金流调整（TWR）口径：把提现视为外部现金流而非亏损，重建日收益/波动/Sharpe/
     # maxDD/Calmar/水下。与顶层字段（账户体验口径）并列输出，供前端并列展示。
@@ -782,7 +794,9 @@ def performance_metrics(
         "buy_hold_benchmarks": buy_hold_benchmarks or [],
         "monthly": monthly_list,
         # 资金加权年化（XIRR）：出金当成回流现金流，与时间加权 annualized 互补；
-        # 无符号变化的现金流（从未出金且亏损）返回 None，前端降级隐藏。
+        # 有逐笔提现明细时期末用剩余权益 final_equity（提现不重复计），无明细时
+        # 用 adjusted_final 兜底。无符号变化的现金流（从未出金且亏损）返回 None，
+        # 前端降级隐藏。
         "xirr_annualized": xirr,
         # 稳健性版本：同时剔除「最大 3 笔盈利」+「最大 3 笔亏损」轮次后的净利/收益/年化，
         # 用于判断收益是否靠少数极端项撑起/拖累（``*_excluded`` 记被剔除的金额）。

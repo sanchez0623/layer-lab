@@ -826,8 +826,11 @@ def _ensure_extended_metrics(report: dict) -> dict:
 
     新报告在 ``performance_metrics`` 里已算好；这里只兜底旧 payload。缺 equity_curve /
     initial_cash 时跳过（无法派生）。
-    robustness 一律重算并整体替换：口径随版本演进（现为「剔 top3 盈利 + top3 亏损」），
-    旧报告按当前口径刷新，保证全库一致、不残留旧口径数值。其余键仍 setdefault 不覆盖。
+    xirr_annualized 与 robustness 一律重算并整体替换：口径随版本演进——
+    robustness 现为「剔 top3 盈利 + top3 亏损」；XIRR 有逐笔提现明细时期末现金流
+    改用剩余权益 final_equity（旧口径误用 adjusted_final，提现被计两次）——
+    旧报告读取时按当前口径刷新，保证全库一致、不残留旧口径数值。
+    其余键仍 setdefault 不覆盖。
     """
     metrics = report.get("metrics")
     if not isinstance(metrics, dict):
@@ -851,8 +854,12 @@ def _ensure_extended_metrics(report: dict) -> dict:
         withdrawals=withdrawals,
     )
     # stock_win_rate 依赖 rounds 已补好 stock_pnl（_decompose_report_rounds 先跑）。
-    for key in ("xirr_annualized", "underwater", "stock_win_rate"):
+    for key in ("underwater", "stock_win_rate"):
         metrics.setdefault(key, full.get(key))
+    # xirr_annualized：一律用重算结果整体替换（直接赋值，不能用 setdefault——旧报告
+    # xirr 键已存在，setdefault 见键存在会跳过，旧口径数值永远刷不成新口径）。
+    # full 里已按当前 XIRR 口径算好（有逐笔提现明细 → 期末用剩余权益 final_equity）。
+    metrics["xirr_annualized"] = full.get("xirr_annualized")
     # robustness：一律用重算结果整体替换（直接赋值，不能用 setdefault——旧报告
     # robustness 键已存在，setdefault 见键存在会跳过、永远刷不成新口径）。
     # performance_metrics 由同一 equity_curve+rounds 派生，口径与全库一致。
@@ -1214,7 +1221,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.7.0",
+        version="4.7.1",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
