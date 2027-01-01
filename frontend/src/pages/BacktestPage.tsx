@@ -3037,7 +3037,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 )}
 
                 <div className="mb-3 grid gap-3 xl:grid-cols-[minmax(0,1fr)_300px] xl:grid-rows-[auto_auto]">
-                  <Panel className="xl:col-start-1 xl:row-start-1" title="权益与风险轨迹" description="账户权益、持仓占用与回撤随时间的变化" action={<div className="flex items-center gap-2 text-[10px] text-muted-foreground"><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-primary" />账户权益</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#64748b]" />账户权益（含出金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#b45309]" />持仓市值（实际占用资金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#0ea5e9]" />ETF beta 市值</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-success" />回撤</span></div>}>
+                  <Panel className="xl:col-start-1 xl:row-start-1" title="权益与风险轨迹" description="账户权益、持仓占用与回撤随时间的变化" action={<div className="flex items-center gap-2 text-[10px] text-muted-foreground"><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-primary" />账户权益</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#64748b]" />账户权益（含出金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#b45309]" />持仓市值（实际占用资金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-success" />回撤</span></div>}>
                     <div className="h-[320px] w-full">
                       {report.equity_curve.length > 0 ? (
                         <ResponsiveContainer width="100%" height="100%">
@@ -3047,12 +3047,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                             <XAxis dataKey="date" tickFormatter={(value: string) => value.slice(5, 10)} tick={{ fill: '#85858f', fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={48} dy={8} />
                             <YAxis yAxisId="money" tickFormatter={(value: number) => `${(value / 10000).toFixed(0)}万`} tick={{ fill: '#85858f', fontSize: 11 }} axisLine={false} tickLine={false} width={52} domain={['auto', 'auto']} />
                             <YAxis yAxisId="drawdown" orientation="right" tickFormatter={(value: number) => `${(value * 100).toFixed(0)}%`} tick={{ fill: '#9a9aa3', fontSize: 11 }} axisLine={false} tickLine={false} width={42} domain={['auto', 0]} />
-                            <Tooltip content={({ active, payload, label }) => active && payload?.length ? <div className="rounded-lg border bg-popover p-3 text-xs shadow-md"><strong className="block text-foreground">{label}</strong>{[['账户权益', money(payload[0].payload.equity)], ['账户权益（含出金）', money(payload[0].payload.equity_incl_withdrawal)], ['持仓市值（实际占用）', money(payload[0].payload.market_value)], ['个股市值', money(Math.max(0, (payload[0].payload.market_value ?? 0) - (payload[0].payload.beta_value ?? 0)))], ['ETF beta 市值', money(payload[0].payload.beta_value ?? 0)], ['实际投入（个股永久仓成本）', money(payload[0].payload.invested)], ['可用现金', money(payload[0].payload.cash)], ['回撤（含提现）', percent(payload[0].payload.drawdown)], ['持仓数量', integer(payload[0].payload.position_qty)]].map(([k, v]) => <div key={String(k)} className="mt-1 flex items-center justify-between gap-4"><span className="text-muted-foreground">{k}</span><b className="font-mono text-foreground">{v}</b></div>)}</div> : null} />
+                            <Tooltip content={({ active, payload, label }) => active && payload?.length ? <div className="rounded-lg border bg-popover p-3 text-xs shadow-md"><strong className="block text-foreground">{label}</strong>{[['账户权益', money(payload[0].payload.equity)], ['账户权益（含出金）', money(payload[0].payload.equity_incl_withdrawal)], ['持仓市值（实际占用）', money(payload[0].payload.market_value)], ['实际投入（个股永久仓成本）', money(payload[0].payload.invested)], ['可用现金', money(payload[0].payload.cash)], ['回撤（含提现）', percent(payload[0].payload.drawdown)], ['持仓数量', integer(payload[0].payload.position_qty)]].map(([k, v]) => <div key={String(k)} className="mt-1 flex items-center justify-between gap-4"><span className="text-muted-foreground">{k}</span><b className="font-mono text-foreground">{v}</b></div>)}</div> : null} />
                             <Area yAxisId="money" type="monotone" dataKey="equity" stroke="#5046d8" strokeWidth={2.2} fill="url(#equityFill)" activeDot={{ r: 4, fill: '#5046d8', stroke: '#fff', strokeWidth: 2 }} />
                              <Line yAxisId="money" type="monotone" dataKey="equity_incl_withdrawal" stroke="#64748b" strokeWidth={1.6} strokeDasharray="6 4" dot={false} />
-                             <Line yAxisId="money" type="monotone" dataKey="market_value" stroke="#b45309" strokeWidth={1.5} dot={false} strokeDasharray="5 4" />
-                             <Line yAxisId="money" type="monotone" dataKey="beta_value" stroke="#0ea5e9" strokeWidth={1.3} dot={false} strokeDasharray="3 3" />
-                             <Line yAxisId="drawdown" type="stepAfter" dataKey="drawdown" stroke="#138064" strokeWidth={1.4} dot={false} />
+                            <Line yAxisId="money" type="monotone" dataKey="market_value" stroke="#b45309" strokeWidth={1.5} dot={false} strokeDasharray="5 4" />
+                            <Line yAxisId="drawdown" type="stepAfter" dataKey="drawdown" stroke="#138064" strokeWidth={1.4} dot={false} />
                           </ComposedChart>
                         </ResponsiveContainer>
                       ) : <EmptyState compact title="暂无权益曲线" description="报告未返回可绘制的时序数据。" />}
@@ -3062,7 +3061,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
 
                   <Panel className="xl:col-start-2 xl:row-start-1 xl:row-span-2" contentClassName="flex-1 flex flex-col" title="本轮风险诊断" description="从资金占用到尾部风险的横向检查" action={<ShieldAlert className="size-4" />}>
                     <div className="flex flex-1 flex-col gap-1.5">
-                      {([
+                      {[
                         { icon: WalletCards, label: '最大资金投入', value: money(metrics.max_invested), note: '峰值占用' },
                         { icon: TrendingDown, label: '最大浮亏', value: money(metrics.max_float_loss), note: '未实现口径', tone: 'text-success' },
                         { icon: RotateCcw, label: '做 T 净贡献', value: signedMoney(metrics.t_net_profit), note: `${integer(metrics.t_trade_count)} 笔`, tone: metrics.t_net_profit >= 0 ? 'text-destructive' : 'text-success' },
@@ -3071,12 +3070,9 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         ...(betaInfo?.enabled ? [{ icon: Layers3, label: 'ETF beta 净贡献', value: signedMoney(Number(betaInfo.pnl ?? 0)), note: `${integer(Number(betaInfo.trade_count ?? 0))} 笔 · ${betaInfo.exit_reason || '持仓中'}`, tone: Number(betaInfo.pnl ?? 0) >= 0 ? 'text-destructive' : 'text-success' }] : []),
                         { icon: CircleDollarSign, label: '累计交易费用', value: money(metrics.total_fees), note: '五項分项相加，滑点另计' },
                         ...(metrics.total_withdrawn != null ? [{ icon: Landmark, label: '累计提现', value: money(metrics.total_withdrawn), note: `${metrics.withdrawn_count ? `${integer(metrics.withdrawn_count)} 笔` : '未提取'}${metrics.profit_withdrawn != null && metrics.profit_withdrawn > 0 ? ' · 盈利' : ''}`, tone: (metrics.total_withdrawn ?? 0) > 0 ? 'text-destructive' : undefined }] : []),
-                        { icon: Activity, label: '平均总敞口', value: percent(metrics.exposure_total ?? metrics.exposure), note: '持仓市值 / 权益 · 日均', title: 'mean(market_value / equity)，market_value 含个股与全部 ETF' },
-                        ...(metrics.exposure_stock != null ? [{ icon: Activity, label: '平均个股敞口', value: percent(metrics.exposure_stock), note: '个股市值 / 权益 · 日均', title: 'mean(max(0, market_value - beta_value) / equity)' }] : []),
-                        ...(metrics.exposure_beta != null ? [{ icon: Layers3, label: '平均 ETF beta 敞口', value: percent(metrics.exposure_beta), note: 'ETF 市值 / 权益 · 日均（主腿+补位）', title: 'mean(beta_value / equity)，beta_value 为主腿与补位 ETF 的 beta_qty × 收盘价合计' }] : []),
-                        ...(metrics.idle_ratio != null ? [{ icon: Activity, label: '空仓交易日占比', value: percent(metrics.idle_ratio), note: '无持仓交易日占比' }] : []),
-                      ] as { icon: React.ComponentType<{ className?: string }>; label: string; value: string; note: string; tone?: string; title?: string }[]).map(({ icon: Icon, label, value, note, tone, title }) => (
-                        <div key={label} title={title} className="flex flex-1 flex-col justify-center rounded-lg border bg-card px-2.5 py-2">
+                        { icon: Activity, label: '平均资金敞口', value: percent(metrics.exposure), note: '权益占比' },
+                      ].map(({ icon: Icon, label, value, note, tone }) => (
+                        <div key={label} className="flex flex-1 flex-col justify-center rounded-lg border bg-card px-2.5 py-2">
                           <div className="flex items-center gap-2">
                             <span className="grid size-7 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground"><Icon className="size-3.5" /></span>
                             <div className="min-w-0 flex-1"><small className="block text-[10px] text-muted-foreground">{label}</small><strong className={cn('block font-mono text-[13px]', tone)}>{value}</strong></div>

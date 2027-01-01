@@ -721,10 +721,6 @@ export interface EquityPoint {
   position_qty: number;
   /** 含出金权益 = equity + 截至当日的累计提现（TWR 口径同源）。旧报告无此字段。 */
   equity_incl_withdrawal?: number;
-  /** ETF beta 腿（主腿 + 补位）当日市值合计；旧报告无此字段。 */
-  beta_value?: number;
-  /** ETF beta 腿当日股数合计；旧报告无此字段。 */
-  beta_qty?: number;
 }
 
 /** 回测报告「每月盈亏」：按自然月汇总的账户权益变动（后端 monthly_breakdown 口径）。 */
@@ -796,14 +792,6 @@ export interface ReportMetrics {
   reverse_t_trade_count?: number;
   max_invested: number;
   exposure: number;
-  /** 平均总敞口 = mean(market_value / equity)；旧报告缺失时回退 exposure。 */
-  exposure_total?: number;
-  /** 平均个股敞口 = mean(max(0, market_value - beta_value) / equity)。 */
-  exposure_stock?: number;
-  /** 平均 ETF beta 敞口 = mean(beta_value / equity)，含主腿与补位 ETF。 */
-  exposure_beta?: number;
-  /** 完全空仓交易日占比（market_value <= 0）。 */
-  idle_ratio?: number;
   max_float_loss: number;
   buy_hold_return: number;
   /** 年化收益率「买入持有」三基准对比（沪深300 / 中证500 / 半仓双创）；旧报告缺省时前端回退 buy_hold_return。 */
