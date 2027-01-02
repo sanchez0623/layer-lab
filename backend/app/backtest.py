@@ -15,7 +15,7 @@ from typing import Any, Callable, Literal, Sequence
 
 from .beta_sleeve import (
     cash_parking_entry_allowed, cash_parking_exit_reason, entry_allowed, exit_reason,
-    exit_reason_from_closes, reentry_cooldown_ready, target_quantity,
+    exit_reason_from_closes, rebalance_buy_quantity, reentry_cooldown_ready, target_quantity,
 )
 from .broker import BrokerAccount, add_position_buy_cost, allocate_ledger_on_sell
 from .domain import Bar, Fill, OrderRequest, StrategyConfig, money, price, utc_now
@@ -612,33 +612,58 @@ def cashflow_adjusted_metrics(
     }, adjusted
 
 
-def exposure_breakdown(equity_curve: list[dict[str, Any]]) -> dict[str, float]:
-    """敞口拆分：总敞口 / 个股敞口 / ETF beta 敞口 / 完全空仓占比。
+def exposure_breakdown(equity_curve: list[dict[str, Any]]) -> dict[str, float | None]:
+    """敞口拆分：总敞口 / 个股敞口 / ETF beta 敞口（主腿 + 补位）/ 空仓与持有天数占比。
 
-    总敞口（``exposure``）= mean(market_value / equity)，其中 market_value 含 ETF beta 仓
-    （``Position.total_qty = permanent_qty + t_qty + beta_qty``），因此单看总敞口会误以为
-    「个股只用了 23%」。这里把 ETF 部分单独拆出（``beta_value`` 已记录在 equity_curve），
-    并统计完全空仓（既无个股也无 ETF）交易日占比，供前端并列展示。
+    逐日 ``市值/权益`` 的算术平均（收盘、盘后逆回购计息后口径）。
+    - ``exposure_total`` = mean(market_value / equity)
+    - ``exposure_stock`` = mean(max(0, market_value - beta_value) / equity)
+    - ``exposure_beta`` = mean(beta_value / equity)，含主腿与补位 ETF
+    - ``exposure_beta_primary`` / ``exposure_beta_defensive``：按每日分腿字段精确拆分；
+      旧报告无分腿字段时返回 ``None``（由读取端点按 beta_symbol 近似补齐）。
+    - ``beta_holding_ratio`` / ``beta_primary_holding_ratio``：持有 beta 腿 / 主腿的
+      交易日占比（解释「平均敞口 = 持有天数占比 × 持仓日均」）。
     """
+    empty: dict[str, float | None] = {
+        "exposure_total": 0.0, "exposure_stock": 0.0, "exposure_beta": 0.0,
+        "exposure_beta_primary": None, "exposure_beta_defensive": None,
+        "idle_ratio": 0.0, "beta_holding_ratio": None, "beta_primary_holding_ratio": None,
+    }
     if not equity_curve:
-        return {"exposure_total": 0.0, "exposure_stock": 0.0, "exposure_beta": 0.0, "idle_ratio": 0.0}
+        return empty
+    has_primary = any("beta_primary_value" in item for item in equity_curve)
+    has_defensive = any("beta_defensive_value" in item for item in equity_curve)
+    has_beta_marker = any(("beta_qty" in item or "beta_value" in item) for item in equity_curve)
     total: list[float] = []
     stock: list[float] = []
     beta: list[float] = []
+    primary: list[float] = []
+    defensive: list[float] = []
     idle = 0
+    beta_days = 0
+    primary_days = 0
     for item in equity_curve:
         equity = float(item["equity"]) or 0.0
+        beta_qty = float(item.get("beta_qty") or 0.0)
+        beta_value = float(item.get("beta_value") or 0.0)
+        if beta_qty > 0 or beta_value > 0:
+            beta_days += 1
+        if float(item.get("beta_primary_value") or 0.0) > 0:
+            primary_days += 1
         if equity <= 0:
             total.append(0.0)
             stock.append(0.0)
             beta.append(0.0)
+            primary.append(0.0)
+            defensive.append(0.0)
             idle += 1
             continue
         market_value = float(item.get("market_value") or 0.0)
-        beta_value = float(item.get("beta_value") or 0.0)
         total.append(market_value / equity)
         stock.append(max(0.0, market_value - beta_value) / equity)
         beta.append(beta_value / equity)
+        primary.append(float(item.get("beta_primary_value") or 0.0) / equity)
+        defensive.append(float(item.get("beta_defensive_value") or 0.0) / equity)
         if market_value <= 0:
             idle += 1
     n = len(equity_curve)
@@ -646,7 +671,11 @@ def exposure_breakdown(equity_curve: list[dict[str, Any]]) -> dict[str, float]:
         "exposure_total": mean(total),
         "exposure_stock": mean(stock),
         "exposure_beta": mean(beta),
+        "exposure_beta_primary": mean(primary) if has_primary else None,
+        "exposure_beta_defensive": mean(defensive) if has_defensive else None,
         "idle_ratio": idle / n,
+        "beta_holding_ratio": beta_days / n if has_beta_marker else None,
+        "beta_primary_holding_ratio": primary_days / n if has_primary else None,
     }
 
 
@@ -789,7 +818,11 @@ def performance_metrics(
         "exposure_total": exposure_parts["exposure_total"],
         "exposure_stock": exposure_parts["exposure_stock"],
         "exposure_beta": exposure_parts["exposure_beta"],
+        "exposure_beta_primary": exposure_parts["exposure_beta_primary"],
+        "exposure_beta_defensive": exposure_parts["exposure_beta_defensive"],
         "idle_ratio": exposure_parts["idle_ratio"],
+        "beta_holding_ratio": exposure_parts["beta_holding_ratio"],
+        "beta_primary_holding_ratio": exposure_parts["beta_primary_holding_ratio"],
         "max_float_loss": money(max_float_loss), "buy_hold_return": buy_hold_return,
         "buy_hold_benchmarks": buy_hold_benchmarks or [],
         "monthly": monthly_list,
@@ -1789,11 +1822,32 @@ class FunnelRotationBacktest:
         if self._has_pending_beta("SELL"):
             return  # 已有让位/止损卖单在途，当日不再开新仓（回款次日才到）
         if primary_qty > 0:
-            # 主腿已持仓：当日只做出场判定，绝不再走入场建仓。
-            # 旧版「出场分支后直接 return」在 cash_parking 改造时误删，曾导致
-            # 上升趋势里每天按剩余可用现金重复满仓买入主腿（持仓从 93 万累加到
-            # 185 万股），制造虚假收益。补位腿有 _defensive_held 守卫，主腿必须对等。
-            # 出场当日 primary_qty 仍 > 0（次日才撮合卖出），故此守卫同时阻断同日回补。
+            # 主腿已持仓：默认只做出场判定；开启再平衡时可在趋势仍成立、无在途订单时
+            # 用可用现金把敞口补回目标（只补不减、不卖个股）。
+            if (
+                self.config.etf_rebalance_enabled
+                and primary_entry_ok
+                and not self._has_pending_beta("BUY")
+                and not self._has_pending_stock_buy()
+            ):
+                etf_bar = self._etf_bar_for(day, self.etf_symbol)
+                if etf_bar is not None and etf_bar.close > 0:
+                    rules = rules_for(self.etf_symbol)
+                    current_beta = sum(
+                        p.beta_qty * p.last_price
+                        for p in self.account.positions.values() if p.beta_qty > 0
+                    )
+                    qty = rebalance_buy_quantity(
+                        self.account.equity, self.config.etf_position_pct,
+                        current_beta, etf_bar.close,
+                        tolerance_pct=self.config.etf_rebalance_tolerance_pct,
+                        available_cash=self.account.available_cash,
+                        min_qty=rules.min_qty, step=rules.step,
+                    )
+                    if qty > 0:
+                        self._submit_beta_order(
+                            day, "BUY", qty, "持仓再平衡补足 ETF 仓位", symbol=self.etf_symbol,
+                        )
             return
         # ---- 入场：主腿优先；主腿不能买且双空仓才启用 cash_parking -----------
         if not self.config.etf_beta_coexist:
@@ -1852,12 +1906,10 @@ class FunnelRotationBacktest:
         就只用现金（留 0.2% 给费用），避免出现「额度足够但买不进」的空转，
         也不会挤占个股的加仓资金造成现金透支。
 
-        双腿预算 ≤100% 保证（S1）：并存模式下 beta 预算 = min(权益, 可用现金/1.002)
-        × etf_position_pct ≤ etf_position_pct × 权益；个股腿另由 strategy._add_cap_blocked
-        封顶在 max_invested_pct × 权益。domain.__post_init__ 已强制并存时
-        max_invested_pct + etf_position_pct ≤ 1.0，故两腿相加天然 ≤ 总权益，
-        不卖股、不加杠杆。本函数不读个股敞口（beta 只由指数均线/硬止损决定进出，
-        隔离变量给 S1 实验），≤100% 由配置联合校验 + 各腿比例封顶共同保证。
+        beta 预算 = min(权益, 可用现金/1.002) × etf_position_pct ≤ etf_position_pct × 权益
+        （etf_position_pct 上限 100%）；个股腿另由 strategy._add_cap_blocked 封顶在
+        max_invested_pct × 权益。两腿各自受比例与可用现金封顶，现金不足时由
+        strategy._beta_funding_requests 让位，因此不卖股、不加杠杆。
         """
         equity = self.account.equity
         if self.config.etf_beta_coexist:
@@ -3416,6 +3468,12 @@ class FunnelRotationBacktest:
                 position.beta_qty * position.last_price
                 for position in self.account.positions.values() if position.beta_qty > 0
             ))
+            primary_position_now = self.account.positions.get(self.etf_symbol)
+            beta_primary_value = money(
+                primary_position_now.beta_qty * primary_position_now.last_price
+                if primary_position_now and primary_position_now.beta_qty > 0 else 0.0
+            )
+            beta_defensive_value = money(max(0.0, beta_value - beta_primary_value))
             equity_curve.append({
                 "date": date_str, "equity": self.account.equity, "cash": self.account.cash,
                 "market_value": self.account.market_value,
@@ -3425,6 +3483,8 @@ class FunnelRotationBacktest:
                 "symbol": held,
                 "beta_qty": self._beta_qty(),
                 "beta_value": beta_value,
+                "beta_primary_value": beta_primary_value,
+                "beta_defensive_value": beta_defensive_value,
                 "beta_symbol": (
                     (self._beta_active_symbol() or self.etf_symbol)
                     if (beta_position and beta_position.beta_qty) else None

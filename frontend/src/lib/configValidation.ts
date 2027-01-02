@@ -64,6 +64,9 @@ export const CONFIG_FIELD_LABELS: Partial<Record<keyof StrategyConfig, string>> 
   etf_hard_stop_pct: 'ETF 硬止损',
   etf_entry_max_deviation: '不追高上限',
   etf_reentry_cooldown_days: '清仓后冷却',
+  etf_rebalance_enabled: '持仓期再平衡补仓',
+  etf_rebalance_tolerance_pct: '再平衡触发缺口',
+  etf_funding_sell_enabled: '个股买入时卖主腿 ETF',
   etf_entry_ma_days: '入场均线',
   etf_exit_ma_days: '出场均线',
   withdraw_ratio: '提取比例',
@@ -288,8 +291,14 @@ export function validateStrategyConfig(config: StrategyConfig): ConfigIssueMap {
       issue('etf_symbol', '须为 sh/sz 前缀的 6 位代码（如 sz.159915）');
     }
     const position = config.etf_position_pct;
-    if (!(isNum(position) && position > 0 && position <= 0.7)) {
-      issue('etf_position_pct', '须为 1~70% 的百分数（ETF 底仓上限 70%，个股腿可满仓）');
+    if (!(isNum(position) && position > 0 && position <= 1.0)) {
+      issue('etf_position_pct', '须为 0~100% 的百分数（ETF 底仓上限 100%，仍受可用现金封顶；个股腿可满仓）');
+    }
+    if (config.etf_rebalance_enabled) {
+      const tolerance = config.etf_rebalance_tolerance_pct;
+      if (tolerance !== undefined && !(isNum(tolerance) && tolerance >= 0 && tolerance < 1)) {
+        issue('etf_rebalance_tolerance_pct', '须为 0~100%（不含 100）的百分数；低于容差不补仓');
+      }
     }
     const stop = config.etf_hard_stop_pct;
     if (!(isNum(stop) && stop > 0 && stop < 1)) {

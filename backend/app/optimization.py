@@ -125,7 +125,7 @@ FIELD_META: dict[str, dict[str, Any]] = {
     "deep_loss_threshold": {"label": "深亏记录阈值", "type": "float", "min": -0.9, "max": 0.0},
     # -- ETF -----------------------------------------------------------------
     "etf_beta_enabled": {"label": "启用 ETF beta 腿", "type": "bool"},
-    "etf_position_pct": {"label": "ETF 仓位占比", "type": "float", "min": 0.02, "max": 0.7},
+    "etf_position_pct": {"label": "ETF 仓位占比", "type": "float", "min": 0.02, "max": 1.0},
     "etf_entry_ma_days": {"label": "ETF 入场均线", "type": "int", "min": 2, "max": 250},
     "etf_exit_ma_days": {"label": "ETF 出场均线", "type": "int", "min": 2, "max": 250},
     "etf_hard_stop_pct": {"label": "ETF 硬止损", "type": "float", "min": 0.005, "max": 0.9},

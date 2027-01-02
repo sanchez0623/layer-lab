@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from app.beta_sleeve import (
-    entry_allowed, exit_reason, reentry_cooldown_ready, sma, target_quantity,
+    entry_allowed, exit_reason, rebalance_buy_quantity, reentry_cooldown_ready, sma, target_quantity,
 )
 from app.domain import Bar
 
@@ -113,3 +113,22 @@ def test_target_quantity_rounds_to_lot():
     assert target_quantity(500, 0.20, 2.0) == 0
     assert target_quantity(1_000_000, 0.20, 0) == 0
     assert target_quantity(0, 0.20, 2.0) == 0
+
+
+def test_rebalance_buy_quantity_fills_deficit_only():
+    """再平衡只补不减：缺口 = 权益×目标 − 当前 beta 市值，向下取整到一手。"""
+    assert rebalance_buy_quantity(1_000_000, 0.30, 100_000, 2.0) == 100_000
+    assert rebalance_buy_quantity(1_000_000, 0.30, 300_000, 2.0) == 0
+    assert rebalance_buy_quantity(1_000_000, 0.30, 500_000, 2.0) == 0
+
+
+def test_rebalance_buy_quantity_respects_tolerance_cash_and_lot():
+    # 缺口恰好等于容差 → 不补；超过容差 → 补
+    assert rebalance_buy_quantity(1_000_000, 0.30, 250_000, 2.0, tolerance_pct=0.05) == 0
+    assert rebalance_buy_quantity(1_000_000, 0.30, 240_000, 2.0, tolerance_pct=0.05) == 30_000
+    # 可用现金封顶（留 0.2% 费用）：10 万现金 / 1.002 / 2.0 = 49,900 份
+    assert rebalance_buy_quantity(1_000_000, 0.30, 100_000, 2.0, available_cash=100_000) == 49_900
+    # 现金不足一手 / 非法入参 → 0
+    assert rebalance_buy_quantity(1_000_000, 0.30, 100_000, 2.0, available_cash=100) == 0
+    assert rebalance_buy_quantity(0, 0.30, 0, 2.0) == 0
+    assert rebalance_buy_quantity(1_000_000, 0.30, 0, 0) == 0

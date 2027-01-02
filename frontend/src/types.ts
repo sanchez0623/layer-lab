@@ -143,8 +143,14 @@ export interface StrategyConfig {
   etf_defensive_symbols?: string[];
   /** 补位总预算占可用现金比例（0~0.70），在未持仓候选间等权分摊 */
   etf_defensive_budget_pct?: number;
-  /** ETF 仓位占账户权益比例（小数，0.2 = 20%） */
+  /** ETF 仓位占账户权益比例（小数，0.2 = 20%，上限 1.0；并存模式下仍受可用现金封顶） */
   etf_position_pct?: number;
+  /** 持仓期再平衡补仓（默认 false）：持有主腿期间用可用现金把敞口补回 etf_position_pct 目标 */
+  etf_rebalance_enabled?: boolean;
+  /** 再平衡触发的最小缺口（占权益比例，小数；默认 0.05 = 5%） */
+  etf_rebalance_tolerance_pct?: number;
+  /** 个股买入现金不足时是否允许卖 159915 主腿补流动性（默认 true，保持旧行为） */
+  etf_funding_sell_enabled?: boolean;
   /** 入场趋势过滤：指数收盘站上 N 日均线才买 */
   etf_entry_ma_days?: number;
   /** 出场：指数收盘跌破 N 日均线清仓 */
@@ -719,6 +725,14 @@ export interface EquityPoint {
   invested: number;
   drawdown: number;
   position_qty: number;
+  /** ETF beta 腿合计数量 / 市值（主腿 + 补位）；旧报告无此字段。 */
+  beta_qty?: number;
+  beta_value?: number;
+  /** 当日持有的 beta 标的（主腿或补位）；旧报告无此字段。 */
+  beta_symbol?: string | null;
+  /** beta 市值拆分：主腿 / 补位；旧报告无此字段，后端读取时会按 beta_symbol 近似回填指标。 */
+  beta_primary_value?: number;
+  beta_defensive_value?: number;
   /** 含出金权益 = equity + 截至当日的累计提现（TWR 口径同源）。旧报告无此字段。 */
   equity_incl_withdrawal?: number;
 }
@@ -792,6 +806,18 @@ export interface ReportMetrics {
   reverse_t_trade_count?: number;
   max_invested: number;
   exposure: number;
+  /** 敞口拆分（占权益均值）：总 / 个股 / ETF beta 合计 / 完全空仓占比。旧报告可能缺省。 */
+  exposure_total?: number;
+  exposure_stock?: number;
+  exposure_beta?: number;
+  /** ETF beta 主腿 / 补位各自占权益均值；无分腿数据时为 null。 */
+  exposure_beta_primary?: number | null;
+  exposure_beta_defensive?: number | null;
+  idle_ratio?: number;
+  /** ETF beta 腿持有天数占比（beta_qty>0 或 beta_value>0 的交易日占比）。 */
+  beta_holding_ratio?: number | null;
+  /** ETF beta 主腿（etf_symbol）持有天数占比。 */
+  beta_primary_holding_ratio?: number | null;
   max_float_loss: number;
   buy_hold_return: number;
   /** 年化收益率「买入持有」三基准对比（沪深300 / 中证500 / 半仓双创）；旧报告缺省时前端回退 buy_hold_return。 */

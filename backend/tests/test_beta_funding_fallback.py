@@ -110,6 +110,23 @@ def test_beta_below_min_lot_is_not_sold() -> None:
     assert all(o.symbol != ETF for o in orders)
 
 
-@pytest.mark.parametrize("pct", [0.5, 0.7])
+@pytest.mark.parametrize("pct", [0.5, 0.7, 1.0])
 def test_etf_position_pct_accepts_new_upper_range(pct: float) -> None:
     assert StrategyConfig(etf_position_pct=pct).etf_position_pct == pytest.approx(pct)
+
+
+def test_funding_sell_disabled_keeps_defensive_sales_but_skips_primary() -> None:
+    """etf_funding_sell_enabled=False：仍可卖补位 ETF，但不再卖 159915 主腿。"""
+    account, strategy = build_account(
+        coexist=True, defensive=True, cp_qty=100_000, cp_price=1.0,
+        beta_qty=200_000, beta_price=2.0,
+    )
+    account.config.etf_funding_sell_enabled = False
+    orders = strategy._beta_funding_requests(account, NEEDED)
+    assert [o.symbol for o in orders] == [CP]
+
+
+def test_funding_sell_disabled_without_defensive_returns_empty() -> None:
+    account, strategy = build_account(coexist=True, defensive=False, beta_qty=200_000)
+    account.config.etf_funding_sell_enabled = False
+    assert strategy._beta_funding_requests(account, NEEDED) == []
