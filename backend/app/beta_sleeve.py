@@ -174,6 +174,34 @@ def target_quantity(
     return qty
 
 
+def rebalance_buy_quantity(
+    equity: float, position_pct: float, current_beta_value: float, price: float,
+    *, tolerance_pct: float = 0.0, available_cash: float | None = None,
+    min_qty: int = 100, step: int = 100,
+) -> int:
+    """持仓期再平衡补仓份数（只补不减、不卖个股）。
+
+    ``target = equity × position_pct``，缺口 = ``target − current_beta_value``：
+    - 缺口 ≤ ``tolerance_pct × equity`` → 0（避免每日小额补仓磨损）；
+    - 预算 = ``min(缺口, available_cash / 1.002)``（留 0.2% 给费用）；
+    - 向下取整到申报单位，低于 ``min_qty`` → 0。
+    """
+    if equity <= 0 or position_pct <= 0 or price <= 0:
+        return 0
+    deficit = float(equity) * float(position_pct) - max(0.0, float(current_beta_value))
+    if deficit <= 0 or deficit <= float(tolerance_pct or 0.0) * float(equity):
+        return 0
+    budget = deficit
+    if available_cash is not None:
+        budget = min(budget, max(0.0, float(available_cash)) / 1.002)
+    raw = int(budget / price)
+    step = max(1, int(step))
+    qty = (raw // step) * step
+    if qty < min_qty:
+        return 0
+    return qty
+
+
 @dataclass(slots=True)
 class BetaSnapshot:
     """报告/前端展示用的 beta 腿摘要。"""

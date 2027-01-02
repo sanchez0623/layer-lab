@@ -429,6 +429,16 @@ class StrategyConfig:
     #     代价：同一时点可能同时持有个股 + ETF，风格上更偏 beta 暴露。
     # 回测与模拟盘共用本开关（架构原则 1），随账户/回测快照生效（架构原则 3）。
     etf_beta_coexist: bool = False
+    # 持仓期再平衡补仓（默认关闭，保持旧行为）：持有主腿期间若敞口明显低于
+    # ``etf_position_pct`` 目标，用可用现金在次日开盘补足到目标（只补不减、不卖个股）。
+    # ``etf_rebalance_tolerance_pct`` 是触发补仓的最小缺口（占当前权益比例），
+    # 低于该缺口不交易，避免每日小额补仓磨损。
+    etf_rebalance_enabled: bool = False
+    etf_rebalance_tolerance_pct: float = 0.05
+    # 个股买入现金不足时，是否允许卖出 159915 主腿补流动性（默认开启，保持旧行为）。
+    # 设为 False 时个股买单只能使用手头可用现金（不足由 broker 降档/拒单）；
+    # 补位 ETF（cash_parking）的让位卖出不受此开关影响。
+    etf_funding_sell_enabled: bool = True
     # ---- 补位 ETF（cash_parking 模式）：闲置资金停车场 -----------------------
     # 默认关闭（False）。与已废弃的 weak_trend 模式无关，不再看创业板指弱势、
     # 也不要求补位 ETF 自身站上均线。语义是资金管理而非择时：
@@ -702,12 +712,17 @@ class StrategyConfig:
         if not re.fullmatch(r"(sh|sz)\.\d{6}", symbol):
             raise ValueError("etf_symbol 必须是 sh/sz 前缀的 6 位代码（如 sz.159915）")
         self.etf_symbol = symbol
-        if not 0 < float(self.etf_position_pct) <= 0.7:
-            raise ValueError("etf_position_pct 必须在 (0, 0.7] 内（ETF 底仓占账户权益比例，上限 70%）")
+        if not 0 < float(self.etf_position_pct) <= 1.0:
+            raise ValueError("etf_position_pct 必须在 (0, 1.0] 内（ETF 底仓占账户权益比例，上限 100%）")
         self.etf_position_pct = float(self.etf_position_pct)
+        if self.etf_rebalance_enabled:
+            tolerance = float(self.etf_rebalance_tolerance_pct or 0.0)
+            if not 0 <= tolerance < 1:
+                raise ValueError("etf_rebalance_tolerance_pct 必须在 [0, 1) 内（补仓缺口容差占权益比例）")
+            self.etf_rebalance_tolerance_pct = tolerance
         # 双腿预算（新语义，个股优先 / ETF 让位）：
         #   个股腿 max_invested_pct 可占满 100%（满仓优先，1.0 合法）；
-        #   ETF 底仓 etf_position_pct 单腿封顶 70%（上面已校验）。
+        #   ETF 底仓 etf_position_pct 单腿封顶 100%（上面已校验；共存模式仍受可用现金封顶）。
         # 不再要求并存模式「两腿相加 ≤ 1.0」——因为个股腿可满仓，两腿相加可 >1.0
         # （如 1.0 + 0.5）。个股买入现金不足时由 strategy 层卖 ETF 套钱补缺口
         # （ETF 是个股的资金储备池，被个股挤占时让位），见 strategy._beta_funding_request。

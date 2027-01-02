@@ -44,7 +44,7 @@ import { validateStrategyConfig, describeConfigIssue } from '../lib/configValida
 import { BACKTEST_SECTIONS, SECTION_META, sectionOfField } from '../lib/paramSections';
 import type { SectionId } from '../lib/paramSections';
 import { useSectionState } from '../lib/sectionState';
-import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Rolling3yPoint, Rolling3yResponse, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
+import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, EquityPoint, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Rolling3yPoint, Rolling3yResponse, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
 /** 弱势补位 ETF 候选（可多选）；首次回测若本地无缓存会自动联网补采日线。 */
 const DEFENSIVE_ETF_OPTIONS = [
@@ -198,6 +198,11 @@ const fallbackConfig: StrategyConfig = {
   // 入场是否额外要求「同时站上出场均线」（默认开 = 防 T+1 隔日空转）。登记进 fallbackConfig，
   // 否则 mergeKnown 只拷 base 已有键，「带入回测」时报告快照里该开关会被静默丢弃（同 etf_beta_coexist 的坑）。
   etf_entry_require_exit_ma: true,
+  // 持仓期再平衡补仓（默认关，保持旧行为）与个股买入抽血开关（默认开，保持旧行为）：
+  // 必须登记在 fallbackConfig，否则「带入回测」时会被 mergeKnown 静默丢弃。
+  etf_rebalance_enabled: false,
+  etf_rebalance_tolerance_pct: 0.05,
+  etf_funding_sell_enabled: true,
   // 补位 ETF（cash_parking）：默认关闭；必须登记在 fallbackConfig，否则「带入回测」时
   // mergeKnown 会把报告快照里的字段静默丢弃（同 etf_beta_coexist 的坑）。
   etf_defensive_enabled: false,
@@ -1698,6 +1703,13 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
     enabled?: boolean; symbol?: string; trade_count?: number; pnl?: number;
     entry_date?: string | null; last_exit_date?: string | null; exit_reason?: string | null;
   } | undefined) ?? null;
+  // 敞口口径（旧报告由后端读取时补齐；仍缺省时回退旧 exposure 字段）。
+  const exposureTotal = metrics?.exposure_total ?? metrics?.exposure ?? 0;
+  const exposureBeta = metrics?.exposure_beta ?? 0;
+  const exposureStock = Math.max(0, metrics?.exposure_stock ?? Math.max(0, exposureTotal - exposureBeta));
+  const exposureTargetPct = report?.config?.etf_position_pct;
+  const hasBetaSplit = metrics?.exposure_beta_primary != null || metrics?.exposure_beta_defensive != null;
+  const hasBetaCurve = (report?.equity_curve ?? []).some((item) => item.beta_value != null);
   // 明细条数：主报告只带 *_total；旧缓存报告回退到本地数组长度。
   const tradesTotal = report?.trades_total ?? report?.trades?.length ?? 0;
   const ordersTotal = report?.orders_total ?? report?.orders?.length ?? 0;
@@ -2541,11 +2553,11 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       </Field>
                       <Field
                         label="仓位（%权益）"
-                        hint="空仓时买入的 ETF 市值占账户权益比例（上限 70%，个股腿可满仓）"
+                        hint="空仓时买入的 ETF 市值占账户权益比例（上限 100%，仍受可用现金封顶；个股腿可满仓）"
                         error={configIssues.etf_position_pct}
                         action={<InlineSwitch checked={Boolean(config.etf_beta_coexist)} onCheckedChange={(checked) => updateConfig('etf_beta_coexist', checked)} label="与个股并存" title="与个股并存（不互斥）：选到个股后不清 ETF，与个股共用现金；建仓额度按可用现金封顶。关闭则回到「个股空仓才持 ETF、选到个股清仓」" />}
                       >
-                        <NumberInput unit="%" min={1} max={70} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
+                        <NumberInput unit="%" min={1} max={100} step={1} value={Number(((config.etf_position_pct ?? 0.2) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_position_pct', Number(value) / 100)} />
                       </Field>
                       <Field
                         label="入场均线（日）"
@@ -2560,6 +2572,29 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                       <Field label="不追高上限（偏离均线 %）" hint="指数收盘高于入场均线超过该幅度时不建仓，等回踩再买；0 关闭" error={configIssues.etf_entry_max_deviation}><NumberInput unit="%" min={0} max={50} step={0.5} value={Number(((config.etf_entry_max_deviation ?? 0) * 100).toFixed(1))} onChange={(value) => updateConfig('etf_entry_max_deviation', Number(value) / 100)} /></Field>
                       <Field label="清仓后冷却（交易日）" hint="ETF 清仓后至少 N 个交易日内不再建仓，抑制均线附近反复打脸；0 关闭" error={configIssues.etf_reentry_cooldown_days}><NumberInput unit="日" min={0} max={60} step={1} precision={0} value={config.etf_reentry_cooldown_days ?? 0} onChange={(value) => updateConfig('etf_reentry_cooldown_days', Number(value))} /></Field>
                     </FormGrid>
+                    <div className="mt-3 border-t pt-3">
+                      <SwitchRow
+                        className="mt-1"
+                        label="持仓期再平衡补仓"
+                        description="持有主腿期间趋势仍成立、无出场信号与在途订单时，用可用现金把 ETF 敞口补回目标仓位（只补不减、不卖个股；受可用现金封顶）"
+                        checked={Boolean(config.etf_rebalance_enabled)}
+                        onCheckedChange={(checked) => updateConfig('etf_rebalance_enabled', checked)}
+                        disabled={!config.etf_beta_enabled}
+                      />
+                      <FormGrid className="mt-2">
+                        <Field label="再平衡触发缺口（%权益）" hint="当前 ETF 市值低于「权益 × 仓位目标」超过该缺口才补仓；低于容差不交易，避免每日小额补仓磨损" error={configIssues.etf_rebalance_tolerance_pct}>
+                          <NumberInput unit="%" min={0} max={99} step={1} disabled={!config.etf_rebalance_enabled} value={Number(((config.etf_rebalance_tolerance_pct ?? 0.05) * 100).toFixed(0))} onChange={(value) => updateConfig('etf_rebalance_tolerance_pct', Number(value) / 100)} />
+                        </Field>
+                      </FormGrid>
+                      <SwitchRow
+                        className="mt-1"
+                        label="个股买入现金不足时卖出主腿 ETF"
+                        description="开启（默认）=旧行为：个股资金缺口先卖补位 ETF、不足再卖主腿 159915；关闭后不卖主腿，个股只能用手头现金（补位 ETF 让位不受影响）"
+                        checked={config.etf_funding_sell_enabled !== false}
+                        onCheckedChange={(checked) => updateConfig('etf_funding_sell_enabled', checked)}
+                        disabled={!config.etf_beta_enabled}
+                      />
+                    </div>
                     <div className="mt-3 border-t pt-3">
                       <SwitchRow className="mt-1" label="补位 ETF · 双空仓停车场（cash_parking）" description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出" checked={Boolean(config.etf_defensive_enabled)} onCheckedChange={(checked) => updateConfig('etf_defensive_enabled', checked)} disabled={!config.etf_beta_enabled} />
                       <fieldset disabled={!config.etf_defensive_enabled} className="m-0 mt-2 min-w-0 border-0 p-0">
@@ -3037,7 +3072,7 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                 )}
 
                 <div className="mb-3 grid gap-3 xl:grid-cols-[minmax(0,1fr)_300px] xl:grid-rows-[auto_auto]">
-                  <Panel className="xl:col-start-1 xl:row-start-1" title="权益与风险轨迹" description="账户权益、持仓占用与回撤随时间的变化" action={<div className="flex items-center gap-2 text-[10px] text-muted-foreground"><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-primary" />账户权益</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#64748b]" />账户权益（含出金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#b45309]" />持仓市值（实际占用资金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-success" />回撤</span></div>}>
+                  <Panel className="xl:col-start-1 xl:row-start-1" title="权益与风险轨迹" description="账户权益、持仓占用与回撤随时间的变化" action={<div className="flex items-center gap-2 text-[10px] text-muted-foreground"><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-primary" />账户权益</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#64748b]" />账户权益（含出金）</span><span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#b45309]" />持仓市值（实际占用资金）</span>{hasBetaCurve && <span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-[#138064]" />ETF beta 市值</span>}<span className="inline-flex items-center gap-1"><i className="size-1.5 rounded-full bg-success" />回撤</span></div>}>
                     <div className="h-[320px] w-full">
                       {report.equity_curve.length > 0 ? (
                         <ResponsiveContainer width="100%" height="100%">
@@ -3047,11 +3082,31 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                             <XAxis dataKey="date" tickFormatter={(value: string) => value.slice(5, 10)} tick={{ fill: '#85858f', fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={48} dy={8} />
                             <YAxis yAxisId="money" tickFormatter={(value: number) => `${(value / 10000).toFixed(0)}万`} tick={{ fill: '#85858f', fontSize: 11 }} axisLine={false} tickLine={false} width={52} domain={['auto', 'auto']} />
                             <YAxis yAxisId="drawdown" orientation="right" tickFormatter={(value: number) => `${(value * 100).toFixed(0)}%`} tick={{ fill: '#9a9aa3', fontSize: 11 }} axisLine={false} tickLine={false} width={42} domain={['auto', 0]} />
-                            <Tooltip content={({ active, payload, label }) => active && payload?.length ? <div className="rounded-lg border bg-popover p-3 text-xs shadow-md"><strong className="block text-foreground">{label}</strong>{[['账户权益', money(payload[0].payload.equity)], ['账户权益（含出金）', money(payload[0].payload.equity_incl_withdrawal)], ['持仓市值（实际占用）', money(payload[0].payload.market_value)], ['实际投入（个股永久仓成本）', money(payload[0].payload.invested)], ['可用现金', money(payload[0].payload.cash)], ['回撤（含提现）', percent(payload[0].payload.drawdown)], ['持仓数量', integer(payload[0].payload.position_qty)]].map(([k, v]) => <div key={String(k)} className="mt-1 flex items-center justify-between gap-4"><span className="text-muted-foreground">{k}</span><b className="font-mono text-foreground">{v}</b></div>)}</div> : null} />
+                            <Tooltip content={({ active, payload, label }) => {
+                              if (!active || !payload?.length) return null;
+                              const point = payload[0].payload as EquityPoint;
+                              const rows: [string, string][] = [
+                                ['账户权益', money(point.equity)],
+                                ['账户权益（含出金）', money(point.equity_incl_withdrawal)],
+                                ['持仓市值（实际占用）', money(point.market_value)],
+                                ...(point.beta_value != null ? [
+                                  ['其中：ETF beta 市值', money(point.beta_value)] as [string, string],
+                                  ...(point.beta_primary_value != null ? [['  · 主腿 ETF', money(point.beta_primary_value)] as [string, string]] : []),
+                                  ...(point.beta_defensive_value != null ? [['  · 补位 ETF', money(point.beta_defensive_value)] as [string, string]] : []),
+                                  ['其中：个股市值', money(Math.max(0, (point.market_value ?? 0) - point.beta_value))] as [string, string],
+                                ] : []),
+                                ['实际投入（个股永久仓成本）', money(point.invested)],
+                                ['可用现金', money(point.cash)],
+                                ['回撤（含提现）', percent(point.drawdown)],
+                                ['持仓数量', integer(point.position_qty)],
+                              ];
+                              return <div className="rounded-lg border bg-popover p-3 text-xs shadow-md"><strong className="block text-foreground">{label}</strong>{rows.map(([k, v]) => <div key={k} className="mt-1 flex items-center justify-between gap-4"><span className="text-muted-foreground">{k}</span><b className="font-mono text-foreground">{v}</b></div>)}</div>;
+                            }} />
                             <Area yAxisId="money" type="monotone" dataKey="equity" stroke="#5046d8" strokeWidth={2.2} fill="url(#equityFill)" activeDot={{ r: 4, fill: '#5046d8', stroke: '#fff', strokeWidth: 2 }} />
                              <Line yAxisId="money" type="monotone" dataKey="equity_incl_withdrawal" stroke="#64748b" strokeWidth={1.6} strokeDasharray="6 4" dot={false} />
-                            <Line yAxisId="money" type="monotone" dataKey="market_value" stroke="#b45309" strokeWidth={1.5} dot={false} strokeDasharray="5 4" />
-                            <Line yAxisId="drawdown" type="stepAfter" dataKey="drawdown" stroke="#138064" strokeWidth={1.4} dot={false} />
+                             <Line yAxisId="money" type="monotone" dataKey="market_value" stroke="#b45309" strokeWidth={1.5} dot={false} strokeDasharray="5 4" />
+                             {hasBetaCurve && <Line yAxisId="money" type="monotone" dataKey="beta_value" stroke="#138064" strokeWidth={1.2} dot={false} strokeDasharray="2 3" />}
+                             <Line yAxisId="drawdown" type="stepAfter" dataKey="drawdown" stroke="#138064" strokeWidth={1.4} dot={false} />
                           </ComposedChart>
                         </ResponsiveContainer>
                       ) : <EmptyState compact title="暂无权益曲线" description="报告未返回可绘制的时序数据。" />}
@@ -3070,7 +3125,6 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                         ...(betaInfo?.enabled ? [{ icon: Layers3, label: 'ETF beta 净贡献', value: signedMoney(Number(betaInfo.pnl ?? 0)), note: `${integer(Number(betaInfo.trade_count ?? 0))} 笔 · ${betaInfo.exit_reason || '持仓中'}`, tone: Number(betaInfo.pnl ?? 0) >= 0 ? 'text-destructive' : 'text-success' }] : []),
                         { icon: CircleDollarSign, label: '累计交易费用', value: money(metrics.total_fees), note: '五項分项相加，滑点另计' },
                         ...(metrics.total_withdrawn != null ? [{ icon: Landmark, label: '累计提现', value: money(metrics.total_withdrawn), note: `${metrics.withdrawn_count ? `${integer(metrics.withdrawn_count)} 笔` : '未提取'}${metrics.profit_withdrawn != null && metrics.profit_withdrawn > 0 ? ' · 盈利' : ''}`, tone: (metrics.total_withdrawn ?? 0) > 0 ? 'text-destructive' : undefined }] : []),
-                        { icon: Activity, label: '平均资金敞口', value: percent(metrics.exposure), note: '权益占比' },
                       ].map(({ icon: Icon, label, value, note, tone }) => (
                         <div key={label} className="flex flex-1 flex-col justify-center rounded-lg border bg-card px-2.5 py-2">
                           <div className="flex items-center gap-2">
@@ -3080,6 +3134,39 @@ export default function BacktestPage({ initialReportId, initialBatchJobId }: { i
                           {note && <div className="mt-1 whitespace-normal break-words text-right text-[10px] text-muted-foreground">{note}</div>}
                         </div>
                       ))}
+                      {(() => {
+                        const total = exposureTotal;
+                        const stock = Math.max(0, exposureStock);
+                        const beta = Math.max(0, exposureBeta);
+                        const base = Math.max(total, stock + beta, 1e-9);
+                        return (
+                          <div className="flex flex-1 flex-col justify-center rounded-lg border bg-card px-2.5 py-2" title="平均资金敞口 = 每个交易日 (个股市值 + ETF beta 市值) / 当日权益 的算术平均，空仓日也计入。持有天数占比 = beta 持仓天数 / 回测交易日数。实际平均 ≈ 持有天数占比 × 持仓日平均比例；目标仓位还会被可用现金、择时出场与权益增长摊薄。">
+                            <div className="flex items-center gap-2">
+                              <span className="grid size-7 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground"><Activity className="size-3.5" /></span>
+                              <div className="min-w-0 flex-1">
+                                <small className="block text-[10px] text-muted-foreground">平均资金敞口</small>
+                                <strong className="block font-mono text-[13px]">{percent(total)}</strong>
+                              </div>
+                              {exposureTargetPct != null && <span className="text-[10px] text-muted-foreground">目标 ETF {percent(exposureTargetPct, 0)}</span>}
+                            </div>
+                            <div className="mt-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                              {stock > 0 && <span className="h-full bg-[#b45309]" style={{ width: `${(stock / base) * 100}%` }} />}
+                              {beta > 0 && <span className="h-full bg-primary" style={{ width: `${(beta / base) * 100}%` }} />}
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-muted-foreground">
+                              <span>个股 {percent(stock)} · ETF {percent(beta)}</span>
+                              {metrics.beta_holding_ratio != null && <span>beta 持有 {percent(metrics.beta_holding_ratio)}</span>}
+                              {metrics.beta_primary_holding_ratio != null && <span>主腿持有 {percent(metrics.beta_primary_holding_ratio)}</span>}
+                              {metrics.idle_ratio != null && <span>完全空仓 {percent(metrics.idle_ratio)}</span>}
+                            </div>
+                            {hasBetaSplit && (
+                              <div className="mt-0.5 text-[10px] text-muted-foreground">
+                                主腿 {report?.config?.etf_symbol ?? 'sz.159915'} {metrics.exposure_beta_primary != null ? percent(metrics.exposure_beta_primary) : '—'} · 补位 {metrics.exposure_beta_defensive != null ? percent(metrics.exposure_beta_defensive) : '—'}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="mt-1 flex items-center gap-2 pt-1 text-[10px] font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />风险调整<span className="h-px flex-1 bg-border" /></div>
                       {([
                         { icon: Gauge, label: 'Calmar', value: number(cf.calmar_ratio), note: '年化收益 / 最大回撤（TWR）' },

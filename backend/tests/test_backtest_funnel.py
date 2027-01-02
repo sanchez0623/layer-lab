@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.backtest import FunnelRotationBacktest
-from app.domain import Bar, StrategyConfig
+from app.domain import Bar, OrderRequest, StrategyConfig
 from app.etf_data import cache_path, save_etf_bars
 from app.rotation_trail import aggregate_trail, enrich_trail
 from app.screener import ScreenerConfig
@@ -798,6 +798,68 @@ def test_funnel_etf_does_not_enter_when_stock_target_exists(tmp_path, monkeypatc
         )
     }
     engine._current_symbol = "sz.300101"
+    engine._manage_beta("2025-08-22")
+    assert not [o for o in engine.account.orders if o.purpose == "BETA"]
+
+
+def _beta_rebalance_engine(tmp_path, monkeypatch, **config_overrides):
+    """已持主腿 ETF、指数趋势仍向上的引擎：用于持仓期再平衡补仓测试。"""
+    monkeypatch.setenv("WB_DATA_DIR", str(tmp_path / "data"))
+    store = _build_store(tmp_path / "u.db", gate_up=True)
+    cfg = dict(etf_beta_enabled=False, etf_rebalance_enabled=True)
+    cfg.update(config_overrides)
+    engine = FunnelRotationBacktest(
+        store=store, market=_DummyMarket(),
+        screener_config=ScreenerConfig(boards=[BOARD_GEM], enable_fundamental_veto=False,
+            chg20_min=None, chg_window_days=20, l1_stabilize_days=0,
+            l0_ret20_open=None, min_amount=5e8),
+        initial_cash=1_000_000.0, config=StrategyConfig(**cfg),
+        start_date="2025-08-20", end_date="2025-08-25", name="beta rebalance",
+    )
+    engine.etf_enabled = True
+    engine.etf_symbol = "sz.159915"
+    engine.etf_bars_by_date = {
+        "2025-08-22": Bar(
+            timestamp=datetime(2025, 8, 22, 15), symbol="sz.159915",
+            open=3.0, high=3.0, low=3.0, close=3.0, volume=1e7, amount=3e7,
+            timeframe="daily",
+        )
+    }
+    # 指数缓涨 100 根：站上 60/20 日线且偏离不超 8%，趋势成立。
+    engine.index_history = {
+        BOARD_GEM: _bars("sz.399006", [100 + index * 0.05 for index in range(100)]),
+    }
+    position = engine.account.position("sz.159915")
+    position.beta_qty = 10_000
+    position.beta_cost = 30_000.0
+    engine.account.mark("sz.159915", 3.0)
+    return engine
+
+
+def test_beta_rebalance_buys_deficit_when_enabled(tmp_path, monkeypatch):
+    """开启再平衡：持有主腿期间按缺口补仓（只买不卖，留 0.2% 费用）。"""
+    engine = _beta_rebalance_engine(tmp_path, monkeypatch)
+    engine._manage_beta("2025-08-22")
+    buys = [o for o in engine.account.orders if o.purpose == "BETA" and o.side == "BUY"]
+    assert len(buys) == 1
+    assert buys[0].symbol == "sz.159915"
+    # 权益 = 100 万现金 + 3 万 ETF = 103 万；目标 20% = 20.6 万；缺口 17.6 万 / 3.0 → 58,600 份
+    assert buys[0].quantity == 58_600
+    assert buys[0].execution_mode == "NEXT_OPEN"
+
+
+def test_beta_rebalance_disabled_keeps_old_no_buy(tmp_path, monkeypatch):
+    engine = _beta_rebalance_engine(tmp_path, monkeypatch, etf_rebalance_enabled=False)
+    engine._manage_beta("2025-08-22")
+    assert not [o for o in engine.account.orders if o.purpose == "BETA"]
+
+
+def test_beta_rebalance_skipped_with_pending_stock_buy(tmp_path, monkeypatch):
+    engine = _beta_rebalance_engine(tmp_path, monkeypatch)
+    engine.account.submit_split(
+        OrderRequest(symbol="sz.300101", side="BUY", quantity=100, execution_mode="NEXT_OPEN"),
+        datetime(2025, 8, 22, 15),
+    )
     engine._manage_beta("2025-08-22")
     assert not [o for o in engine.account.orders if o.purpose == "BETA"]
 

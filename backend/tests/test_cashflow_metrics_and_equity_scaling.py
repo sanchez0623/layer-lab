@@ -181,6 +181,23 @@ def test_performance_metrics_exposes_exposure_breakdown() -> None:
     assert metrics["idle_ratio"] == pytest.approx(1 / 3, rel=1e-12)
 
 
+def test_performance_metrics_splits_beta_legs_and_holding_days() -> None:
+    """新报告逐日分腿字段：主腿/补位各自敞口 + 持有天数占比。"""
+    curve = [
+        {"date": "2020-01-02", "equity": 1_000_000.0, "market_value": 0.0, "beta_qty": 0, "beta_value": 0.0,
+         "beta_primary_value": 0.0, "beta_defensive_value": 0.0, "beta_symbol": None},
+        {"date": "2020-01-03", "equity": 1_000_000.0, "market_value": 300_000.0, "beta_qty": 50_000, "beta_value": 100_000.0,
+         "beta_primary_value": 100_000.0, "beta_defensive_value": 0.0, "beta_symbol": "sz.159915"},
+        {"date": "2020-01-06", "equity": 1_000_000.0, "market_value": 500_000.0, "beta_qty": 100_000, "beta_value": 500_000.0,
+         "beta_primary_value": 200_000.0, "beta_defensive_value": 300_000.0, "beta_symbol": "sh.518880"},
+    ]
+    metrics = performance_metrics(curve, 1_000_000.0, [], [], 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert metrics["exposure_beta_primary"] == pytest.approx((0.0 + 0.1 + 0.2) / 3, rel=1e-12)
+    assert metrics["exposure_beta_defensive"] == pytest.approx((0.0 + 0.0 + 0.3) / 3, rel=1e-12)
+    assert metrics["beta_holding_ratio"] == pytest.approx(2 / 3, rel=1e-12)
+    assert metrics["beta_primary_holding_ratio"] == pytest.approx(2 / 3, rel=1e-12)
+
+
 def test_performance_metrics_writes_equity_incl_withdrawal_per_point() -> None:
     """含出金权益逐点落库：提现日前等于原始 equity，提现日及其后加回累计提现。
 

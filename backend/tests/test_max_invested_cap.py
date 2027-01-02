@@ -196,10 +196,11 @@ def test_max_invested_pct_full_exposure_1_0_is_legal():
     assert StrategyConfig(max_invested_pct=1.0).max_invested_pct == pytest.approx(1.0)
 
 
-def test_etf_position_pct_capped_at_70():
-    """ETF 底仓单腿上限 70%：0.7 合法；>0.7 → ValueError（单腿校验保留）。"""
-    assert StrategyConfig(etf_position_pct=0.7).etf_position_pct == pytest.approx(0.7)
-    for bad in (0.71, 0.8, 1.0):
+def test_etf_position_pct_capped_at_100():
+    """ETF 底仓单腿上限 100%：0.7/0.8/1.0 合法；>1.0 或 ≤0 → ValueError。"""
+    for pct in (0.7, 0.8, 1.0):
+        assert StrategyConfig(etf_position_pct=pct).etf_position_pct == pytest.approx(pct)
+    for bad in (1.01, 1.2, 0.0, -0.1):
         with pytest.raises(ValueError):
             StrategyConfig(etf_position_pct=bad)
 

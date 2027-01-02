@@ -860,3 +860,45 @@ def test_ensure_equity_incl_withdrawal_idempotent_and_skips_without_data():
     assert _ensure_equity_incl_withdrawal(no_curve) == no_curve
     empty_curve = {"equity_curve": [], "withdrawals": []}
     assert _ensure_equity_incl_withdrawal(empty_curve) == empty_curve
+
+
+def test_ensure_exposure_breakdown_backfills_legacy_split_by_symbol():
+    """旧报告无分腿字段：按 beta_symbol 归属主腿/补位近似补齐，且不写库、不伪造。"""
+    from app.main import _ensure_exposure_breakdown
+
+    curve = [
+        {"date": "2020-01-02", "equity": 1_000_000.0, "market_value": 0.0, "beta_value": 0.0, "beta_symbol": None},
+        {"date": "2020-01-03", "equity": 1_000_000.0, "market_value": 300_000.0, "beta_value": 100_000.0, "beta_symbol": "sz.159915"},
+        {"date": "2020-01-06", "equity": 1_000_000.0, "market_value": 500_000.0, "beta_value": 500_000.0, "beta_symbol": "sh.518880"},
+    ]
+    report = {"config": {"etf_symbol": "sz.159915"}, "metrics": {}, "equity_curve": curve}
+    m = _ensure_exposure_breakdown(report)["metrics"]
+    assert m["exposure_total"] == pytest.approx((0.0 + 0.3 + 0.5) / 3, rel=1e-12)
+    assert m["exposure_stock"] == pytest.approx((0.0 + 0.2 + 0.0) / 3, rel=1e-12)
+    assert m["exposure_beta"] == pytest.approx((0.0 + 0.1 + 0.5) / 3, rel=1e-12)
+    assert m["exposure_beta_primary"] == pytest.approx(0.1 / 3, rel=1e-12)
+    assert m["exposure_beta_defensive"] == pytest.approx(0.5 / 3, rel=1e-12)
+    assert m["idle_ratio"] == pytest.approx(1 / 3, rel=1e-12)
+    assert m["beta_holding_ratio"] == pytest.approx(2 / 3, rel=1e-12)
+    assert m["beta_primary_holding_ratio"] == pytest.approx(1 / 3, rel=1e-12)
+    # 读取时派生：不把新字段写回曲线
+    assert all("beta_primary_value" not in item for item in curve)
+
+
+def test_ensure_exposure_breakdown_no_beta_data_keeps_split_none():
+    """完全没有 beta 数据时：只补总量口径，分腿与持有占比保持 None。"""
+    from app.main import _ensure_exposure_breakdown
+
+    curve = [
+        {"date": "2020-01-02", "equity": 1_000_000.0, "market_value": 0.0},
+        {"date": "2020-01-03", "equity": 1_000_000.0, "market_value": 300_000.0},
+    ]
+    report = {"config": {}, "metrics": {}, "equity_curve": curve}
+    m = _ensure_exposure_breakdown(report)["metrics"]
+    assert m["exposure_total"] == pytest.approx(0.15, rel=1e-12)
+    assert m["exposure_stock"] == pytest.approx(0.15, rel=1e-12)
+    assert m["exposure_beta"] == pytest.approx(0.0, rel=1e-12)
+    assert m["exposure_beta_primary"] is None
+    assert m["exposure_beta_defensive"] is None
+    assert m["beta_holding_ratio"] is None
+    assert m["beta_primary_holding_ratio"] is None

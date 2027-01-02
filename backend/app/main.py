@@ -20,12 +20,14 @@ from . import auth
 from .backtest import (
     FunnelRotationBacktest, L1MetricsCacheSlot, ScreenCache,
     apply_repo_income, cashflow_adjusted_series,
-    decompose_round_pnl, monthly_breakdown, rolling_3y_returns,
+    decompose_round_pnl, exposure_breakdown, monthly_breakdown, rolling_3y_returns,
     performance_metrics, repo_rate_for_date, run_funnel_backtest,
 )
 from .backtest_jobs import BacktestBusyError, BacktestJobManager, Execution, multi_states
 from .backtest_process import build_funnel_engine, process_workers
-from .beta_sleeve import entry_allowed, exit_reason, reentry_cooldown_ready, target_quantity
+from .beta_sleeve import (
+    entry_allowed, exit_reason, rebalance_buy_quantity, reentry_cooldown_ready, target_quantity,
+)
 from .broker import BrokerAccount
 from .calendar_api import FuyaoCalendar
 from .data import dataset_from_bars, read_csv_bars, save_demo_datasets
@@ -580,7 +582,7 @@ class AccountConfigRequest(BaseModel):
     # 指数 beta 腿（ETF）：空仓期间用创业板 ETF 承接 beta，选到个股后卖出换股。
     etf_beta_enabled: bool | None = None
     etf_symbol: str | None = Field(default=None, pattern=r"^(sh|sz)\.\d{6}$")
-    etf_position_pct: float | None = Field(default=None, gt=0, le=0.7)
+    etf_position_pct: float | None = Field(default=None, gt=0, le=1.0)
     etf_entry_ma_days: int | None = Field(default=None, ge=2, le=250)
     etf_exit_ma_days: int | None = Field(default=None, ge=2, le=250)
     etf_hard_stop_pct: float | None = Field(default=None, gt=0, lt=1)
@@ -591,6 +593,11 @@ class AccountConfigRequest(BaseModel):
     etf_beta_coexist: bool | None = None
     # 入场是否额外要求「同时站上出场均线」（默认 True=要，防 T+1 隔日空转；False=只看入场均线）。
     etf_entry_require_exit_ma: bool | None = None
+    # 持仓期再平衡补仓（默认关）：持有主腿期间按缺口补回 etf_position_pct 目标。
+    etf_rebalance_enabled: bool | None = None
+    etf_rebalance_tolerance_pct: float | None = Field(default=None, ge=0, lt=1)
+    # 个股买入现金不足时是否允许卖 159915 主腿补流动性（默认 True=旧行为）。
+    etf_funding_sell_enabled: bool | None = None
     # 盈利提现：把已落袋盈利从账户现金中取出（模拟真实提现，减少可买资金与权益）。
     # mode: none=关闭 / monthly=每月提现 / per_trade=每笔提现；method: ratio=按盈利比例 / fixed=按固定金额。
     withdraw_mode: Literal["none", "monthly", "per_trade"] | None = None
@@ -864,6 +871,72 @@ def _ensure_extended_metrics(report: dict) -> dict:
     # robustness 键已存在，setdefault 见键存在会跳过、永远刷不成新口径）。
     # performance_metrics 由同一 equity_curve+rounds 派生，口径与全库一致。
     metrics["robustness"] = full.get("robustness")
+    return report
+
+
+def _ensure_exposure_breakdown(report: dict) -> dict:
+    """旧报告没有敞口拆分字段：读取时按权益曲线补算（只读派生、不写库）。
+
+    新报告在 ``performance_metrics`` 已算好并随 payload 落库；这里兜底旧 payload：
+    - 缺 ``exposure_total/stock/beta/idle_ratio`` → 按当前口径补算；
+    - 缺分腿字段：有 ``beta_primary_value/beta_defensive_value`` 用精确值；否则在
+      存在 ``beta_value + beta_symbol`` 时按 ``beta_symbol`` 归属主腿
+      （``config.etf_symbol``）、其余归补位（近似口径，现有 56 份报告因此也能看到
+      159915 拆分）；都没有则保持缺失，不伪造 0；
+    - 缺持有天数占比 → 按 ``beta_qty/beta_value`` 补算。
+    """
+    metrics = report.get("metrics")
+    if not isinstance(metrics, dict):
+        return report
+    equity_curve = report.get("equity_curve") or []
+    if not equity_curve:
+        return report
+    parts = exposure_breakdown(equity_curve)
+    for key in ("exposure_total", "exposure_stock", "exposure_beta", "idle_ratio"):
+        if metrics.get(key) is None:
+            metrics[key] = parts.get(key)
+    if metrics.get("exposure_beta_primary") is None or metrics.get("exposure_beta_defensive") is None:
+        has_primary = any("beta_primary_value" in item for item in equity_curve)
+        has_defensive = any("beta_defensive_value" in item for item in equity_curve)
+        if has_primary and has_defensive:
+            if metrics.get("exposure_beta_primary") is None:
+                metrics["exposure_beta_primary"] = parts.get("exposure_beta_primary")
+            if metrics.get("exposure_beta_defensive") is None:
+                metrics["exposure_beta_defensive"] = parts.get("exposure_beta_defensive")
+        elif any("beta_value" in item and "beta_symbol" in item for item in equity_curve):
+            primary_symbol = str(
+                (report.get("config") or {}).get("etf_symbol") or "sz.159915"
+            ).lower()
+            n = len(equity_curve)
+            primary_sum = 0.0
+            defensive_sum = 0.0
+            primary_days = 0
+            for item in equity_curve:
+                equity = float(item.get("equity") or 0.0)
+                if equity <= 0:
+                    continue
+                value = float(item.get("beta_value") or 0.0)
+                if value <= 0:
+                    continue
+                if str(item.get("beta_symbol") or "").lower() == primary_symbol:
+                    primary_sum += value / equity
+                    primary_days += 1
+                else:
+                    defensive_sum += value / equity
+            if metrics.get("exposure_beta_primary") is None:
+                metrics["exposure_beta_primary"] = primary_sum / n
+            if metrics.get("exposure_beta_defensive") is None:
+                metrics["exposure_beta_defensive"] = defensive_sum / n
+            if metrics.get("beta_primary_holding_ratio") is None:
+                metrics["beta_primary_holding_ratio"] = primary_days / n
+    # 无任何 beta 数据时明确返回 null（不伪造 0），前端据此隐藏分腿展示。
+    for key in ("exposure_beta_primary", "exposure_beta_defensive"):
+        if key not in metrics:
+            metrics[key] = None
+    if metrics.get("beta_holding_ratio") is None:
+        metrics["beta_holding_ratio"] = parts.get("beta_holding_ratio")
+    if metrics.get("beta_primary_holding_ratio") is None:
+        metrics["beta_primary_holding_ratio"] = parts.get("beta_primary_holding_ratio")
     return report
 
 
@@ -1221,7 +1294,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.7.1",
+        version="4.7.3",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -2203,6 +2276,45 @@ def create_app() -> FastAPI:
                     symbol=bar.symbol, side="SELL", quantity=position.beta_qty,
                     execution_mode="NEXT_BAR", purpose="BETA", reason=reason,
                 ), bar.timestamp)
+            # 持仓期再平衡补仓（默认关）：趋势仍成立、无出场信号/在途卖单/在途个股买单时，
+            # 用可用现金把敞口补回目标（只补不减、不卖个股）。
+            if (
+                reason is None
+                and not pending
+                and config.etf_rebalance_enabled
+                and entry_allowed(
+                    series, config.etf_entry_ma_days, config.etf_exit_ma_days,
+                    max_deviation=config.etf_entry_max_deviation,
+                    require_exit_ma=config.etf_entry_require_exit_ma,
+                )
+                and not any(
+                    order.purpose != "BETA" and order.side == "BUY"
+                    and order.status in {"PENDING", "PARTIALLY_FILLED"}
+                    for order in account.orders
+                )
+            ):
+                rules = rules_for(bar.symbol)
+                current_beta = sum(
+                    p.beta_qty * p.last_price
+                    for p in account.positions.values() if p.beta_qty > 0
+                )
+                qty = rebalance_buy_quantity(
+                    account.equity, config.etf_position_pct, current_beta, bar.close,
+                    tolerance_pct=config.etf_rebalance_tolerance_pct,
+                    available_cash=account.available_cash,
+                    min_qty=rules.min_qty, step=rules.step,
+                )
+                pending_buy = any(
+                    order.symbol == bar.symbol and order.purpose == "BETA" and order.side == "BUY"
+                    and order.status in {"PENDING", "PARTIALLY_FILLED"}
+                    for order in account.orders
+                )
+                if qty > 0 and not pending_buy:
+                    account.submit_split(OrderRequest(
+                        symbol=bar.symbol, side="BUY", quantity=qty,
+                        execution_mode="NEXT_BAR", purpose="BETA",
+                        reason="持仓再平衡补足 ETF 仓位",
+                    ), bar.timestamp)
             return
         if not config.etf_beta_coexist and (account.has_stock_position or target):
             return
@@ -3516,8 +3628,10 @@ def create_app() -> FastAPI:
             data_info["daily_source_resolved"] = resolve_daily_source(report)
         return _slim_records(
             _slim_rotation_trail(
-                _ensure_equity_incl_withdrawal(
-                    _ensure_beta_win_rate(_ensure_extended_metrics(_ensure_monthly(report)))
+                _ensure_exposure_breakdown(
+                    _ensure_equity_incl_withdrawal(
+                        _ensure_beta_win_rate(_ensure_extended_metrics(_ensure_monthly(report)))
+                    )
                 )
             )
         )

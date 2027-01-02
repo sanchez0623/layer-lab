@@ -1004,7 +1004,9 @@ class LayeredTStrategy(Strategy):
                 return orders
 
         # ---- 主腿 fallback：补位不足 / 未开启补位时，按缺口部分卖 159915 ----
-        if not self.config.etf_beta_coexist:
+        # ``etf_funding_sell_enabled=False`` 时不再卖主腿补个股现金缺口
+        # （补位 ETF 让位不受影响；个股买单只能用手头可用现金）。
+        if not self.config.etf_beta_coexist or not self.config.etf_funding_sell_enabled:
             return orders
         held = account.positions.get(self.config.etf_symbol)
         sellable = held.beta_sellable_qty if held else 0
