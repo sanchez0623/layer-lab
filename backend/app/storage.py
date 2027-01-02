@@ -21,7 +21,7 @@ PAPER_EQUITY_SOURCES = ("live", "replay")
 # 与回测 equity_curve 对齐的字段（回测见 backtest.py 的 equity_curve.append）。
 PAPER_EQUITY_FIELDS = (
     "date", "ts", "equity", "cash", "market_value", "beta_value",
-    "invested", "position_qty", "beta_qty",
+    "invested", "position_qty", "beta_qty", "repo_income",
 )
 
 
@@ -187,6 +187,7 @@ class SQLiteStorage:
                     account_id TEXT NOT NULL, date TEXT NOT NULL, ts TEXT NOT NULL,
                     equity REAL, cash REAL, market_value REAL, beta_value REAL,
                     invested REAL, position_qty INTEGER, beta_qty INTEGER,
+                    repo_income REAL NOT NULL DEFAULT 0,
                     source TEXT NOT NULL DEFAULT 'live',
                     PRIMARY KEY (account_id, date, ts)
                 );
@@ -296,6 +297,20 @@ class SQLiteStorage:
                     )
                 except sqlite3.OperationalError:
                     pass  # 列已存在
+
+            # paper_equity 存量库补列（v4.8.0）：逐日净值快照记录当日逆回购净收益。
+            # 先查 PRAGMA table_info 判缺再 ALTER，幂等；旧行默认 0（= 未计提/关闭）。
+            paper_equity_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(paper_equity)")
+            }
+            if "repo_income" not in paper_equity_columns:
+                try:
+                    connection.execute(
+                        "ALTER TABLE paper_equity "
+                        "ADD COLUMN repo_income REAL NOT NULL DEFAULT 0"
+                    )
+                except sqlite3.OperationalError:
+                    pass  # 列已存在（并发启动）
 
             # 回测列表覆盖索引：必须建在补列之后（旧库要先有 rolling_3y_return / daily_source）。
             # backtests 的物理列序是 id,name,status,created_at,**payload**,摘要列——
@@ -882,7 +897,7 @@ class SQLiteStorage:
             connection.execute(
                 "INSERT OR REPLACE INTO paper_equity("
                 "account_id,date,ts,equity,cash,market_value,beta_value,invested,"
-                "position_qty,beta_qty,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "position_qty,beta_qty,repo_income,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     account_id, day, ts,
                     _equity_number(row.get("equity")),
@@ -892,6 +907,8 @@ class SQLiteStorage:
                     _equity_number(row.get("invested")),
                     _equity_quantity(row.get("position_qty")),
                     _equity_quantity(row.get("beta_qty")),
+                    # 列 NOT NULL DEFAULT 0：缺省/None 一律按 0（未计提）落库。
+                    float(row.get("repo_income") or 0.0),
                     source,
                 ),
             )

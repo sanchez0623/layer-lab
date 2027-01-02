@@ -77,12 +77,19 @@ def max_invested_from_fills(fills: Iterable[Fill]) -> float:
     return peak
 
 
-def paper_account_metrics(account: BrokerAccount) -> dict[str, Any]:
-    """模拟盘账户指标（只含不依赖逐日净值序列的字段）。
+def paper_account_metrics(
+    account: BrokerAccount, equity_curve: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """模拟盘账户指标（除 ``repo_income_total`` 外只含不依赖逐日净值序列的字段）。
 
     提现口径与回测 ``performance_metrics`` 一致：只有「以盈利为基准」
     （``withdrawals[].period_profit > 0``）的提现才加回净利，不能把亏损月份的
     固定金额提现也算成收益。``net_profit = equity + profit_withdrawn - initial_cash``。
+
+    参数 ``equity_curve``：``storage.list_paper_equity_daily`` 的逐日行（当日最后一条）。
+    为空/缺省时 ``repo_income_total = 0.0``（无净值快照 = 未计提过逆回购收益）。
+    ``repo_income_total`` 与回测 ``performance_metrics`` 同名同口径：
+    逐日 ``repo_income`` 之和（v4.8.0 起模拟盘 paper_equity 也落该列）。
     """
     initial_cash = money(account.initial_cash)
     final_equity = money(account.equity)
@@ -94,6 +101,9 @@ def paper_account_metrics(account: BrokerAccount) -> dict[str, Any]:
     net_profit = money(final_equity + profit_withdrawn - initial_cash)
     trades = list(account.trades or [])
     beta_fills = [fill for fill in trades if fill.purpose == "BETA"]
+    repo_income_total = money(sum(
+        float(point.get("repo_income") or 0.0) for point in (equity_curve or [])
+    ))
     return {
         "initial_cash": initial_cash,
         "final_equity": final_equity,
@@ -117,6 +127,8 @@ def paper_account_metrics(account: BrokerAccount) -> dict[str, Any]:
         )),
         "beta_trade_count": len(beta_fills),
         "max_invested": max_invested_from_fills(trades),
+        # 闲置资金逆回购累计净收益（Σ 逐日净值 repo_income）：与回测 metrics 同名字段。
+        "repo_income_total": repo_income_total,
     }
 
 
@@ -178,7 +190,8 @@ def paper_beta_summary(account: BrokerAccount) -> dict[str, Any]:
 #   BETA 成交不参与切分（ETF 腿是空仓期的替补，不属于个股轮次）。
 # 分腿口径直接复用回测 ``decompose_round_pnl``（单一真相源）：
 #   pnl = 轮次区间权益差；stock_pnl = pnl + 轮内提现 - beta_pnl - repo_in_round
-# （模拟盘 paper_equity 表不含 repo_income 列，离线求和恒为 0，与旧行为一致。）
+# （v4.8.0 起模拟盘 paper_equity 落 repo_income 列，逐日求和即轮内逆回购收益；
+#   旧快照缺该列时按 0 计，与旧行为一致。）
 # ---------------------------------------------------------------------------
 
 # 退出原因中文标签（对齐回测报告文案）。键是策略 / 委托里实际出现的 reason，
@@ -728,6 +741,7 @@ _SWITCH_GROUP_T = "做T"
 _SWITCH_GROUP_ADD = "加仓"
 _SWITCH_GROUP_EXIT = "持仓/退出"
 _SWITCH_GROUP_BETA = "ETF beta"
+_SWITCH_GROUP_DEFENSIVE = "补位 ETF（cash_parking）"
 
 
 def _fmt_pct(value: float | None, digits: int = 2) -> str:
@@ -762,6 +776,10 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
     config = account.config
     t_on = bool(config.enable_t)
     beta_on = bool(config.etf_beta_enabled)
+    defensive_on = bool(config.etf_defensive_enabled)
+    defensive_symbols = [str(item) for item in (config.etf_defensive_symbols or [])]
+    defensive_exit_ma_on = bool(config.etf_defensive_exit_ma_enabled)
+    defensive_hard_stop_on = bool(config.etf_defensive_hard_stop_enabled)
     amounts = [float(item) for item in (config.installment_amounts or [])]
     amount_preview = " / ".join(_fmt_wan(item) for item in amounts[:3])
     if len(amounts) > 3:
@@ -959,6 +977,51 @@ def paper_strategy_switches(account: BrokerAccount) -> dict[str, Any]:
                 "etf_beta_coexist", "与个股并存", beta_on,
                 "与个股并存" if config.etf_beta_coexist else "空仓期替补",
                 _SWITCH_GROUP_BETA,
+            ),
+        ],
+        # 补位 ETF（cash_parking）：字段与现有 ETF beta 条目同构（key/label/enabled/
+        # value/group/hint），只读展示账户配置快照；开关状态 / 标的 / 预算% /
+        # 自身均线出场与硬止损（含各自开关）。enabled 一律跟总开关，数值项在自身
+        # 开关关闭时显示「关闭」（数值保留在配置里，随时可重开）。
+        _SWITCH_GROUP_DEFENSIVE: [
+            _switch(
+                "etf_defensive_enabled", "补位 ETF（cash_parking）", defensive_on,
+                "开启" if defensive_on else "关闭", _SWITCH_GROUP_DEFENSIVE,
+                "闲置资金停车场：空仓且未选出个股时买入补位 ETF",
+            ),
+            _switch(
+                "etf_defensive_symbols", "补位 ETF 标的", defensive_on,
+                "、".join(defensive_symbols) if defensive_symbols else "未配置",
+                _SWITCH_GROUP_DEFENSIVE, "多只等权分摊预算",
+            ),
+            _switch(
+                "etf_defensive_budget_pct", "预算占可用现金", defensive_on,
+                _fmt_pct(config.etf_defensive_budget_pct), _SWITCH_GROUP_DEFENSIVE,
+                "总预算 = 可用现金 × 本比例",
+            ),
+            _switch(
+                "etf_defensive_exit_ma_enabled", "自身均线出场", defensive_on,
+                "开启" if defensive_exit_ma_on else "关闭", _SWITCH_GROUP_DEFENSIVE,
+                "补位 ETF 跌破自身均线时卖出",
+            ),
+            _switch(
+                "etf_defensive_exit_ma_days", "自身出场均线",
+                defensive_on and defensive_exit_ma_on,
+                f"{int(config.etf_defensive_exit_ma_days)} 日"
+                if defensive_exit_ma_on else "关闭",
+                _SWITCH_GROUP_DEFENSIVE, "用补位 ETF 自己的收盘价",
+            ),
+            _switch(
+                "etf_defensive_hard_stop_enabled", "自身硬止损开关", defensive_on,
+                "开启" if defensive_hard_stop_on else "关闭", _SWITCH_GROUP_DEFENSIVE,
+                "补位 ETF 自身回撤达到止损线时卖出",
+            ),
+            _switch(
+                "etf_defensive_hard_stop_pct", "自身硬止损",
+                defensive_on and defensive_hard_stop_on,
+                _fmt_pct(config.etf_defensive_hard_stop_pct)
+                if defensive_hard_stop_on else "关闭",
+                _SWITCH_GROUP_DEFENSIVE, "独立于主腿 etf_hard_stop_pct",
             ),
         ],
     }

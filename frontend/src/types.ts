@@ -1240,6 +1240,11 @@ export interface PaperMetrics {
   beta_trade_count: number;
   /** 永久仓成本峰值（按成交流水重放成本账本）。 */
   max_invested: number;
+  /**
+   * 闲置资金逆回购累计收益（元，Σ paper_equity.repo_income，已计入账户现金/权益）。
+   * 旧后端不返回该字段时为 undefined。
+   */
+  repo_income_total?: number;
 }
 
 export interface PaperMetricsResponse {

@@ -28,7 +28,7 @@ from app.storage import SQLiteStorage
 
 EQUITY_FIELDS = {
     "date", "ts", "equity", "cash", "market_value", "beta_value",
-    "invested", "position_qty", "beta_qty",
+    "invested", "position_qty", "beta_qty", "repo_income",
 }
 
 

@@ -50,7 +50,7 @@ STRATEGY_METRIC_KEYS = {
     "reverse_t_trade_count", "reverse_t_net_profit",
 }
 SWITCH_ITEM_KEYS = {"key", "label", "enabled", "value", "group", "hint"}
-SWITCH_GROUPS = ["止盈/风控", "做T", "加仓", "持仓/退出", "ETF beta"]
+SWITCH_GROUPS = ["止盈/风控", "做T", "加仓", "持仓/退出", "ETF beta", "补位 ETF（cash_parking）"]
 
 
 def zero_fee_config(**overrides) -> StrategyConfig:

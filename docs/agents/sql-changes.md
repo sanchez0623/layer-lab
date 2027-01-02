@@ -123,6 +123,7 @@
 | 2026-12-17 | 4.0.1 | `backtests` | 新增覆盖索引 `idx_backtests_list`（7 列） | 列表查询不再读 payload：存储层 1518ms → 3.3ms | `CREATE INDEX IF NOT EXISTS`，**放在补列循环之后** | `DROP INDEX idx_backtests_list;`（零数据损失，仅列表变慢） |
 | 2026-12-18 | 4.0.4 | `backtests` | 加列 `daily_source TEXT` + 换覆盖索引 `idx_backtests_list_v2`（8 列） | 报告与列表显示真实日线源（ths/quan），修 provider 恒为 `quan_parquet` 的误导 | `ALTER TABLE ADD COLUMN` 幂等 + `CREATE INDEX IF NOT EXISTS`（先 `DROP` 旧索引）+ 旧行按页惰性回填（无记录写 `''` 哨兵） | `DROP INDEX idx_backtests_list_v2;` 并重建旧索引；新列保留无害 |
 | 2026-12-27 | 4.5.0 | app.db | 新增 `optimization_jobs`、`optimization_trials` + `idx_opt_trials_job` | 参数优化与过拟合防护：任务/进度/结论 + 每 trial 摘要（metrics 摘要 + 收益统计 + 日收益，不落完整 equity_curve） | `CREATE TABLE/INDEX IF NOT EXISTS`（`_initialize` 幂等重放） | `DROP TABLE optimization_trials; DROP TABLE optimization_jobs;`（丢优化记录，不影响回测报告/模拟盘）；旧代码不读这两张表，保留无害 |
+| 2027-01-02 | 4.8.0 | `paper_equity` | 加列 `repo_income REAL NOT NULL DEFAULT 0` | 模拟盘闲置资金逆回购收益落库（当日净收益），页面可展示累计收益 `repo_income_total` 与逐日明细 | 新库 `CREATE TABLE` 带列；老库 `PRAGMA table_info` 判缺后 `ALTER TABLE ADD COLUMN`（幂等，重复启动跳过；存量行默认 0 = 未计提） | 保留无害（旧代码不读该列；`paper_equity` 行按列名读取，多一列不影响旧逻辑） |
 
 ## 5. 怎么查真实结构（排错第一手段）
 
