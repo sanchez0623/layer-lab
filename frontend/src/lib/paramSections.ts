@@ -195,7 +195,7 @@ export const SECTION_META: Record<SectionId, SectionMeta> = {
       'etf_reentry_cooldown_days',
       'etf_beta_coexist',
       'etf_entry_require_exit_ma',
-      // 补位腿（etf_defensive_*）当前只在回测页可调，仍归属本组：
+      // 补位腿（etf_defensive_*）：回测页与模拟盘页（ETF beta 分组内的 cash_parking 子块）共用，归属本组：
       'etf_defensive_enabled',
       'etf_defensive_exit_ma_days',
       'etf_defensive_exit_ma_enabled',

@@ -41,20 +41,13 @@ import { applyPresetToForm, buildPresetPayload, isPresetDirty, presetSignature }
 import { EMPTY_TRADE_FILTERS, PURPOSE_FILTER_OPTIONS, SIDE_FILTER_OPTIONS, matchesTradeFilters, tradeFilterActive } from '../lib/recordFilters';
 import type { TradeFilters } from '../lib/recordFilters';
 import { validateStrategyConfig, describeConfigIssue } from '../lib/configValidation';
+import { DEFENSIVE_ETF_OPTIONS } from '../lib/defensiveEtf';
 import { BACKTEST_SECTIONS, SECTION_META, sectionOfField } from '../lib/paramSections';
 import type { SectionId } from '../lib/paramSections';
 import { useSectionState } from '../lib/sectionState';
 import type { BacktestAccountConfig, BacktestBatchSummary, BacktestConfigDraft, BacktestConfigPreset, BacktestConfigPresetList, BacktestIndexGate, BacktestJobView, BacktestJobRequest, BacktestMode, BacktestSummary, DepthBucket, EquityPoint, FeeConfig, ManualReportDataInfo, ManualSelectionInfo, MonthlyPnl, Order, Paginated, RecordsPage, RepoDaily, Report, ReportConfig, Rolling3yPoint, Rolling3yResponse, Round, RotationTrailItem, RotationTrailPage, RotationTrailSummary, ScreenerConfig, StrategyConfig, Trade, Withdrawal } from '../types';
 
-/** 弱势补位 ETF 候选（可多选）；首次回测若本地无缓存会自动联网补采日线。 */
-const DEFENSIVE_ETF_OPTIONS = [
-  // 510880（上证红利）流动性最好，让位时一天内可清仓；512890（红利低波）日成交额中位仅 87 万，
-  // 按 20% 参与度算容量 17 万/天，160 万仓位需 9 个交易日才能卖光，会长期挡住主腿建仓，故不再提供。
-  // 510300/588000 属宽基，与「弱市补位」语义不符（本身跟随指数下跌），一并移除。
-  { value: 'sh.510880', label: '上证红利 510880' },
-  { value: 'sh.518880', label: '黄金 ETF 518880' },
-  { value: 'sh.511010', label: '国债 ETF 511010' },
-];
+/** 补位 ETF（cash_parking）候选项已抽到 lib/defensiveEtf.ts，回测页与模拟盘页共用同一份。 */
 
 /** 列表总耗时展示：与耗时分析页 fmtMs 同口径（毫秒 → s / ms）。 */
 const formatPerfMs = (ms?: number | null): string => {

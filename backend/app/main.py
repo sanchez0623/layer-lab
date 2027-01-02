@@ -8,7 +8,7 @@ import threading
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import requests
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -499,6 +499,10 @@ class AutoStrategyRequest(BaseModel):
     enabled: bool
 
 
+# 补位 ETF（cash_parking）标的代码：与主 ETF 同格式（sh./sz. + 6 位数字），逐元素校验。
+EtfDefensiveSymbol = Annotated[str, Field(pattern=r"^(sh|sz)\.\d{6}$")]
+
+
 class AccountConfigRequest(BaseModel):
     """POST /api/paper/accounts/{id}/config 的局部更新：只接受策略（非费率）字段。
 
@@ -598,6 +602,16 @@ class AccountConfigRequest(BaseModel):
     etf_rebalance_tolerance_pct: float | None = Field(default=None, ge=0, lt=1)
     # 个股买入现金不足时是否允许卖 159915 主腿补流动性（默认 True=旧行为）。
     etf_funding_sell_enabled: bool | None = None
+    # 补位 ETF（cash_parking）：闲置资金停车场（与主腿 ETF beta 独立，可与个股并存）。
+    # 字段与校验口径对齐 StrategyConfig：开启时须至少一只标的、预算 ∈ (0,0.70]，
+    # 由 StrategyConfig.__post_init__ 兜底（非法值 400）；数值越界由 Pydantic 直接 422。
+    etf_defensive_enabled: bool | None = None
+    etf_defensive_symbols: list[EtfDefensiveSymbol] | None = None
+    etf_defensive_budget_pct: float | None = Field(default=None, ge=0, le=0.7)
+    etf_defensive_exit_ma_days: int | None = Field(default=None, ge=2, le=250)
+    etf_defensive_exit_ma_enabled: bool | None = None
+    etf_defensive_hard_stop_enabled: bool | None = None
+    etf_defensive_hard_stop_pct: float | None = Field(default=None, gt=0, lt=1)
     # 盈利提现：把已落袋盈利从账户现金中取出（模拟真实提现，减少可买资金与权益）。
     # mode: none=关闭 / monthly=每月提现 / per_trade=每笔提现；method: ratio=按盈利比例 / fixed=按固定金额。
     withdraw_mode: Literal["none", "monthly", "per_trade"] | None = None
@@ -1294,7 +1308,7 @@ def create_app() -> FastAPI:
     storage = SQLiteStorage(os.environ.get("WB_DB_PATH", str(data_dir / "app.db")))
     application = FastAPI(
         title="A股分层加仓做T回测与模拟交易",
-        version="4.7.3",
+        version="4.8.0",
         description="历史行情来自 quan_quant parquet 数据目录（前复权），实时快照与5分钟K线来自腾讯行情；本地撮合，不连接券商。",
     )
     application.state.storage = storage
@@ -1673,19 +1687,26 @@ def create_app() -> FastAPI:
         timestamp = when if isinstance(when, str) else when.isoformat(timespec="seconds")
         day = str(timestamp)[:10]
         # 闲置资金逆回购（盘后结算，模拟盘与回测共用 apply_repo_income 同一套算法）：
-        # 收益直接加进 account.cash，随下方快照的 cash 字段落库（paper_equity 表结构
-        # 不含 repo_* 列，故明细只到「cash 已含收益」这层；rate/idle 明细仅回测提供）。
+        # 收益加进 account.cash（随下方快照的 cash 字段落库），同时把当日净收益写入
+        # 快照的 repo_income 列（v4.8.0），页面据此展示累计收益与逐日明细。
         # 按 day 去重：同一天多次日终只计提一次。``source="replay"``（/advance 缓存回放）
         # 绝不计提，避免污染真实净值。
+        repo_income = 0.0
         if source != "replay" and account.repo_accrued_date != day \
                 and bool(getattr(account.config, "idle_cash_repo_enabled", False)):
             # 计提当日闲置资金逆回购收益（盘后结算，进 cash）。按 repo_accrued_date 去重：
             # 同一天多次日终只结算一次（收盘快照幂等覆盖，但现金计提不能重复）。
             # ``source="replay"``（/advance 缓存回放）绝不计提，避免污染真实净值。
             # 该字段随账户落库（include_internal），进程重启后同样去重。
-            apply_repo_income(account, account.config, day)
+            repo_income, _idle = apply_repo_income(account, account.config, day)
             account.repo_accrued_date = day
             storage.save_paper(account.to_dict(include_internal=True))
+        elif source != "replay" and account.repo_accrued_date == day:
+            # 同日重复日终（已计提）：不再进 cash，但快照沿用当日已落库的 repo_income，
+            # 保证逐日口径（取当日最后一条）与「当日合计」一致——否则当日最后一次快照
+            # 会把当天收益显示成 0，轮次分腿（repo_in_round）也会漏算。
+            previous = storage.list_paper_equity(account.id, start=day, end=day)
+            repo_income = float(previous[-1].get("repo_income") or 0.0) if previous else 0.0
         positions = list(account.positions.values())
         storage.save_paper_equity(account.id, {
             "date": day,
@@ -1697,6 +1718,7 @@ def create_app() -> FastAPI:
             "invested": account.permanent_cost,
             "position_qty": sum(position.total_qty for position in positions),
             "beta_qty": sum(position.beta_qty for position in positions),
+            "repo_income": repo_income,
         }, source=source)
 
     def load_fee_config() -> FeeConfig:
@@ -3890,10 +3912,13 @@ def create_app() -> FastAPI:
     @application.get("/api/paper/accounts/{account_id}/metrics")
     def paper_account_metrics_endpoint(account_id: str):
         account = get_paper(account_id)
+        # 逆回购累计收益 repo_income_total 取自逐日净值（当日最后一条）的 repo_income 合计；
+        # 无净值快照时为空曲线 → 0.0（与回测 performance_metrics 同口径）。
+        equity_curve = storage.list_paper_equity_daily(account_id)
         return {
-            "metrics": paper_account_metrics(account),
+            "metrics": paper_account_metrics(account, equity_curve),
             "derived_from": "cashflow",
-            "note": "不含依赖逐日净值的指标（回撤/夏普/波动/Calmar/水下/敞口/空仓占比/每月盈亏），待净值落库后补齐",
+            "note": "除逆回购累计收益 repo_income_total（取逐日净值）外，不含依赖逐日净值的指标（回撤/夏普/波动/Calmar/水下/敞口/空仓占比/每月盈亏），待净值落库后补齐",
         }
 
     @application.get("/api/paper/accounts/{account_id}/beta")
@@ -4087,6 +4112,18 @@ def create_app() -> FastAPI:
         patch = request.model_dump(exclude_none=True)
         if not patch:
             raise HTTPException(status_code=400, detail="没有要更新的配置字段")
+        # 补位 ETF 开启但标的为空：显式拒绝（400）。注意 StrategyConfig.from_dict 为兼容
+        # 旧 weak_trend 快照会把该组合静默归一为「关闭」，这里在合并后、from_dict 之前
+        # 先拦下，避免用户「开了开关却没选标的」被悄悄关掉而无感知。
+        if patch.get("etf_defensive_enabled") and not (
+            patch.get("etf_defensive_symbols")
+            if "etf_defensive_symbols" in patch
+            else account.config.etf_defensive_symbols
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="cash_parking 模式必须至少勾选一只补位 ETF（etf_defensive_symbols）",
+            )
         # 只放行策略字段：AccountConfigRequest 已 extra="forbid" 且不含费率键，
         # 这里再过一遍 from_dict 兜底（未知键会抛 ValueError → 400）。
         try:

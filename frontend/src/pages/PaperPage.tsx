@@ -25,6 +25,7 @@ import { groupExitReasonDetail, pnlToneClass } from '@/lib/exitReasons';
 import { defaultFeeConfig, feeBreakdownTitle, strategyToFeeConfig, stripFeeFields } from '../lib/feeConfig';
 import { validateStrategyConfig } from '../lib/configValidation';
 import { PAPER_SECTIONS, SECTION_META } from '../lib/paramSections';
+import { DEFENSIVE_ETF_OPTIONS } from '../lib/defensiveEtf';
 import type { SectionId } from '../lib/paramSections';
 import { useSectionState } from '../lib/sectionState';
 import type { AccountState, BoardRules, Dataset, FeeConfig, FeishuConfig, FeishuConfigPatch, FeishuTestResponse, Order, OrderPurpose, OrderSide, OrderType, Paginated, PaperBetaSummary, PaperMetrics, PaperRound, PaperStrategyMetrics, PaperSwitchesResponse, PositionQuote, RotationPoolItem, SchedulerStatus, StrategyConfig, Trade, TradingRulesResponse, TradingSession, Withdrawal } from '../types';
@@ -363,6 +364,7 @@ export default function PaperPage() {
     ? [
       account.id, account.trades_total ?? 0, account.withdrawals_total ?? 0,
       account.equity, account.config.etf_beta_enabled, account.config.etf_symbol,
+      account.config.idle_cash_repo_enabled ?? false,
     ].join('|')
     : '';
   useEffect(() => {
@@ -838,6 +840,82 @@ export default function PaperPage() {
   const etfStop = account?.config?.etf_hard_stop_pct ?? 0.06;
   const etfDev = account?.config?.etf_entry_max_deviation ?? 0;
   const etfCooldown = account?.config?.etf_reentry_cooldown_days ?? 0;
+  // 补位 ETF（cash_parking）：与回测页同口径；草稿 + 一次「保存补位」提交全部字段
+  // （开启须至少勾选一只，先改草稿再保存，避免「开了但没选标的」被后端 400 卡住）。
+  const [cpEnabledDraft, setCpEnabledDraft] = useState<boolean | null>(null);
+  const [cpSymbolsDraft, setCpSymbolsDraft] = useState<string[] | null>(null);
+  const [cpExitMaOnDraft, setCpExitMaOnDraft] = useState<boolean | null>(null);
+  const [cpStopOnDraft, setCpStopOnDraft] = useState<boolean | null>(null);
+  const [cpBudgetInput, setCpBudgetInput] = useState('');
+  const [cpExitMaInput, setCpExitMaInput] = useState('');
+  const [cpStopInput, setCpStopInput] = useState('');
+  const [savingCashParking, setSavingCashParking] = useState(false);
+  const cpEnabledCurrent = Boolean(account?.config?.etf_defensive_enabled);
+  const cpSymbolsCurrent = account?.config?.etf_defensive_symbols ?? [];
+  const cpBudgetCurrent = account?.config?.etf_defensive_budget_pct ?? 0;
+  const cpExitMaCurrent = account?.config?.etf_defensive_exit_ma_days ?? 20;
+  const cpExitMaOnCurrent = account?.config?.etf_defensive_exit_ma_enabled !== false;
+  const cpStopCurrent = account?.config?.etf_defensive_hard_stop_pct ?? 0.06;
+  const cpStopOnCurrent = account?.config?.etf_defensive_hard_stop_enabled !== false;
+  const cpEnabled = cpEnabledDraft ?? cpEnabledCurrent;
+  const cpSymbols = cpSymbolsDraft ?? cpSymbolsCurrent;
+  const cpExitMaOn = cpExitMaOnDraft ?? cpExitMaOnCurrent;
+  const cpStopOn = cpStopOnDraft ?? cpStopOnCurrent;
+  const cpDirty = cpEnabledDraft !== null
+    || cpSymbolsDraft !== null
+    || cpExitMaOnDraft !== null
+    || cpStopOnDraft !== null
+    || draftDirty(cpBudgetInput, cpBudgetCurrent * 100)
+    || draftDirty(cpExitMaInput, cpExitMaCurrent)
+    || draftDirty(cpStopInput, cpStopCurrent * 100);
+
+  const saveCashParking = async () => {
+    if (!account) return;
+    const symbols = cpSymbols;
+    let budgetPct = cpBudgetInput === '' ? cpBudgetCurrent * 100 : Number(cpBudgetInput);
+    // 首次开启且从未设过预算（旧配置默认 0）时给 40%，避免一开就撞上「预算须 >0」校验。
+    if (cpEnabled && cpBudgetInput === '' && !(cpBudgetCurrent > 0)) budgetPct = 40;
+    const exitMa = cpExitMaInput === '' ? cpExitMaCurrent : Number(cpExitMaInput);
+    const stopPct = cpStopInput === '' ? cpStopCurrent * 100 : Number(cpStopInput);
+    if (!Number.isFinite(budgetPct) || !Number.isFinite(exitMa) || !Number.isFinite(stopPct)) {
+      setError('补位 ETF 参数须为数字。'); return;
+    }
+    // 与后端 StrategyConfig.__post_init__ 同口径预校验（关闭时后端不校验数值字段，前端同样跳过）。
+    if (cpEnabled) {
+      if (symbols.length === 0) { setError('开启补位 ETF 前须至少勾选一只补位 ETF。'); return; }
+      if (symbols.includes(etfSymbol) || new Set(symbols).size !== symbols.length) {
+        setError('补位 ETF 不能与主 ETF 相同或重复勾选。'); return;
+      }
+      if (!(budgetPct > 0 && budgetPct <= 70)) { setError('补位总预算须大于 0 且不超过 70%。'); return; }
+      if (cpExitMaOn && (!Number.isInteger(exitMa) || exitMa < 2 || exitMa > 250)) {
+        setError('补位出场均线须为 2–250 的整数交易日。'); return;
+      }
+      if (cpStopOn && !(stopPct > 0 && stopPct < 100)) {
+        setError('补位硬止损须为 0–100% 之间的百分数（不含 0 与 100）。'); return;
+      }
+    }
+    setSavingCashParking(true); setError('');
+    try {
+      const next = await api.updateAccountConfig(account.id, {
+        etf_defensive_enabled: cpEnabled,
+        etf_defensive_symbols: symbols,
+        etf_defensive_budget_pct: budgetPct / 100,
+        etf_defensive_exit_ma_days: Math.round(exitMa),
+        etf_defensive_exit_ma_enabled: cpExitMaOn,
+        etf_defensive_hard_stop_enabled: cpStopOn,
+        etf_defensive_hard_stop_pct: stopPct / 100,
+      });
+      setAccount(next);
+      setCpEnabledDraft(null); setCpSymbolsDraft(null);
+      setCpExitMaOnDraft(null); setCpStopOnDraft(null);
+      setCpBudgetInput(''); setCpExitMaInput(''); setCpStopInput('');
+      toast.success('补位 ETF 配置已更新，下一根 K 线起生效。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '补位 ETF 配置更新失败。');
+    } finally {
+      setSavingCashParking(false);
+    }
+  };
   // 16 笔加仓模式（v3.19）：金额曲线 + A3 严格度一次设定，替代旧开关。
   const [savingTier, setSavingTier] = useState(false);
   const pattern = effectivePattern(account?.config ?? {});
@@ -1940,7 +2018,7 @@ export default function PaperPage() {
       ? `ATR ${number(slAtrMult, 1)}× · 幅度 ${number(slAtrFloor * 100, 0)}~${number(slAtrCap * 100, 0)}%`
       : (stopLossPct < 0 ? `固定止损 ${number(Math.abs(stopLossPct) * 100, 0)}%` : '止损关闭'),
     'risk-volume': `口径 ${riskCaliberCurrent} · 阈值 ${number(riskRatioCurrent * 100, 0)}%`,
-    'etf-beta': `${etfSymbol} · ${number(etfPct * 100, 0)}% · ${etfEntryMa}/${etfExitMa} 日线${etfEnabled ? '' : ' · 关'}`,
+    'etf-beta': `${etfSymbol} · ${number(etfPct * 100, 0)}% · ${etfEntryMa}/${etfExitMa} 日线${etfEnabled ? '' : ' · 关'}${cpEnabled ? ` · 补位 ${cpSymbols.length} 只 / ${number((cpBudgetCurrent > 0 ? cpBudgetCurrent : 0.4) * 100, 0)}%` : ' · 补位关'}`,
     repo: `${repoEnabledCurrent ? '开' : '关'} · 年化 ${number(repoMinCurrent * 100, 2)}~${number(repoMaxCurrent * 100, 2)}%`,
     withdraw: wdMode === 'none'
       ? '提现关闭'
@@ -2061,6 +2139,13 @@ export default function PaperPage() {
               sub={`${integer(accountMetrics?.total_trades ?? account.trades_total ?? 0)} 笔成交 · 总费用 ${money(account.total_fees)}`}
             />
             <Metric label="累计提现" value={money(account.total_withdrawn)} tone={account.total_withdrawn > 0 ? 'positive' : undefined} sub={account.total_withdrawn > 0 ? `${account.withdrawals_total ?? 0} 笔已取出` : '盈利提现关闭'} />
+            <Metric
+              label="逆回购收益"
+              value={signedMoney(accountMetrics?.repo_income_total ?? 0)}
+              tone={accountMetrics && (accountMetrics.repo_income_total ?? 0) > 0 ? 'positive' : ''}
+              sub="累计 · 已计入现金/权益"
+              title="闲置资金逆回购累计收益（元，Σ paper_equity.repo_income，来自 /metrics 的 repo_income_total）"
+            />
             <Metric
               label="ETF beta 净盈亏"
               value={signedMoney(accountMetrics?.beta_pnl)}
@@ -2621,6 +2706,87 @@ export default function PaperPage() {
                   </ParamField>
                 </ParamGrid>
               </fieldset>
+
+              {/* 8b. 补位 ETF（cash_parking）：与回测页同口径（候选/开关语义一致），一次「保存补位」提交全部字段 */}
+              <div className="mt-3 border-t pt-3">
+                <SwitchRow
+                  className="mt-1"
+                  label="补位 ETF · 双空仓停车场（cash_parking）"
+                  description="个股与 159915 都没持仓、且当日没选出个股时，次一交易日开盘按预算等权买入勾选的 ETF；159915 恢复入场或个股资金不足时整体卖出让位；也按自身硬止损/跌破均线卖出"
+                  checked={cpEnabled}
+                  onCheckedChange={setCpEnabledDraft}
+                  disabled={!etfEnabled || savingCashParking}
+                />
+                <ParamGrid cols={PAPER_GRID_COLS} className="mt-2">
+                  <ParamField
+                    label="补位出场均线（日）"
+                    hint={cpExitMaOn ? `当前 ${cpExitMaCurrent} 日；补位 ETF 自身收盘跌破该均线即卖出` : '已关闭：不按均线出场，只保留硬止损与让位卖出'}
+                    action={<InlineSwitch checked={cpExitMaOn} onCheckedChange={(checked) => setCpExitMaOnDraft(checked)} label="启用" title="补位出场均线：开启（默认）时补位 ETF 自身收盘跌破该均线即卖出；关闭则不按均线出场，只保留独立硬止损与让位卖出" disabled={!etfEnabled || !cpEnabled || savingCashParking} />}
+                    fieldsetDisabled={!cpEnabled || !cpExitMaOn}
+                  >
+                    <NumberInput unit="日" min={2} max={250} step={1} precision={0} allowEmpty placeholder={String(cpExitMaCurrent)} value={cpExitMaInput} onChange={setCpExitMaInput} disabled={savingCashParking} />
+                  </ParamField>
+                  <ParamField
+                    label="补位独立硬止损（%）"
+                    hint={cpStopOn ? `当前 ${number(cpStopCurrent * 100, 1)}%；补位 ETF 较其建仓成本回撤达该幅度即卖出；独立于主 ETF 的硬止损` : '已关闭：不按硬止损出场，只保留均线出场与让位卖出'}
+                    action={<InlineSwitch checked={cpStopOn} onCheckedChange={(checked) => setCpStopOnDraft(checked)} label="启用" title="补位独立硬止损：开启（默认）时补位 ETF 较其建仓成本回撤达该幅度即卖出；关闭则不按硬止损出场，只保留均线出场与让位卖出" disabled={!etfEnabled || !cpEnabled || savingCashParking} />}
+                    fieldsetDisabled={!cpEnabled || !cpStopOn}
+                  >
+                    <NumberInput unit="%" min={0.1} max={99} step={0.5} allowEmpty placeholder={number(cpStopCurrent * 100, 1)} value={cpStopInput} onChange={setCpStopInput} disabled={savingCashParking} />
+                  </ParamField>
+                </ParamGrid>
+                <div className="mt-2 rounded-lg border bg-background/60 p-2.5">
+                  <div className="mb-1.5 text-xs font-medium">勾选补位 ETF（可多选，未持仓者等权分摊预算）</div>
+                  <div className="flex flex-wrap gap-2">
+                    {DEFENSIVE_ETF_OPTIONS.map((option) => {
+                      const checked = cpSymbols.includes(option.value);
+                      return (
+                        <label key={option.value} className={cn('inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs', checked ? 'border-primary bg-primary/10 text-primary' : 'text-muted-foreground', (!cpEnabled || savingCashParking) && 'cursor-not-allowed opacity-60')}>
+                          <input
+                            type="checkbox"
+                            className="size-3 accent-primary"
+                            checked={checked}
+                            disabled={!cpEnabled || savingCashParking}
+                            onChange={(event) => {
+                              const next = event.target.checked
+                                ? [...cpSymbols, option.value]
+                                : cpSymbols.filter((item) => item !== option.value);
+                              setCpSymbolsDraft(next);
+                            }}
+                          />
+                          {option.label}
+                        </label>
+                      );
+                    })}
+                    {/* 历史配置/带入模拟盘快照里可能带着已下线的代码（如 512890）：显示出来让用户能取消勾选，
+                        否则既看不到也去不掉，模拟盘会静默沿用（与回测页同口径）。 */}
+                    {cpSymbols
+                      .filter((symbol) => !DEFENSIVE_ETF_OPTIONS.some((option) => option.value === symbol))
+                      .map((symbol) => (
+                        <label key={symbol} title="该代码已从候选中移除；点击取消勾选" className={cn('inline-flex items-center gap-1.5 rounded-md border border-dashed px-2 py-1 text-xs text-muted-foreground', (!cpEnabled || savingCashParking) && 'cursor-not-allowed opacity-60')}>
+                          <input
+                            type="checkbox"
+                            className="size-3 accent-primary"
+                            checked
+                            disabled={!cpEnabled || savingCashParking}
+                            onChange={() => setCpSymbolsDraft(cpSymbols.filter((item) => item !== symbol))}
+                          />
+                          {symbol} · 已下线（点击取消）
+                        </label>
+                      ))}
+                  </div>
+                  <div className="mt-2">
+                    <ParamField
+                      label="补位总预算（占可用现金 %）"
+                      hint={cpBudgetCurrent > 0 ? `当前 ${number(cpBudgetCurrent * 100, 0)}%；双空仓时，勾选的 ETF 中未持仓者平分这笔预算（1~70%）` : '双空仓时，勾选的 ETF 中未持仓者平分这笔预算（1~70%）；首次开启默认 40%'}
+                      fieldsetDisabled={!cpEnabled}
+                      save={<SaveInline label="保存补位" ariaLabel="保存补位 ETF" onClick={() => void saveCashParking()} disabled={!etfEnabled} saving={savingCashParking} dirty={cpDirty} />}
+                    >
+                      <NumberInput unit="%" min={1} max={70} step={5} allowEmpty placeholder={number(cpBudgetCurrent > 0 ? cpBudgetCurrent * 100 : 40, 0)} value={cpBudgetInput} onChange={setCpBudgetInput} disabled={savingCashParking} />
+                    </ParamField>
+                  </div>
+                </div>
+              </div>
             </ParamSection>
             </div>
 
@@ -2630,7 +2796,7 @@ export default function PaperPage() {
               id="repo"
               title={SECTION_META.repo.title}
               icon={<SectionIcon id="repo" />}
-              description="空仓 / 未占用现金每日盘后结算，模拟国债逆回购收益（回测与模拟盘同一套算法）；开关与年化区间随「保存逆回购」一起提交。"
+              description="空仓 / 未占用现金每日盘后结算，模拟国债逆回购收益（回测与模拟盘同一套算法）；开关与年化区间随「保存逆回购」一起提交。收益每日落库 paper_equity.repo_income，累计值见下方「逆回购收益」（已计入现金/权益）。"
               summary={sectionSummaries.repo}
               action={(
                 <span className="inline-flex items-center gap-1.5 text-[11px]">
@@ -2655,6 +2821,11 @@ export default function PaperPage() {
                   <NumberInput unit="%" min={0} max={10} step={0.1} allowEmpty placeholder={number(repoMaxCurrent * 100, 2)} value={repoMaxInput} onChange={setRepoMaxInput} disabled={savingRepo} />
                 </ParamField>
               </ParamGrid>
+              <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border bg-background/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                <span>累计逆回购收益</span>
+                <b className={cn('font-mono text-[12px]', (accountMetrics?.repo_income_total ?? 0) > 0 ? 'text-destructive' : 'text-foreground')} title="Σ paper_equity.repo_income（来自 /metrics 的 repo_income_total）">{signedMoney(accountMetrics?.repo_income_total ?? 0)}</b>
+                <span>已计入现金/权益（每日盘后计提，旧后端不返回该字段时显示 0）</span>
+              </div>
             </ParamSection>
             </div>
               </>
